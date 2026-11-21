@@ -1,9 +1,10 @@
 # Marquee IPC v1: data, catalog and settings
 
 Status: implemented in the vertical slice on `master`. This is the contract for
-the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. The UI still
-runs on `src/lib/data/demo.ts`; wiring components to these functions is the next
-step.
+the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. Home, Search,
+Detail, My List, History and Settings call these functions. The browser preview
+and a desktop app without a TMDB key still use the demo payloads in
+`src/lib/data/demo.ts`.
 
 ## 1. Rules
 

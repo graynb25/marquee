@@ -1,28 +1,31 @@
 # Marquee implementation status
 
-Updated 2026-11-20. Foundation build plus the Rust data layer and TMDB read path
-on `master`. The UI still renders `src/lib/data/demo.ts`; the new commands are
-available but components are not wired to them yet. No API key is required to
-run the app or the offline test suite.
+Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path and the UI
+integration vertical slice on `master`. Home, Search, Detail, My List, History
+and Settings now call the typed commands in `src/lib/api.ts`. The demo
+catalogue remains the fallback in the browser preview and whenever no TMDB key
+is stored.
 
 ## Verified
 
 - `pnpm install`
 - `pnpm check`: 0 errors, 0 warnings
 - `pnpm build`: production bundle succeeds
-- `cargo check` in `src-tauri` after `pnpm build`: succeeds
-- `cargo fmt --check`: clean
-- `cargo clippy --all-targets -- -D warnings`: clean
-- `cargo test`: 35 passed, 1 ignored live TMDB smoke test
-- Browser preview at 1440 by 900 and 1100 by 720: no horizontal overflow
-- Browser preview at 1440 by 900 and 1100 by 720: no horizontal overflow
-- Home resume row fully visible at 1440 by 900, meta line ends near y 869
-- TMDB images load from the CDN. Service marks are monochrome at rest and
-  full colour on hover, focus or selection.
-- Command palette: Ctrl K, arrows, Enter, Esc, Tab trap and focus restore
-- Source filter, mark watched, My List toggle, season tabs and history clear
-- First-run, resume loading skeleton, filtered empty state and missing
-  backdrop fallback all render
+- `cargo test` in `src-tauri`: 35 passed, 1 ignored live TMDB smoke test
+- Browser preview at 1440 by 900: Home, Search, Detail, My List, History and
+  Settings render from the demo catalogue with 0 console errors
+- Browser preview: My List add/remove, Search results and empty state, lazy
+  season switching, film and series detail layouts, region change, onboarding
+  switch, and a readable browser key validation error
+- Browser preview with a mocked Tauri bridge: desktop no-key first run and demo
+  fallback, TMDB_401 notice on Home with retry and demo fallback, and the
+  TMDB_401 message in Settings Test, with 0 console errors
+
+No TMDB key was present in `TMDB_API_KEY` for this pass, so the live Home load,
+live search, and a real network TMDB 401 response were not exercised. The
+no-key path, the 401 UI path with a mocked bridge, and the Settings error
+surface were checked. A stored key turns the same screens onto the live commands
+without a component rewrite.
 
 Reference screenshots live in `docs/screenshots/`:
 
@@ -45,49 +48,85 @@ Reference screenshots live in `docs/screenshots/`:
 - Minimize, maximize and close use `@tauri-apps/api/window` through a lazy
   import so the browser preview does not touch Tauri internals.
 - Sidebar with Marquee wordmark, Browse, Library, Sources and Settings / Help.
-- Sidebar Sources mirror SUB and LOCAL states. Selecting a source filters Home.
+- Sidebar Sources mirror SUB and LOCAL states from bootstrap and the saved
+  settings. Selecting a source filters Home.
+- Sidebar Up next uses demo seeds in demo mode and library progress when live.
 - Dismissible Up next card. Hidden during first run.
 - Custom hash router and route stack. No router dependency.
 - Skip link, global focus ring, landmarks, reduced-motion handling.
+- Command palette searches the titles loaded on Home and all navigation
+  actions. Full TMDB search stays on the Search page.
+
+### Runtime and settings
+
+- App start calls `bootstrap()` once and exposes a runtime state with demo mode,
+  key presence, key kind, region, language, settings, sources and app version.
+- Settings shows a `Live data` or `Demo catalogue` chip, key presence and key
+  kind, and the saved region and sources.
+- Region changes call `settingsUpdate({ region })`, persist the value and
+  invalidate and reload the catalogue.
+- Streaming and local server switches persist through
+  `settingsUpdate({ subscribedProviders, localServers })`. Writes are optimistic
+  with rollback and an announcement on failure.
+- Onboarding completion persists through `settingsUpdate({ onboardingComplete })`.
+  Preview first run clears sources, sets onboarding open and opens Home.
+- TMDB key Save uses `tmdbSetKey`, Test uses `tmdbTestKey`, Clear uses
+  `tmdbClearKey`. The raw candidate is cleared from component state after save
+  and is never written to SQLite, the page store or logs.
+- Key presence, test result and readable errors are shown in the Metadata panel.
+  The browser preview reports a clear validation error instead of pretending to
+  store a key.
+- Demo controls can switch between the live catalogue and the demo catalogue
+  without exposing live data as demo data.
 
 ### Home
 
-- Bled 480 px hero under the titlebar. Dune: Part Two logo from TMDB, Fraunces
-  fallback before the logo loads and when a title has no logo.
-- Hero drift pauses on window blur and is disabled under reduced motion.
-- Paper primary action states progress, for example `Resume · 94 min left`.
-- Glass My List icon with `aria-pressed`.
-- 48 px source strip with all 11 sources plus Manage. Warm-white marks at rest,
-  full colour on hover and focus, horizontal snap and a 40 px edge fade.
-- Resume cards use one position value for both the time chip and the 3 px
-  in-art progress bar. Dune 72/166, Breaking Bad S5 E14 32/47, Mad Max 53/120,
-  John Wick 52/169, Interstellar 61/169 and Arcane S2 E3 18/41.
-- Up next with S/E badges, NEXT and NEW pills, watched state and My List.
-- Trending with TMDB labelled scores, 2:3 posters and in-art progress.
-- Top 10 with outlined numerals and the `TMDB top rated this week` label.
-- Footer with the TMDB notice and JustWatch availability credit.
+- Calls `catalogHome()` and maps sections and titles with `toCatalogueTitle`.
+- Keeps the existing hero, Resume, Up next, Trending and Top 10 layout and
+  labels. The demo hero still anchors Dune: Part Two.
+- Trending comes from `TMDB trending today`. Top 10 comes from
+  `TMDB top rated this week`, truncated to ten cards.
+- Resume comes from `libraryList` progress when live, sorted by activity and
+  deduplicated by title. Demo progress seeds fill it otherwise.
+- Up next comes from `titleDetail().nextUp` for series in the library when live.
+  Demo seeds fill it otherwise.
+- Stale cache, offline and retry states render as panels or badges. The error
+  panel offers a retry and, when live, a switch to the demo catalogue.
+- No duplicate Continue card is rendered for the same title.
+
+### Search
+
+- Demo mode keeps the local title, genre, year and action search.
+- Live mode calls `catalogSearch()` with a 250 ms debounce. Sequence ids ignore
+  stale responses.
+- Loading, empty, error, offline, stale and local-only states render with a
+  retry action and no blank results panel.
+- Search results use the same row layout and route into live title ids.
 
 ### Detail
 
-- Breaking Bad: banner, poster, TMDB score, real 5 season and 62 episode facts,
-  episode list for S1 to S5, season tabs, manual watched state, progress and
-  Mark watched actions.
-- Dune: same page without episodes, with 72 of 166 minutes in progress and
-  manual film progress actions.
-- Where to watch uses availability types only. No prices, no quality tags.
-- More like this, details facts and the TMDB / JustWatch footer.
+- Calls `titleDetail()` and maps the payload with `toCatalogueDetail`.
+- Movies keep the film layout, runtime, progress and availability.
+- Series use season tabs and lazy `seasonDetail()` loads per season. Watched
+  marks from the server merge into the local watched state.
+- Offers drive Where to watch when present, with the existing availability
+  fallback. Credits, tagline, trailer name, external ids, recommendations and
+  next-up metadata map into the current layout.
+- Loading, missing title, offline, stale and season errors have explicit states
+  with retry. No panel renders blank.
 
-### Library, search and settings
+### Tracking
 
-- My List grid with immediate remove behaviour and a designed empty state.
-- History with demo entries, clear action and empty state.
-- Search page with local title, genre, year and action search.
-- Ctrl K palette with local demo results, keyboard selection and focus trap.
-- Settings: dark-only theme note, region, streaming source toggles, local
-  server toggles, session-only TMDB key field, demo controls, about, data
-  attribution and the `Demo catalogue` chip.
-- Help: shortcuts, demo limits, SUB and LOCAL explanation, attribution.
-- Not found page and Svelte error boundary with a reset action.
+- My List uses `libraryList`, `libraryUpsert` and `libraryRemove` when live.
+  Demo mode keeps the in-memory list.
+- Film progress and episode marks use `progressSet`. Season marks write each
+  episode. Title-level progress writes the title row.
+- History uses `historyList` and `historyClear` when live. Demo mode keeps the
+  in-memory entries.
+- Writes are optimistic. Failures restore the previous state and announce the
+  readable error through the existing polite live region.
+- Library and history views deduplicate title ids and show loading, error and
+  empty states.
 
 ### Data layer
 
@@ -121,19 +160,19 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Stubbed or absent
 
-- UI integration. Home, Browse, Detail, Search, Library and Settings still read
-  `src/lib/data/demo.ts` directly. `src/lib/api.ts` is ready but no component
-  calls it yet. The Settings key field still says it is session-only.
+- `catalog_browse` and a Continue list command. Browse shows the titles loaded
+  on Home, filtered by kind; it is not a full discovery shelf yet.
+- Live TMDB verification in this pass. No key was available in the environment.
+- Full watched counts across seasons that have not been loaded. Detail counts
+  the watched marks known from loaded seasons, the local watched state and the
+  server flags.
 - Image cache. Posters and provider logos load from the TMDB CDN under the
   current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
 - Playback and provider handoff. Offers carry the TMDB/JustWatch fallback link
   but nothing opens a browser or player. Detail actions still jump to episodes
   or sources.
-- Jellyfin and Plex clients. Server toggles remain demo state.
+- Jellyfin and Plex clients. Server toggles persist but no server is contacted.
 - Extension host, Trakt, AniList, sync, calendar, stats, backup and updater.
-- Browse commands (`catalog_browse`), a Continue list command and a calendar
-  command. Home, search, detail, seasons, providers, library, progress and
-  history are the implemented slice.
 - Content ratings. `certification` is empty until release-date or content-rating
   calls are added. Title year `0` is the honest sentinel when TMDB has no date.
 - Anime identity and AniList mapping. TMDB TV results are `series`, never
@@ -143,23 +182,20 @@ Reference screenshots live in `docs/screenshots/`:
 - Light and system themes. They are visible as disabled notes in Settings.
 - Provider deep-link opening. No `offer_open` or `deep_link_open` command exists
   in this slice.
-- Remote image caching, live search in the UI and title logo selection in the
-  UI. The backend returns logo paths when TMDB supplies them.
+- Remote image caching, blurhash and title logo selection. The backend returns
+  logo paths when TMDB supplies them.
 
 ## Next five tasks
 
-1. Wire Settings to `bootstrap`, `settings_update`, `tmdb_set_key`,
-   `tmdb_test_key` and `tmdb_clear_key`; show live or demo state from the real
-   key presence instead of the session-only field.
-2. Replace demo Home, Search and Detail data with `catalogHome`,
-   `catalogSearch`, `titleDetail` and `seasonDetail`, using the adapters in
-   `src/lib/api.ts`. Keep the demo fallback visible when `demo` is true.
-3. Wire My List, progress, history and region to `libraryList`,
-   `libraryUpsert`, `libraryRemove`, `progressSet`, `historyList`,
-   `historyClear` and `settingsUpdate`.
-4. Add the Rust image cache and asset scope, then use TMDB logos and provider
-   logos end to end.
-5. Add offer opening and the player/source contract, then Jellyfin and Plex.
+1. Add `catalog_browse`, a Continue list command and a calendar command, then
+   move Browse off the Home section cache.
+2. Verify one live Home load, one live search and one live detail load with a
+   real TMDB key, including 429 retry and stale cache behavior.
+3. Add the Rust image cache and asset scope, then use TMDB logos, stills and
+   provider logos end to end.
+4. Add offer opening and the player/source contract, then Jellyfin and Plex.
+5. Add the extension host, Trakt and AniList sync, then stats, backup and the
+   updater.
 
 ## Demo data
 
@@ -167,5 +203,5 @@ The catalogue is fictional user state over real TMDB artwork paths and real
 titles. Provider availability is illustrative. No prices, 4K badges or account
 claims are shown. Demo state resets from Settings or by reloading the window.
 `src/lib/api.ts` reuses this data for the browser preview and for a Tauri app
-without a TMDB key; it never presents the result as live data.
-
+without a TMDB key; it never presents the result as live data. Tracking writes
+in demo mode stay in memory and do not touch the live library tables.
