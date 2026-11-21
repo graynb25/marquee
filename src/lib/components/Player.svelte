@@ -13,6 +13,7 @@
   } from "../api";
   import { formatRuntime } from "../format";
   import { parseJellyfinItemId } from "../jellyfin";
+  import { parsePlexItemId } from "../plex";
   import { isBuiltinPlayableTitle } from "../player/sources";
   import {
     readPlaybackProgress,
@@ -63,12 +64,18 @@
   let hasStarted = false;
   let autoPlayPending = true;
   let resumePlayPending = false;
-  let jellyfinStopped = false;
+  let serverStopped = false;
 
-  const isJellyfinPlan = $derived(
-    Boolean(plan?.serverId && plan?.itemId && plan?.playSessionId),
+  const isMediaServerPlan = $derived(
+    Boolean(plan?.serverId && plan?.itemId),
   );
-  const jellyfinTitle = $derived(parseJellyfinItemId(id) !== null);
+  const isPlexTitle = $derived(parsePlexItemId(id) !== null);
+  const mediaServerTitle = $derived(
+    parseJellyfinItemId(id) !== null || isPlexTitle,
+  );
+  const transcodeLabel = $derived(
+    planErrorCode === "PLEX_TRANSCODE_REQUIRED" ? "Plex" : "Jellyfin",
+  );
 
   const progressPercent = $derived(
     duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0,
@@ -134,7 +141,7 @@
     planErrorCode = "";
     planExternalUrl = "";
     mediaError = "";
-    jellyfinStopped = false;
+    serverStopped = false;
     try {
       const fetched = await playerSource(id);
       if (cancelled) return;
@@ -310,9 +317,9 @@
     const position = Math.min(Math.max(0, videoEl.currentTime), total);
     if (position < 1 && !completed) return;
 
-    if (isJellyfinPlan && plan.serverId && plan.itemId) {
-      if (event === "stopped" && jellyfinStopped) return;
-      if (event === "stopped") jellyfinStopped = true;
+    if (isMediaServerPlan && plan.serverId && plan.itemId) {
+      if (event === "stopped" && serverStopped) return;
+      if (event === "stopped") serverStopped = true;
       app.recordPlayerProgress(plan.titleId, position, total);
       lastSaved = position;
       try {
@@ -330,7 +337,7 @@
       } catch (error) {
         if (event === "stopped") {
           app.announce(
-            `Could not report playback to Jellyfin. ${describeApiError(error)}`,
+            `Could not report playback to the media server. ${describeApiError(error)}`,
           );
         }
       }
@@ -365,7 +372,7 @@
   }
 
   async function reportPlaying(): Promise<void> {
-    if (!plan || !isJellyfinPlan || !plan.serverId || !plan.itemId) return;
+    if (!plan || !isMediaServerPlan || !plan.serverId || !plan.itemId) return;
     const total =
       Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
         ? (videoEl?.duration ?? 0)
@@ -386,8 +393,10 @@
     }
   }
 
-  async function openInJellyfin(): Promise<void> {
-    const parsed = parseJellyfinItemId(id);
+  async function openInMediaServer(): Promise<void> {
+    const jellyfin = parseJellyfinItemId(id);
+    const plex = parsePlexItemId(id);
+    const parsed = jellyfin ?? plex;
     if (parsed) {
       try {
         await mediaPlaybackOpen(parsed.serverId, parsed.itemId);
@@ -603,7 +612,7 @@
     playing = true;
     ended = false;
     hasStarted = true;
-    jellyfinStopped = false;
+    serverStopped = false;
     buffering = false;
     void reportPlaying();
     scheduleHide();
@@ -681,6 +690,13 @@
     if (parsed) {
       router.back(
         `/jellyfin/${encodeURIComponent(parsed.serverId)}/${encodeURIComponent(parsed.itemId)}`,
+      );
+      return;
+    }
+    const plex = parsePlexItemId(id);
+    if (plex) {
+      router.back(
+        `/plex/${encodeURIComponent(plex.serverId)}/${encodeURIComponent(plex.itemId)}`,
       );
       return;
     }
@@ -825,7 +841,7 @@
   {#if status === "loading"}
     <div class="plan-loading" role="status">
       <span class="spinner" aria-hidden="true"></span>
-      <p>Opening the built-in source...</p>
+      <p>Opening the source...</p>
     </div>
     <div class="top visible">
       <button class="back" onclick={goBack} aria-label="Back">
@@ -840,18 +856,18 @@
   {:else if status === "error"}
     <div class="plan-error" role="alert">
       <span class="error-mark"><Icon name="alert" size={24} /></span>
-      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED"}
-        <p class="eyebrow">Jellyfin</p>
+      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_REQUIRED"}
+        <p class="eyebrow">{transcodeLabel}</p>
         <h1>This file needs transcoding</h1>
         <p class="error-copy">{planError}</p>
         <p class="error-hint">
-          Marquee plays browser-compatible direct streams. Jellyfin can
+          Marquee plays browser-compatible direct streams. {transcodeLabel} can
           transcode this file in its own web player.
         </p>
         <div class="error-actions">
-          <button class="button-paper" onclick={() => void openInJellyfin()}>
+          <button class="button-paper" onclick={() => void openInMediaServer()}>
             <Icon name="external" size={16} />
-            <span>Open in Jellyfin</span>
+            <span>Open in {transcodeLabel}</span>
           </button>
           <button class="button-line" onclick={goBack}>Back to item</button>
         </div>
@@ -860,9 +876,10 @@
         <h1>{plan?.title ?? "This title cannot play"}</h1>
         <p class="error-copy">{planError}</p>
         <p class="error-hint">
-          {#if jellyfinTitle}
-            Check the Jellyfin connection in Settings, then try the item again.
-            Marquee only plays direct streams that the browser can decode.
+          {#if mediaServerTitle}
+            Check the {isPlexTitle ? "Plex" : "Jellyfin"} connection in Settings,
+            then try the item again. Marquee only plays direct streams that the
+            browser can decode.
           {:else}
             Marquee plays only verified built-in sources. Paid services stay on
             the browser handoff.
@@ -925,7 +942,11 @@
         <p class="eyebrow">
           {plan.sourceName}
           {#if plan.year}· {plan.year}{/if}
-          · {plan.kind === "hls" ? "HLS" : "MP4"}
+          · {plan.kind === "hls"
+            ? "HLS"
+            : plan.kind === "webm"
+              ? "WebM"
+              : "MP4"}
         </p>
         <h1>{plan.title}</h1>
         <p class="license">{plan.licenseLabel}</p>

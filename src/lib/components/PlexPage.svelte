@@ -9,7 +9,8 @@
     <h1 class="page-title">Plex</h1>
     <p class="subtitle">
       Browse the movie and show libraries on your own Plex server. Artwork and
-      metadata stay on your network. Playback arrives with the Plex player.
+      metadata stay on your network. Browser-compatible files play in the
+      Marquee player; other files open in Plex.
     </p>
   </header>
 

@@ -19,6 +19,7 @@ import { genreLabel, kindForScope, type BrowseScope, type BrowseSort } from "./b
 import { backdropUrl, posterUrl, providerLogoUrl } from "./data/tmdb";
 import { isTauri } from "./ipc";
 import { jellyfinWebItemUrl, parseJellyfinItemId } from "./jellyfin";
+import { parsePlexItemId, plexWebItemUrl } from "./plex";
 import {
   builtinPlaybackPlan,
   isBuiltinPlayableTitle,
@@ -57,6 +58,7 @@ export type ApiErrorCode =
   | "MEDIA_PLAYBACK_FAILED"
   | "MEDIA_PLAYBACK_PROXY"
   | "JELLYFIN_TRANSCODE_REQUIRED"
+  | "PLEX_TRANSCODE_REQUIRED"
   | "MEDIA_SERVER_UNREACHABLE"
   | "MEDIA_SERVER_AUTH"
   | "MEDIA_SERVER_INVALID"
@@ -422,7 +424,7 @@ export interface HistoryClearResult {
   cleared: number;
 }
 
-export type PlaybackKind = "mp4" | "hls";
+export type PlaybackKind = "mp4" | "webm" | "hls";
 
 export interface PlaybackSubtitle {
   language: string;
@@ -1345,6 +1347,10 @@ export async function playerSource(titleId: string): Promise<PlaybackPlan> {
   if (jellyfin) {
     return mediaPlaybackPlan(jellyfin.serverId, jellyfin.itemId);
   }
+  const plex = parsePlexItemId(titleId);
+  if (plex) {
+    return mediaPlaybackPlan(plex.serverId, plex.itemId);
+  }
   if (!isTauri()) {
     const plan = builtinPlaybackPlan(titleId);
     if (plan) return plan;
@@ -1362,7 +1368,11 @@ export async function mediaPlaybackPlan(
   serverId: string,
   itemId: string,
 ): Promise<PlaybackPlan> {
-  if (!isTauri()) return demoJellyfinPlaybackPlan(serverId, itemId);
+  if (!isTauri()) {
+    const server = demoMediaServerList().find((entry) => entry.id === serverId);
+    if (server?.kind === "plex") return demoPlexPlaybackPlan(serverId, itemId);
+    return demoJellyfinPlaybackPlan(serverId, itemId);
+  }
   return call<PlaybackPlan>("media_playback_plan", { serverId, itemId });
 }
 
@@ -1377,7 +1387,7 @@ export async function mediaProgressSet(
       durationSec: input.durationSec,
       played: input.played ?? false,
       reported: false,
-      message: "Preview only. No Jellyfin server was contacted.",
+      message: "Preview only. No media server was contacted.",
     };
   }
   return call<MediaProgressResult>("media_progress_set", { input });
@@ -1390,7 +1400,10 @@ export async function mediaPlaybackOpen(
   if (!isTauri()) {
     const server = demoMediaServerList().find((entry) => entry.id === serverId);
     const baseUrl = server?.baseUrl ?? "http://192.168.1.20:8096";
-    const url = jellyfinWebItemUrl(baseUrl, itemId);
+    const url =
+      server?.kind === "plex"
+        ? plexWebItemUrl(baseUrl, server.userId, itemId)
+        : jellyfinWebItemUrl(baseUrl, itemId);
     const opened = window.open(url, "_blank", "noopener,noreferrer");
     if (!opened) {
       throw new ApiCallError({
@@ -1412,6 +1425,8 @@ export async function playerSourceOpen(
 ): Promise<PlayerSourceOpenResult> {
   const jellyfin = parseJellyfinItemId(titleId);
   if (jellyfin) return mediaPlaybackOpen(jellyfin.serverId, jellyfin.itemId);
+  const plex = parsePlexItemId(titleId);
+  if (plex) return mediaPlaybackOpen(plex.serverId, plex.itemId);
   if (!isTauri()) {
     const plan = builtinPlaybackPlan(titleId);
     if (!plan) {
@@ -2345,6 +2360,38 @@ function findDemoJellyfinItem(
   return null;
 }
 
+function findDemoPlexItem(
+  serverId: string,
+  itemId: string,
+): MediaItem | null {
+  const server = demoMediaServerList().find((entry) => entry.id === serverId);
+  if (!server) return null;
+  const views = demoPlexBrowse({ serverId, page: 1, perPage: 100 }, server);
+  for (const view of views.items) {
+    if (view.kind !== "view") continue;
+    const page = demoMediaServerBrowse({
+      serverId,
+      parentId: view.itemId,
+      page: 1,
+      perPage: 100,
+    });
+    const found = page.items.find((item) => item.itemId === itemId);
+    if (found) return found;
+    for (const item of page.items) {
+      if (item.kind !== "series") continue;
+      const episodes = demoMediaServerBrowse({
+        serverId,
+        parentId: item.itemId,
+        page: 1,
+        perPage: 100,
+      });
+      const episode = episodes.items.find((entry) => entry.itemId === itemId);
+      if (episode) return episode;
+    }
+  }
+  return null;
+}
+
 function demoDefaultVariant(
   variants: PlaybackVariant[],
   quality: AppSettings["defaultQuality"],
@@ -2445,6 +2492,67 @@ function demoJellyfinPlaybackPlan(
     preview: true,
   };
 }
+
+function demoPlexPlaybackPlan(
+  serverId: string,
+  itemId: string,
+): PlaybackPlan {
+  const server = demoMediaServerList().find((entry) => entry.id === serverId);
+  const baseUrl = server?.baseUrl ?? "http://192.168.1.30:32400";
+  const machineId = server?.userId ?? "demo-plex-machine";
+  const webUrl = plexWebItemUrl(baseUrl, machineId, itemId);
+  const item = findDemoPlexItem(serverId, itemId);
+  const title = item?.title ?? "Plex preview sample";
+  if (itemId === "1204" || title.toLowerCase().includes("interstellar")) {
+    throw new ApiCallError({
+      code: "PLEX_TRANSCODE_REQUIRED",
+      message: `${title} needs transcoding before the built-in player can play it. Open it in Plex instead.`,
+      diagnosticsId: "browser-preview",
+      externalUrl: webUrl,
+    });
+  }
+  const sample = builtinPlaybackPlan("builtin:sintel-trailer");
+  if (!sample) {
+    throw new ApiCallError({
+      code: "MEDIA_PLAYBACK_FAILED",
+      message: "The browser preview sample is unavailable.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  const percent = item?.playedPercent ?? 0;
+  const resumePositionSec =
+    percent > 4 && percent < 95
+      ? Math.round((sample.durationSec * percent) / 100)
+      : 0;
+  return {
+    ...sample,
+    titleId: item?.id ?? `plex:${serverId}:${itemId}`,
+    title,
+    year: item?.year ?? 0,
+    url: sample.url,
+    kind: "mp4",
+    variants: [
+      {
+        id: "source",
+        label: "Source",
+        url: sample.url,
+        kind: "mp4",
+      },
+    ],
+    defaultVariantId: "source",
+    durationSec: sample.durationSec,
+    poster: item?.posterUrl ?? "",
+    sourcePage: webUrl,
+    sourceName: "Plex preview sample",
+    licenseLabel: "Preview sample · CC BY 3.0, not from your server",
+    playSessionId: undefined,
+    itemId,
+    serverId,
+    resumePositionSec,
+    preview: true,
+  };
+}
+
 
 function demoProgress(titleId: string): ProgressSummary | undefined {
   const seed = resumeSeeds.find((item) => item.titleId === titleId);

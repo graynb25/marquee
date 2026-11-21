@@ -987,7 +987,7 @@
 
         <p class="panel-note">
           {desktop
-            ? "Marquee reads Plex libraries with the token in the X-Plex-Token header. The token is stored in Windows Credential Manager under plex:<serverId> and never written to SQLite, a URL or a log line. Posters and stills use the loopback proxy. Playback arrives with the Plex player."
+            ? "Marquee reads Plex libraries with the token in the X-Plex-Token header. The token is stored in Windows Credential Manager under plex:<serverId> and never written to SQLite, a URL or a log line. Posters and stills use the loopback proxy. Direct play also uses that proxy, with progress sent to the Plex timeline."
             : "This browser preview uses a sample Plex library and never contacts a server. The desktop app stores the token in Windows Credential Manager and reads the real server."}
         </p>
       </section>
@@ -1143,9 +1143,9 @@
           </p>
         {/if}
         <p class="panel-note about-note">
-          Jellyfin direct play, Plex library browsing, the public-domain player
-          and the extension host are in this build. Plex playback, transcoding,
-          Trakt and AniList are not.
+          Jellyfin and Plex direct play, Plex library browsing, the public-domain
+          player and the extension host are in this build. Transcoding, Trakt
+          and AniList are not.
         </p>
       </section>
 

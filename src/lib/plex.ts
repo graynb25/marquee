@@ -28,6 +28,17 @@ export function plexItemPath(serverId: string, itemId: string): string {
   return `#/plex/${encodeURIComponent(serverId)}/${encodeURIComponent(itemId)}`;
 }
 
+/** The Plex web item page. The Plex token is added by the browser, never here. */
+export function plexWebItemUrl(
+  baseUrl: string,
+  machineId: string,
+  itemId: string,
+): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  const key = encodeURIComponent(`/library/metadata/${itemId}`);
+  return `${base}/web/index.html#!/server/${encodeURIComponent(machineId)}/details?key=${key}`;
+}
+
 export function plexItemHref(item: MediaItem): string {
   return plexItemPath(item.serverId, item.itemId);
 }

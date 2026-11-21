@@ -205,8 +205,8 @@
     <h2 id="plex-setup-title">Connect your Plex server</h2>
     <p class="setup-copy">
       Add the server address and a Plex token in Settings. Marquee reads your
-      movie and show libraries, posters and episode stills from your own server.
-      Playback arrives with the Plex player.
+      movie and show libraries, posters and episode stills from your own server,
+      and plays browser-compatible direct streams in the Marquee player.
     </p>
     <div class="setup-actions">
       <button class="button-paper" onclick={openSettings}>

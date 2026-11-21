@@ -351,7 +351,7 @@
       icon="server"
       title="Plex lives on its own shelf"
       body={app.plexConnected
-        ? "Browse your Plex movie and show libraries, posters and episodes there. Playback arrives with the Plex player."
+        ? "Browse your Plex movie and show libraries, posters and episodes there. Play a browser-compatible file in the Marquee player."
         : "Connect a Plex server in Settings to browse its libraries."}
       primaryLabel={app.plexConnected ? "Open Plex" : "Open Settings"}
       onPrimary={() => router.navigate(app.plexConnected ? "/plex" : "/settings")}
