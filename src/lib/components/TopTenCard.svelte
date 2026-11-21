@@ -21,6 +21,7 @@
         alt={`${title.title} poster`}
         title={title.title}
         accent={title.accent}
+        width={224}
       />
     </span>
     <span class="name">{title.title}</span>

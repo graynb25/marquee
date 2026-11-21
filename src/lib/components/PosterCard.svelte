@@ -34,6 +34,7 @@
         alt={`${title.title} poster`}
         title={title.title}
         accent={title.accent}
+        width={296}
       />
       {#if badge === null}
         <span class="sr-only">No score</span>

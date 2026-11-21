@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { backdropUrl, logoUrl } from "../data/tmdb";
+  import { resolveImageUrl } from "../images";
   import RatingBadge from "./RatingBadge.svelte";
   import {
     formatRemaining,
@@ -32,11 +33,14 @@
   let paused = $state(false);
   let loadedLogoSrc = $state("");
   let failedLogoSrc = $state("");
+  let displayLogoSrc = $state("");
 
   const inList = $derived(app.isInMyList(title.id));
   const logoSrc = $derived(title.logoPath ? logoUrl(title.logoPath) : "");
   const hasLogo = $derived(logoSrc !== "" && failedLogoSrc !== logoSrc);
-  const logoLoaded = $derived(hasLogo && loadedLogoSrc === logoSrc);
+  const logoLoaded = $derived(
+    hasLogo && displayLogoSrc !== "" && loadedLogoSrc === displayLogoSrc,
+  );
   const remaining = $derived(
     progress ? Math.max(0, progress.totalMin - progress.positionMin) : 0,
   );
@@ -97,6 +101,21 @@
     };
   });
 
+  $effect(() => {
+    const source = logoSrc;
+    loadedLogoSrc = "";
+    displayLogoSrc = "";
+    if (!source) return;
+
+    let active = true;
+    void resolveImageUrl(source, 520).then((resolved) => {
+      if (active) displayLogoSrc = resolved;
+    });
+    return () => {
+      active = false;
+    };
+  });
+
   function handleLogoLoad(event: Event): void {
     const image = event.currentTarget;
     if (image instanceof HTMLImageElement) {
@@ -107,7 +126,7 @@
   function handleLogoError(event: Event): void {
     const image = event.currentTarget;
     if (image instanceof HTMLImageElement) {
-      failedLogoSrc = image.src;
+      failedLogoSrc = logoSrc;
     }
   }
 </script>
@@ -139,11 +158,11 @@
       <span class="title-fallback" class:logo-ready={hasLogo && logoLoaded}>
         {title.title}
       </span>
-      {#if hasLogo && title.logoPath}
+      {#if hasLogo && displayLogoSrc}
         <img
           class="title-logo"
           class:loaded={logoLoaded}
-          src={logoSrc}
+          src={displayLogoSrc}
           alt=""
           onload={handleLogoLoad}
           onerror={handleLogoError}

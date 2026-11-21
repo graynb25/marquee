@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { resolveImageUrl } from "../images";
+
   let {
     src,
     alt,
@@ -8,6 +10,7 @@
     className = "",
     objectPosition = "center",
     showFallbackTitle = true,
+    width,
   }: {
     src: string;
     alt: string;
@@ -17,13 +20,28 @@
     className?: string;
     objectPosition?: string;
     showFallbackTitle?: boolean;
+    width?: number;
   } = $props();
 
   let failed = $state(false);
+  let loaded = $state(false);
+  let displaySrc = $state("");
 
   $effect(() => {
-    src;
+    const source = src;
+    const targetWidth = width;
     failed = false;
+    loaded = false;
+    displaySrc = "";
+    if (!source) return;
+
+    let active = true;
+    void resolveImageUrl(source, targetWidth).then((resolved) => {
+      if (active) displaySrc = resolved;
+    });
+    return () => {
+      active = false;
+    };
   });
 </script>
 
@@ -31,13 +49,17 @@
   class="artwork {className}"
   style:--accent={accent}
 >
-  {#if src && !failed}
+  {#if displaySrc && !failed}
     <img
-      src={src}
+      class:loaded
+      src={displaySrc}
       {alt}
       loading={loading}
       decoding="async"
       style:object-position={objectPosition}
+      onload={() => {
+        loaded = true;
+      }}
       onerror={() => {
         failed = true;
       }}
@@ -66,8 +88,15 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
+    opacity: 0;
     transform: scale(var(--art-scale, 1));
-    transition: transform 320ms ease-out;
+    transition:
+      opacity 180ms ease-out,
+      transform 320ms ease-out;
+  }
+
+  img.loaded {
+    opacity: 1;
   }
 
   .fallback {
@@ -100,5 +129,11 @@
     line-height: 1.08;
     color: var(--ink);
     text-wrap: balance;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    img {
+      transition: none;
+    }
   }
 </style>

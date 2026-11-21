@@ -14,6 +14,7 @@
   } from "../api";
   import { providerById, providers } from "../data/demo";
   import { formatLastSeen, hostFromUrl, isPrivateHostInput } from "../jellyfin";
+  import { imageCacheStats, type ImageCacheStats } from "../images";
   import { getAppInfo, isTauri, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -22,6 +23,10 @@
   import ProviderMark from "./ProviderMark.svelte";
 
   let appInfo = $state<AppInfo | null>(null);
+  let cacheStats = $state<ImageCacheStats | null>(null);
+  let cacheStatus = $state<"loading" | "ready" | "error" | "preview">(
+    isTauri() ? "loading" : "preview",
+  );
   let keyInput = $state("");
   let keyMessage = $state("");
   let keyTone = $state<"info" | "success" | "error">("info");
@@ -74,7 +79,55 @@
       .catch(() => {
         appInfo = null;
       });
+    if (desktop) {
+      void imageCacheStats()
+        .then((stats) => {
+          cacheStats = stats;
+          cacheStatus = "ready";
+        })
+        .catch(() => {
+          cacheStatus = "error";
+        });
+    }
   });
+
+  const cacheUsed = $derived(cacheStats ? formatMegabytes(cacheStats.bytesUsed) : "");
+  const cacheLimit = $derived(
+    cacheStats ? formatMegabytes(cacheStats.byteLimit) : "512 MB",
+  );
+  const cachePercent = $derived(
+    cacheStats && cacheStats.byteLimit > 0
+      ? Math.min(
+          100,
+          Math.round((cacheStats.bytesUsed / cacheStats.byteLimit) * 100),
+        )
+      : 0,
+  );
+  const cacheValue = $derived.by(() => {
+    if (cacheStatus === "loading") return "Checking...";
+    if (cacheStatus === "preview") return "Desktop only";
+    if (cacheStatus === "error" || !cacheStats) return "Unavailable";
+    const files =
+      cacheStats.entryCount === 1
+        ? "1 file"
+        : `${cacheStats.entryCount.toLocaleString()} files`;
+    return `${files} · ${cacheUsed} of ${cacheLimit}`;
+  });
+
+  function formatMegabytes(bytes: number): string {
+    const megabytes = bytes / (1024 * 1024);
+    if (megabytes > 0 && megabytes < 0.1) return "<0.1 MB";
+    return `${megabytes.toFixed(megabytes > 0 && megabytes < 10 ? 1 : 0)} MB`;
+  }
+
+  function formatCacheDate(value: number | null): string {
+    if (!value) return "not recorded";
+    return new Date(value * 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  }
 
   function keyKindLabel(kind: string): string {
     if (kind === "api_key") return "v3 API key";
@@ -751,9 +804,37 @@
         <div class="fact"><span>Shell</span><span>{appInfo?.platform ?? "browser preview"}</span></div>
         <div class="fact"><span>Build</span><span>{app.demo ? "Demo catalogue" : "Live TMDB data"}</span></div>
         <div class="fact"><span>Stack</span><span>Tauri 2 · Rust · Svelte 5</span></div>
+        <div class="fact"><span>Image cache</span><span class="num">{cacheValue}</span></div>
+        {#if cacheStatus === "ready" && cacheStats}
+          <span
+            class="cache-meter"
+            role="img"
+            aria-label={`Image cache ${cacheUsed} of ${cacheLimit}`}
+          >
+            <i style:width="{cachePercent}%"></i>
+          </span>
+          <p class="panel-note cache-note">
+            {#if cacheStats.entryCount === 0}
+              Posters and logos cache on first view. Unused files expire after
+              30 days.
+            {:else}
+              Oldest entry {formatCacheDate(cacheStats.oldestEntryAt)}. Unused
+              files expire after 30 days.
+            {/if}
+          </p>
+        {:else if cacheStatus === "preview"}
+          <p class="panel-note cache-note">
+            The browser preview loads TMDB artwork directly. The disk cache runs
+            in the desktop app.
+          </p>
+        {:else if cacheStatus === "error"}
+          <p class="panel-note cache-note">
+            The cache stat could not be read. Artwork still loads from TMDB.
+          </p>
+        {/if}
         <p class="panel-note about-note">
-          Jellyfin browsing is in this slice. Jellyfin playback, Plex, libmpv
-          and the extension host are intentionally not.
+          Jellyfin direct play, the public-domain player and the extension host
+          are in this build. Plex, transcoding, Trakt and AniList are not.
         </p>
       </section>
 
@@ -1339,6 +1420,26 @@
 
   .about-note {
     margin-top: 10px;
+  }
+
+  .cache-meter {
+    display: block;
+    height: 3px;
+    margin: 2px 0 8px;
+    overflow: hidden;
+    border-radius: 3px;
+    background: var(--line);
+  }
+
+  .cache-meter i {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--ember);
+  }
+
+  .cache-note {
+    margin-top: 2px;
   }
 
   .attribution-row {
