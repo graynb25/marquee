@@ -148,7 +148,10 @@ pub fn normalize_media_item(
         original_title,
         year: year_from_date(date),
         end_year: None,
-        overview: item.overview.clone(),
+        overview: item
+            .overview
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
         tagline: None,
         runtime_min: None,
         status: None,
@@ -243,7 +246,10 @@ pub fn normalize_movie_detail(
         original_title: raw.original_title.clone(),
         year: year_from_date(raw.release_date.as_deref()),
         end_year: None,
-        overview: raw.overview.clone(),
+        overview: raw
+            .overview
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
         tagline: raw.tagline.clone().filter(|value| !value.trim().is_empty()),
         runtime_min: raw.runtime.filter(|value| *value > 0),
         status: raw.status.clone(),
@@ -351,7 +357,10 @@ pub fn normalize_tv_detail(raw: &TvDetailRaw, region: &str, fetched_at: i64) -> 
         original_title: raw.original_name.clone(),
         year: year_from_date(raw.first_air_date.as_deref()),
         end_year: year_from_date(raw.last_air_date.as_deref()),
-        overview: raw.overview.clone(),
+        overview: raw
+            .overview
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
         tagline: raw.tagline.clone().filter(|value| !value.trim().is_empty()),
         runtime_min: raw
             .episode_run_time
