@@ -99,7 +99,8 @@ Reference screenshots live in `docs/screenshots/`:
 - The hero primary action is state-aware. With progress and a matching provider,
   it says "Continue on Max · 94 min left" and opens the provider search in the
   browser. Without progress it says "Search on Max" or "Open JustWatch"; with no
-  usable offer it opens the title detail instead of pretending to play.
+  usable offer it says "Where to watch" and opens the title detail at the
+  availability block instead of pretending to play.
 - Trending comes from `TMDB trending today`. Top 10 comes from
   `TMDB top rated this week`, truncated to ten cards.
 - Continue watching comes from `libraryList` progress when live, sorted by

@@ -35,8 +35,10 @@
 
   let {
     detail,
+    focusWatch = false,
   }: {
     detail: CatalogueDetail;
+    focusWatch?: boolean;
   } = $props();
 
   const isSeries = $derived(
@@ -76,6 +78,14 @@
     if (loadedSeason === season || episodeStatus === "loading") return;
     if (failedSeason === season) return;
     void loadSeason(season);
+  });
+
+  $effect(() => {
+    if (!focusWatch) return;
+    const frame = requestAnimationFrame(() =>
+      scrollToSection("where-to-watch"),
+    );
+    return () => cancelAnimationFrame(frame);
   });
 
   const episodesForSeason = $derived(

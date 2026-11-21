@@ -8,7 +8,7 @@ export type Route =
   | { name: "settings" }
   | { name: "help" }
   | { name: "search"; query: string }
-  | { name: "detail"; id: string }
+  | { name: "detail"; id: string; focus?: "watch" }
   | { name: "not-found"; path: string };
 
 export type RouteName = Route["name"];
@@ -57,7 +57,14 @@ function parseRoute(hash: string): Route {
       return { name: "search", query: query.get("q") ?? "" };
     case "detail": {
       const id = segments[1];
-      return id ? { name: "detail", id: decode(id) } : { name: "not-found", path };
+      if (!id) return { name: "not-found", path };
+      return {
+        name: "detail",
+        id: decode(id),
+        ...(query.get("watch") === "1"
+          ? { focus: "watch" as const }
+          : {}),
+      };
     }
     default:
       return { name: "not-found", path };

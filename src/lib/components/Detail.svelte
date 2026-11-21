@@ -15,8 +15,10 @@
 
   let {
     id,
+    focusWatch = false,
   }: {
     id: string;
+    focusWatch?: boolean;
   } = $props();
 
   let status = $state<"loading" | "ready" | "error" | "missing">("loading");
@@ -53,7 +55,7 @@
 </script>
 
 {#if status === "ready" && detail}
-  <DetailView {detail} />
+  <DetailView {detail} {focusWatch} />
 {:else if status === "missing"}
   <NotFound
     message="That title is not on the reel."

@@ -32,7 +32,7 @@
 {:else if route.name === "search"}
   <SearchPage initialQuery={route.query} />
 {:else if route.name === "detail"}
-  <Detail id={route.id} />
+  <Detail id={route.id} focusWatch={route.focus === "watch"} />
 {:else}
   <NotFound
     message="That screen is not on the reel."

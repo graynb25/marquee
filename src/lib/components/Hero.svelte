@@ -167,7 +167,7 @@
           if (target) {
             void openOfferTarget(target, title.id);
           } else {
-            router.navigate(`/detail/${title.id}`);
+            router.navigate(`/detail/${encodeURIComponent(title.id)}?watch=1`);
           }
         }}
         title={target
