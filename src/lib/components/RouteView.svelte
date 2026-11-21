@@ -6,6 +6,8 @@
   import HelpPage from "./HelpPage.svelte";
   import HistoryPage from "./HistoryPage.svelte";
   import Home from "./Home.svelte";
+  import JellyfinDetail from "./JellyfinDetail.svelte";
+  import JellyfinPage from "./JellyfinPage.svelte";
   import MyListPage from "./MyListPage.svelte";
   import NotFound from "./NotFound.svelte";
   import Player from "./Player.svelte";
@@ -23,6 +25,10 @@
   <BrowsePage scope="series" />
 {:else if route.name === "anime"}
   <BrowsePage scope="anime" />
+{:else if route.name === "jellyfin"}
+  <JellyfinPage />
+{:else if route.name === "jellyfin-item"}
+  <JellyfinDetail serverId={route.serverId} itemId={route.itemId} />
 {:else if route.name === "my-list"}
   <MyListPage />
 {:else if route.name === "history"}

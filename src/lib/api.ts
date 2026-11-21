@@ -16,7 +16,7 @@ import {
   upNextSeeds,
 } from "./data/demo";
 import { genreLabel, kindForScope, type BrowseScope, type BrowseSort } from "./browse";
-import { providerLogoUrl } from "./data/tmdb";
+import { backdropUrl, posterUrl, providerLogoUrl } from "./data/tmdb";
 import { isTauri } from "./ipc";
 import {
   builtinPlaybackPlan,
@@ -52,6 +52,10 @@ export type ApiErrorCode =
   | "OFFER_UNAVAILABLE"
   | "OPENER_ERROR"
   | "PLAYBACK_REJECTED"
+  | "MEDIA_SERVER_UNREACHABLE"
+  | "MEDIA_SERVER_AUTH"
+  | "MEDIA_SERVER_INVALID"
+  | "MEDIA_SERVER_DENIED"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -488,6 +492,7 @@ export interface Bootstrap {
   tmdbKeyKind: string;
   providers: ApiProvider[];
   sources: SourceState;
+  mediaServers: MediaServerSummary[];
 }
 
 export interface TmdbKeyResult {
@@ -502,6 +507,89 @@ export interface TmdbTestResult {
   message: string;
   checkedAt: number;
 }
+
+export type MediaServerKind = "jellyfin";
+
+export interface MediaServerSummary {
+  id: string;
+  kind: MediaServerKind;
+  name: string;
+  baseUrl: string;
+  userId: string;
+  userName: string | null;
+  version: string | null;
+  createdAt: number;
+  lastSeenAt: number | null;
+  tokenPresent: boolean;
+}
+
+export interface MediaServerAddInput {
+  baseUrl: string;
+  username: string;
+  password: string;
+  name?: string | null;
+  allowPrivateNetwork?: boolean;
+}
+
+export interface MediaServerBrowseInput {
+  serverId: string;
+  parentId?: string | null;
+  query?: string | null;
+  page?: number;
+  perPage?: number;
+}
+
+export interface MediaServerHealth {
+  serverId: string;
+  ok: boolean;
+  serverName: string;
+  version: string;
+  userName: string;
+  checkedAt: number;
+  message: string;
+}
+
+export type MediaItemKind =
+  | "movie"
+  | "series"
+  | "season"
+  | "episode"
+  | "view"
+  | "folder";
+
+export interface MediaItem {
+  id: string;
+  serverId: string;
+  itemId: string;
+  kind: MediaItemKind;
+  title: string;
+  year: number | null;
+  overview: string | null;
+  posterUrl: string | null;
+  backdropUrl: string | null;
+  runtimeSec: number | null;
+  parentId: string | null;
+  seriesId: string | null;
+  season: number | null;
+  episode: number | null;
+  playedPercent: number | null;
+  lastSyncedAt: number;
+}
+
+export interface MediaItemPage {
+  serverId: string;
+  parentId: string | null;
+  parent: MediaItem | null;
+  items: MediaItem[];
+  page: number;
+  hasNext: boolean;
+  total: number;
+  source: string;
+  stale: boolean;
+  fetchedAt: number;
+}
+
+export type DemoJellyfinState = "connected" | "empty" | "setup";
 
 export type CatalogueTitle = Title & {
   inLibrary: boolean;
@@ -541,8 +629,18 @@ export interface CatalogueCalendarEntry extends Omit<ApiCalendarEntry, "title"> 
 }
 
 const DEMO_NOW = Math.floor(Date.now() / 1000);
+const DEMO_JELLYFIN_SERVER_ID = "demo-jellyfin";
 
 let demoCatalogueOverride = false;
+let demoJellyfinState: DemoJellyfinState = "connected";
+
+export function setDemoJellyfinState(value: DemoJellyfinState): void {
+  demoJellyfinState = value;
+}
+
+export function getDemoJellyfinState(): DemoJellyfinState {
+  return demoJellyfinState;
+}
 
 export function setDemoCatalogueOverride(value: boolean): void {
   demoCatalogueOverride = value;
@@ -771,6 +869,38 @@ export async function tmdbClearKey(): Promise<TmdbKeyResult> {
   return call<TmdbKeyResult>("tmdb_clear_key", {});
 }
 
+export async function mediaServerList(): Promise<MediaServerSummary[]> {
+  if (!isTauri()) return demoMediaServerList();
+  return call<MediaServerSummary[]>("media_server_list", {});
+}
+
+export async function mediaServerAdd(
+  input: MediaServerAddInput,
+): Promise<MediaServerSummary> {
+  if (!isTauri()) return demoMediaServerAdd(input);
+  return call<MediaServerSummary>("media_server_add", { input });
+}
+
+export async function mediaServerTest(serverId: string): Promise<MediaServerHealth> {
+  if (!isTauri()) return demoMediaServerHealth(serverId);
+  return call<MediaServerHealth>("media_server_test", { serverId });
+}
+
+export async function mediaServerRemove(serverId: string): Promise<void> {
+  if (!isTauri()) {
+    demoJellyfinState = "setup";
+    return;
+  }
+  await call<void>("media_server_remove", { serverId });
+}
+
+export async function mediaServerBrowse(
+  input: MediaServerBrowseInput,
+): Promise<MediaItemPage> {
+  if (!isTauri()) return demoMediaServerBrowse(input);
+  return call<MediaItemPage>("media_server_browse", { input });
+}
+
 export function describeApiError(error: unknown): string {
   if (error instanceof ApiCallError) {
     const retry =
@@ -969,6 +1099,263 @@ function demoBootstrap(): Bootstrap {
       subscribedProviders: settings.subscribedProviders,
       localServers: settings.localServers,
     },
+    mediaServers: demoMediaServerList(),
+  };
+}
+
+export function demoMediaServerList(): MediaServerSummary[] {
+  if (demoJellyfinState === "setup") return [];
+  return [
+    {
+      id: DEMO_JELLYFIN_SERVER_ID,
+      kind: "jellyfin",
+      name: "Living Room Jellyfin",
+      baseUrl: "http://192.168.1.20:8096",
+      userId: "demo-user",
+      userName: "alex",
+      version: "10.10.7",
+      createdAt: DEMO_NOW - 86_400,
+      lastSeenAt: DEMO_NOW - 120,
+      tokenPresent: true,
+    },
+  ];
+}
+
+function demoMediaServerAdd(input: MediaServerAddInput): MediaServerSummary {
+  if (input.baseUrl.trim().length === 0) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_INVALID",
+      message: "Enter the Jellyfin server address.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  if (input.username.trim().length === 0 || input.password.length === 0) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_INVALID",
+      message: "Enter the Jellyfin username and password.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  demoJellyfinState = "connected";
+  const server = demoMediaServerList()[0];
+  if (!server) throw new Error("The demo server is unavailable.");
+  return { ...server, name: input.name?.trim() || server.name };
+}
+
+function demoMediaServerHealth(serverId: string): MediaServerHealth {
+  const server = demoMediaServerList().find((item) => item.id === serverId);
+  if (!server) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_AUTH",
+      message: "No Jellyfin access token is stored. Connect the server again.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return {
+    serverId,
+    ok: true,
+    serverName: server.name,
+    version: server.version ?? "",
+    userName: server.userName ?? "",
+    checkedAt: DEMO_NOW,
+    message: "Preview only. No Jellyfin server was contacted.",
+  };
+}
+
+function demoMediaItem(
+  title: Title,
+  kind: MediaItem["kind"],
+  parentId: string | null,
+): MediaItem {
+  const progress = demoProgress(title.id);
+  return {
+    id: `jellyfin:${DEMO_JELLYFIN_SERVER_ID}:demo-${title.id}`,
+    serverId: DEMO_JELLYFIN_SERVER_ID,
+    itemId: `demo-${title.id}`,
+    kind,
+    title: title.title,
+    year: title.year,
+    overview: title.synopsis,
+    posterUrl: posterUrl(title.posterPath),
+    backdropUrl: backdropUrl(title.backdropPath),
+    runtimeSec: title.runtimeMin ? title.runtimeMin * 60 : null,
+    parentId,
+    seriesId: null,
+    season: null,
+    episode: null,
+    playedPercent: progress?.percent ?? null,
+    lastSyncedAt: DEMO_NOW,
+  };
+}
+
+function demoLibraryViews(): MediaItem[] {
+  return [
+    {
+      id: `jellyfin:${DEMO_JELLYFIN_SERVER_ID}:demo-view-movies`,
+      serverId: DEMO_JELLYFIN_SERVER_ID,
+      itemId: "demo-view-movies",
+      kind: "view",
+      title: "Movies",
+      year: null,
+      overview: "Films on the Living Room server.",
+      posterUrl: null,
+      backdropUrl: null,
+      runtimeSec: null,
+      parentId: null,
+      seriesId: null,
+      season: null,
+      episode: null,
+      playedPercent: null,
+      lastSyncedAt: DEMO_NOW,
+    },
+    {
+      id: `jellyfin:${DEMO_JELLYFIN_SERVER_ID}:demo-view-shows`,
+      serverId: DEMO_JELLYFIN_SERVER_ID,
+      itemId: "demo-view-shows",
+      kind: "view",
+      title: "Shows",
+      year: null,
+      overview: "Series and episodes on the Living Room server.",
+      posterUrl: null,
+      backdropUrl: null,
+      runtimeSec: null,
+      parentId: null,
+      seriesId: null,
+      season: null,
+      episode: null,
+      playedPercent: null,
+      lastSyncedAt: DEMO_NOW,
+    },
+  ];
+}
+
+function demoMovieLibrary(): MediaItem[] {
+  return [
+    "dune-part-two",
+    "oppenheimer",
+    "mad-max-fury-road",
+    "interstellar",
+    "the-dark-knight",
+    "blade-runner-2049",
+    "the-matrix",
+    "fight-club",
+  ]
+    .map((id) => titleById(id))
+    .filter((title): title is Title => title !== undefined)
+    .map((title) => demoMediaItem(title, "movie", "demo-view-movies"));
+}
+
+function demoSeriesLibrary(): MediaItem[] {
+  return ["breaking-bad", "severance", "andor", "arcane"]
+    .map((id) => titleById(id))
+    .filter((title): title is Title => title !== undefined)
+    .map((title) => demoMediaItem(title, "series", "demo-view-shows"));
+}
+
+function demoSeriesEpisodeItems(series: Title): MediaItem[] {
+  if (series.id === "breaking-bad") {
+    return breakingBadEpisodes
+      .filter((episode) => episode.season === 5)
+      .map((episode) => ({
+        id: `jellyfin:${DEMO_JELLYFIN_SERVER_ID}:demo-bb-s${episode.season}e${episode.number}`,
+        serverId: DEMO_JELLYFIN_SERVER_ID,
+        itemId: `demo-bb-s${episode.season}e${episode.number}`,
+        kind: "episode" as const,
+        title: episode.title,
+        year: 2013,
+        overview: "A season five episode from the Living Room server.",
+        posterUrl: null,
+        backdropUrl: backdropUrl(series.backdropPath),
+        runtimeSec: (episode.runtimeMin ?? 47) * 60,
+        parentId: `demo-${series.id}`,
+        seriesId: `demo-${series.id}`,
+        season: episode.season,
+        episode: episode.number,
+        playedPercent: demoProfile.watchedEpisodes.includes(
+          episodeKey(series.id, episode.season, episode.number),
+        )
+          ? 100
+          : null,
+        lastSyncedAt: DEMO_NOW,
+      }));
+  }
+  const seed = upNextSeeds.find((item) => item.titleId === series.id);
+  if (!seed) return [];
+  return [
+    {
+      id: `jellyfin:${DEMO_JELLYFIN_SERVER_ID}:demo-${series.id}-s${seed.season}e${seed.number}`,
+      serverId: DEMO_JELLYFIN_SERVER_ID,
+      itemId: `demo-${series.id}-s${seed.season}e${seed.number}`,
+      kind: "episode",
+      title: seed.episodeTitle,
+      year: series.year,
+      overview: "",
+      posterUrl: null,
+      backdropUrl: backdropUrl(series.backdropPath),
+      runtimeSec: (series.avgEpisodeMin ?? 45) * 60,
+      parentId: `demo-${series.id}`,
+      seriesId: `demo-${series.id}`,
+      season: seed.season,
+      episode: seed.number,
+      playedPercent: null,
+      lastSyncedAt: DEMO_NOW,
+    },
+  ];
+}
+
+function demoMediaServerBrowse(input: MediaServerBrowseInput): MediaItemPage {
+  const parentId = input.parentId ?? null;
+  let parent: MediaItem | null = null;
+  let items: MediaItem[] = [];
+
+  if (parentId === null || parentId.length === 0) {
+    items = demoLibraryViews();
+  } else if (parentId === "demo-view-movies") {
+    parent = demoLibraryViews()[0] ?? null;
+    items = demoMovieLibrary();
+  } else if (parentId === "demo-view-shows") {
+    parent = demoLibraryViews()[1] ?? null;
+    items = demoSeriesLibrary();
+  } else {
+    const match = /^demo-(.+)$/.exec(parentId);
+    const title = match?.[1] ? titleById(match[1]) : undefined;
+    if (title) {
+      const kind = title.kind === "film" ? "movie" : "series";
+      parent = demoMediaItem(title, kind, kind === "movie" ? "demo-view-movies" : "demo-view-shows");
+      items = kind === "series" ? demoSeriesEpisodeItems(title) : [];
+    }
+  }
+
+  if (demoJellyfinState === "empty" && parentId !== null) {
+    items = [];
+  }
+
+  const query = input.query?.trim().toLowerCase() ?? "";
+  if (query.length > 0) {
+    items = items.filter((item) => item.title.toLowerCase().includes(query));
+  }
+  if (parentId === null || parentId.length === 0) {
+    items = items.filter(
+      (item) => item.kind === "view" && item.title.toLowerCase().includes(query),
+    );
+  }
+
+  const page = Math.max(1, input.page ?? 1);
+  const perPage = Math.max(1, input.perPage ?? 40);
+  const start = (page - 1) * perPage;
+  const sliced = items.slice(start, start + perPage);
+
+  return {
+    serverId: input.serverId,
+    parentId,
+    parent,
+    items: sliced,
+    page,
+    hasNext: start + perPage < items.length,
+    total: items.length,
+    source: "Jellyfin",
+    stale: false,
+    fetchedAt: DEMO_NOW,
   };
 }
 

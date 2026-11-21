@@ -2,11 +2,17 @@
   import { onMount } from "svelte";
   import {
     describeApiError,
+    mediaServerAdd,
+    mediaServerRemove,
+    mediaServerTest,
     tmdbClearKey,
     tmdbSetKey,
     tmdbTestKey,
+    type DemoJellyfinState,
+    type MediaServerSummary,
   } from "../api";
-  import { providers } from "../data/demo";
+  import { providerById, providers } from "../data/demo";
+  import { formatLastSeen, hostFromUrl, isPrivateHostInput } from "../jellyfin";
   import { getAppInfo, isTauri, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -20,13 +26,39 @@
   let keyTone = $state<"info" | "success" | "error">("info");
   let keyBusy = $state<"save" | "test" | "clear" | null>(null);
 
+  let jellyfinUrl = $state("");
+  let jellyfinUsername = $state("");
+  let jellyfinPassword = $state("");
+  let jellyfinGrant = $state(false);
+  let jellyfinAddOpen = $state(false);
+  let jellyfinBusy = $state<"add" | "test" | "remove" | null>(null);
+  let jellyfinMessage = $state("");
+  let jellyfinTone = $state<"info" | "success" | "error">("info");
+  let jellyfinTestId = $state("");
+  let jellyfinRemoveId = $state("");
+  let jellyfinPreview = $state<DemoJellyfinState>("connected");
+
   const streaming = $derived(providers.filter((provider) => !provider.local));
-  const local = $derived(providers.filter((provider) => provider.local));
+  const local = $derived(
+    providers.filter((provider) => provider.local && provider.id !== "jellyfin"),
+  );
   const desktop = $derived(isTauri());
   const live = $derived(!app.demo);
+  const jellyfinServers = $derived(app.mediaServers);
+  const jellyfinPrivate = $derived(isPrivateHostInput(jellyfinUrl));
+  const jellyfinHost = $derived(hostFromUrl(jellyfinUrl) || "this address");
+  const jellyfinConnected = $derived(
+    jellyfinServers.filter((server) => server.tokenPresent).length,
+  );
+  const canConnect = $derived(
+    jellyfinUrl.trim().length > 0 &&
+      jellyfinUsername.trim().length > 0 &&
+      jellyfinPassword.length > 0 &&
+      (!jellyfinPrivate || jellyfinGrant),
+  );
 
   onMount(() => {
-    void app.initRuntime();
+    void app.initRuntime().then(() => app.refreshMediaServers());
     void getAppInfo()
       .then((info) => {
         appInfo = info;
@@ -106,6 +138,108 @@
     app.resetDemo();
     keyMessage = "";
     keyTone = "info";
+  }
+
+  async function connectJellyfin(): Promise<void> {
+    const url = jellyfinUrl.trim();
+    if (url.length === 0) {
+      jellyfinMessage = "Enter the Jellyfin server address.";
+      jellyfinTone = "error";
+      return;
+    }
+    if (jellyfinUsername.trim().length === 0 || jellyfinPassword.length === 0) {
+      jellyfinMessage = "Enter the Jellyfin username and password.";
+      jellyfinTone = "error";
+      return;
+    }
+    if (jellyfinPrivate && !jellyfinGrant) {
+      jellyfinMessage =
+        "Grant Marquee permission to contact this private network address before Connect.";
+      jellyfinTone = "error";
+      return;
+    }
+
+    jellyfinBusy = "add";
+    jellyfinMessage = "";
+    try {
+      const server = await mediaServerAdd({
+        baseUrl: url,
+        username: jellyfinUsername.trim(),
+        password: jellyfinPassword,
+        allowPrivateNetwork: jellyfinPrivate ? jellyfinGrant : false,
+      });
+      jellyfinPassword = "";
+      jellyfinGrant = false;
+      jellyfinAddOpen = false;
+      jellyfinPreview = "connected";
+      await app.refreshMediaServers();
+      jellyfinMessage = desktop
+        ? `${server.name} connected. Marquee can read its libraries.`
+        : "Sample Jellyfin library connected in the preview. No server was contacted.";
+      jellyfinTone = "success";
+    } catch (error) {
+      jellyfinMessage = describeApiError(error);
+      jellyfinTone = "error";
+    } finally {
+      jellyfinBusy = null;
+    }
+  }
+
+  async function testJellyfin(server: MediaServerSummary): Promise<void> {
+    jellyfinBusy = "test";
+    jellyfinTestId = server.id;
+    jellyfinRemoveId = "";
+    jellyfinMessage = "";
+    try {
+      const health = await mediaServerTest(server.id);
+      await app.refreshMediaServers();
+      jellyfinMessage = desktop
+        ? `${health.serverName} answered as ${health.userName}. Jellyfin ${health.version || "version unknown"}.`
+        : health.message;
+      jellyfinTone = "success";
+    } catch (error) {
+      jellyfinMessage = describeApiError(error);
+      jellyfinTone = "error";
+    } finally {
+      jellyfinBusy = null;
+      jellyfinTestId = "";
+    }
+  }
+
+  async function removeJellyfin(server: MediaServerSummary): Promise<void> {
+    if (jellyfinRemoveId !== server.id) {
+      jellyfinRemoveId = server.id;
+      jellyfinMessage = `Remove ${server.name}? Click Confirm remove to delete the saved connection.`;
+      jellyfinTone = "info";
+      return;
+    }
+    jellyfinBusy = "remove";
+    jellyfinMessage = "";
+    try {
+      await mediaServerRemove(server.id);
+      jellyfinRemoveId = "";
+      await app.refreshMediaServers();
+      jellyfinPreview = app.jellyfinConnected ? "connected" : "setup";
+      jellyfinMessage = "Jellyfin server removed. Its access token was deleted from Windows Credential Manager.";
+      jellyfinTone = "info";
+    } catch (error) {
+      jellyfinMessage = describeApiError(error);
+      jellyfinTone = "error";
+    } finally {
+      jellyfinBusy = null;
+    }
+  }
+
+  async function previewJellyfin(state: DemoJellyfinState): Promise<void> {
+    jellyfinPreview = state;
+    await app.setJellyfinPreview(state);
+    jellyfinMessage =
+      state === "setup"
+        ? "Setup preview. Add a server in the form above."
+        : state === "empty"
+          ? "Empty library preview. The server answers with no films or series."
+          : "Sample library preview is back.";
+    jellyfinTone = "info";
   }
 
   async function previewFirstRun(): Promise<void> {
@@ -209,7 +343,7 @@
             <p>Declare subscriptions, or connect a local server.</p>
           </div>
           <span class="state-summary num">
-            {app.subscribedCount} subscribed · {app.localCount} connected
+            {app.subscribedCount} subscribed · {app.localCount} local · {jellyfinConnected} Jellyfin
           </span>
         </div>
 
@@ -257,10 +391,204 @@
             </div>
           {/each}
           <p class="panel-note">
-            The toggle is saved on this device. No Jellyfin or Plex server is
-            contacted in this slice.
+            Plex remains a saved toggle in this slice. Jellyfin has its own
+            connection panel below.
           </p>
         </div>
+      </section>
+
+      <section class="panel" aria-labelledby="jellyfin-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="jellyfin-title">Jellyfin</h2>
+            <p>A server on your network, read by Marquee directly.</p>
+          </div>
+          <span class="key-status">
+            {jellyfinConnected > 0
+              ? `${jellyfinConnected} connected`
+              : "Setup needed"}
+          </span>
+        </div>
+
+        {#each jellyfinServers as server (server.id)}
+          <div class="server-card">
+            <div class="server-main">
+              <span class="server-logo">
+                <ProviderMark
+                  provider={providerById("jellyfin")}
+                  height={18}
+                  showLocalName={false}
+                />
+              </span>
+              <span class="server-copy">
+                <b>{server.name}</b>
+                <span>{server.baseUrl}{#if server.userName} · {server.userName}{/if}</span>
+                <span>
+                  Jellyfin {server.version ?? "version unknown"} · Last seen
+                  {formatLastSeen(server.lastSeenAt)}
+                </span>
+              </span>
+              <span class="server-state" class:on={server.tokenPresent}>
+                {server.tokenPresent ? "CONNECTED" : "SETUP NEEDED"}
+              </span>
+            </div>
+            <div class="server-actions">
+              <button
+                class="text-button"
+                onclick={() => void testJellyfin(server)}
+                disabled={jellyfinBusy !== null || !server.tokenPresent}
+              >
+                {jellyfinBusy === "test" && jellyfinTestId === server.id
+                  ? "Testing..."
+                  : "Test"}
+              </button>
+              <button
+                class="text-button danger"
+                onclick={() => void removeJellyfin(server)}
+                disabled={jellyfinBusy !== null}
+              >
+                {jellyfinRemoveId === server.id ? "Confirm remove" : "Remove"}
+              </button>
+            </div>
+          </div>
+        {/each}
+
+        {#if jellyfinServers.length === 0 || jellyfinAddOpen}
+          <div class="jellyfin-form">
+            <label class="field" for="jellyfin-url">
+              <span class="field-icon"><Icon name="server" size={17} /></span>
+              <span class="field-label">Server URL</span>
+              <input
+                id="jellyfin-url"
+                type="text"
+                inputmode="url"
+                placeholder="http://192.168.1.20:8096"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={jellyfinUrl}
+                oninput={() => {
+                  jellyfinGrant = false;
+                }}
+                disabled={jellyfinBusy !== null}
+              />
+            </label>
+            <label class="field" for="jellyfin-user">
+              <span class="field-icon"><Icon name="globe" size={17} /></span>
+              <span class="field-label">Username</span>
+              <input
+                id="jellyfin-user"
+                type="text"
+                autocomplete="username"
+                spellcheck="false"
+                bind:value={jellyfinUsername}
+                disabled={jellyfinBusy !== null}
+              />
+            </label>
+            <label class="field" for="jellyfin-password">
+              <span class="field-icon"><Icon name="key" size={17} /></span>
+              <span class="field-label">Password</span>
+              <input
+                id="jellyfin-password"
+                type="password"
+                autocomplete="new-password"
+                bind:value={jellyfinPassword}
+                disabled={jellyfinBusy !== null}
+              />
+            </label>
+
+            {#if jellyfinPrivate}
+              <div class="private-grant">
+                <p>
+                  <b>{jellyfinHost}</b> is a private network address. Marquee
+                  will not contact it until you grant permission.
+                </p>
+                <label class="grant-check">
+                  <input type="checkbox" bind:checked={jellyfinGrant} />
+                  <span>
+                    Allow Marquee to connect to this private network address.
+                    This grant covers only {jellyfinHost}.
+                  </span>
+                </label>
+                {#if jellyfinUrl.trim().toLowerCase().startsWith("http://")}
+                  <p class="http-warning">
+                    This address uses plain HTTP. The password and token are not
+                    encrypted on the network. Use HTTPS if the server supports
+                    it.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+
+            <div class="key-actions">
+              <button
+                class="button-line"
+                onclick={() => void connectJellyfin()}
+                disabled={!canConnect || jellyfinBusy !== null}
+              >
+                {jellyfinBusy === "add" ? "Connecting..." : "Connect"}
+              </button>
+              {#if jellyfinServers.length > 0}
+                <button
+                  class="text-button"
+                  onclick={() => {
+                    jellyfinAddOpen = false;
+                    jellyfinPassword = "";
+                    jellyfinGrant = false;
+                  }}
+                  disabled={jellyfinBusy !== null}
+                >
+                  Cancel
+                </button>
+              {/if}
+            </div>
+          </div>
+        {:else}
+          <button class="button-line" onclick={() => (jellyfinAddOpen = true)}>
+            <Icon name="plus" size={15} />
+            Add another server
+          </button>
+        {/if}
+
+        {#if jellyfinMessage}
+          <p
+            class="key-message"
+            class:error={jellyfinTone === "error"}
+            class:success={jellyfinTone === "success"}
+            role="status"
+          >
+            {jellyfinMessage}
+          </p>
+        {/if}
+
+        {#if !desktop}
+          <div class="preview-switch">
+            <span>Preview state</span>
+            <button
+              class:active={jellyfinPreview === "connected"}
+              onclick={() => void previewJellyfin("connected")}
+            >
+              Connected library
+            </button>
+            <button
+              class:active={jellyfinPreview === "empty"}
+              onclick={() => void previewJellyfin("empty")}
+            >
+              Empty library
+            </button>
+            <button
+              class:active={jellyfinPreview === "setup"}
+              onclick={() => void previewJellyfin("setup")}
+            >
+              Setup needed
+            </button>
+          </div>
+        {/if}
+
+        <p class="panel-note">
+          {desktop
+            ? "Marquee talks to the server directly. The access token is stored in Windows Credential Manager, sent only in the X-Emby-Token header and never written to the database or a URL. Playback arrives with the Jellyfin player."
+            : "This browser preview uses a sample Jellyfin library. The desktop app contacts the real server and keeps the access token in Windows Credential Manager."}
+        </p>
       </section>
 
       <section class="panel" aria-labelledby="metadata-title">
@@ -386,8 +714,8 @@
         <div class="fact"><span>Build</span><span>{app.demo ? "Demo catalogue" : "Live TMDB data"}</span></div>
         <div class="fact"><span>Stack</span><span>Tauri 2 · Rust · Svelte 5</span></div>
         <p class="panel-note about-note">
-          The extension host, player, Jellyfin and Plex clients and provider
-          deep links are intentionally not in this slice.
+          Jellyfin browsing is in this slice. Jellyfin playback, Plex, libmpv
+          and the extension host are intentionally not.
         </p>
       </section>
 
@@ -637,6 +965,160 @@
   .key-field input::placeholder {
     color: var(--muted);
     text-align: left;
+  }
+
+  .server-card {
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .server-card:first-of-type {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .server-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .server-logo {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--bg-2);
+  }
+
+  .server-copy {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .server-copy b {
+    overflow: hidden;
+    font-size: 13px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .server-copy span {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .server-state {
+    flex: none;
+    color: #d6a15a;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+
+  .server-state.on {
+    color: var(--ink-2);
+  }
+
+  .server-actions {
+    display: flex;
+    gap: 16px;
+    margin-top: 8px;
+    padding-left: 52px;
+  }
+
+  .server-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .text-button.danger:hover:not(:disabled) {
+    color: #e7a08b;
+  }
+
+  .jellyfin-form {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .jellyfin-form .field + .field {
+    margin-top: 8px;
+  }
+
+  .private-grant {
+    margin-top: 10px;
+    padding: 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--bg-2);
+  }
+
+  .private-grant p {
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .grant-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    margin-top: 9px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .grant-check input {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    accent-color: var(--ember);
+  }
+
+  .http-warning {
+    margin-top: 9px;
+    padding-top: 9px;
+    border-top: 1px solid var(--line);
+    color: #d6a15a;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .preview-switch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .preview-switch button {
+    padding: 4px 9px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .preview-switch button.active {
+    border-color: var(--ink-2);
+    color: var(--ink);
   }
 
   .key-actions {

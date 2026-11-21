@@ -949,7 +949,7 @@ export const initialSubscribed: ProviderId[] = [
   "apple-tv-plus",
 ];
 
-export const initialLocalConnected: ProviderId[] = ["jellyfin", "plex"];
+export const initialLocalConnected: ProviderId[] = ["plex"];
 
 export const initialHistory: HistoryEntry[] = [
   {

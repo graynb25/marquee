@@ -4,10 +4,12 @@
   import { catalogue } from "../data/catalogue.svelte";
   import { providerById, titleById } from "../data/demo";
   import { positionPercent } from "../format";
+  import { jellyfinItemHref, mediaItemToTitle } from "../jellyfin";
   import { PLAYBACK_FILM_ID } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import { home } from "../state/home.svelte";
+  import { jellyfinHome } from "../state/jellyfin.svelte";
   import type { Title } from "../types";
   import AttributionFooter from "./AttributionFooter.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -25,6 +27,7 @@
 
   onMount(() => {
     void home.load();
+    void jellyfinHome.load();
   });
 
   let catalogueEpoch = app.catalogueEpoch;
@@ -33,6 +36,16 @@
     if (epoch !== catalogueEpoch) {
       catalogueEpoch = epoch;
       void home.load();
+      void jellyfinHome.load();
+    }
+  });
+
+  let jellyfinEpoch = app.jellyfinEpoch;
+  $effect(() => {
+    const epoch = app.jellyfinEpoch;
+    if (epoch !== jellyfinEpoch) {
+      jellyfinEpoch = epoch;
+      void jellyfinHome.load();
     }
   });
 
@@ -250,6 +263,44 @@
       {/each}
     {/if}
   </Rail>
+
+  {#if app.jellyfinConnected && app.activeSource === "all"}
+    <Rail
+      title="From Jellyfin"
+      subtitle={`${jellyfinHome.server?.name ?? "Your server"}${app.demo ? " · Preview data" : ""}`}
+      seeAllPath="/jellyfin"
+    >
+      {#if jellyfinHome.status === "loading"}
+        <SkeletonRail variant="poster" count={7} />
+      {:else if jellyfinHome.status === "error"}
+        <InlineEmpty
+          icon="server"
+          title="Jellyfin could not load"
+          body={jellyfinHome.error}
+          actionLabel="Try again"
+          onAction={() => void jellyfinHome.load()}
+        />
+      {:else if jellyfinHome.items.length === 0}
+        <InlineEmpty
+          icon="server"
+          title="Your Jellyfin library is empty"
+          body="Marquee can reach the server but found no films or series. Add media to a library, then refresh."
+          actionLabel="Open Jellyfin"
+          onAction={() => router.navigate("/jellyfin")}
+        />
+      {:else}
+        {#each jellyfinHome.items as item (item.id)}
+          <PosterCard
+            title={mediaItemToTitle(item)}
+            href={jellyfinItemHref(item)}
+            badge="Jellyfin"
+            showList={false}
+            progressPercent={item.playedPercent ?? undefined}
+          />
+        {/each}
+      {/if}
+    </Rail>
+  {/if}
 
   <div id="trending-anchor">
     <Rail title="Trending" subtitle="TMDB trending today" seeAllPath="/movies">

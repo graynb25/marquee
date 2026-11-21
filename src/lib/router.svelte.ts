@@ -6,6 +6,8 @@ export type Route =
   | { name: "my-list" }
   | { name: "history" }
   | { name: "calendar" }
+  | { name: "jellyfin" }
+  | { name: "jellyfin-item"; serverId: string; itemId: string }
   | { name: "settings" }
   | { name: "help" }
   | { name: "search"; query: string }
@@ -53,6 +55,16 @@ function parseRoute(hash: string): Route {
       return { name: "history" };
     case "calendar":
       return { name: "calendar" };
+    case "jellyfin": {
+      const serverId = segments[1];
+      const itemId = segments[2];
+      if (!serverId || !itemId) return { name: "jellyfin" };
+      return {
+        name: "jellyfin-item",
+        serverId: decode(serverId),
+        itemId: decode(itemId),
+      };
+    }
     case "settings":
       return { name: "settings" };
     case "help":

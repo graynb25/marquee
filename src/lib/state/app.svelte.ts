@@ -6,8 +6,10 @@ import {
   libraryList,
   libraryRemove,
   libraryUpsert,
+  mediaServerList,
   progressSet,
   setDemoCatalogueOverride,
+  setDemoJellyfinState,
   settingsUpdate,
   toCatalogueHistoryEntry,
   toCatalogueLibraryEntry,
@@ -16,7 +18,9 @@ import {
   type CatalogueHistoryEntry,
   type CatalogueLibraryEntry,
   type CatalogueTitle,
+  type DemoJellyfinState,
   type LibraryStatus,
+  type MediaServerSummary,
   type ProgressSummary,
   type TmdbKeyResult,
 } from "../api";
@@ -119,6 +123,8 @@ class AppStore {
   schemaVersion = $state(0);
   runtimeError = $state("");
   catalogueEpoch = $state(0);
+  mediaServers = $state<MediaServerSummary[]>([]);
+  jellyfinEpoch = $state(0);
 
   libraryEntries = $state<CatalogueLibraryEntry[]>([]);
   libraryState = $state<"idle" | "loading" | "ready" | "error">("idle");
@@ -147,7 +153,24 @@ class AppStore {
   }
 
   get hasSources(): boolean {
-    return this.subscribed.length + this.localConnected.length > 0;
+    return (
+      this.subscribed.length +
+        this.localConnected.length +
+        (this.jellyfinConnected ? 1 : 0) >
+      0
+    );
+  }
+
+  get jellyfinConnected(): boolean {
+    return this.mediaServers.some((server) => server.tokenPresent);
+  }
+
+  get jellyfinServer(): MediaServerSummary | undefined {
+    return this.mediaServers.find((server) => server.tokenPresent);
+  }
+
+  get jellyfinServerCount(): number {
+    return this.mediaServers.length;
   }
 
   get liveData(): boolean {
@@ -370,6 +393,28 @@ class AppStore {
       this.localConnected = previousLocal;
       this.announce(`Could not save setup state. ${describeApiError(error)}`);
     }
+  }
+
+  async refreshMediaServers(): Promise<void> {
+    try {
+      this.mediaServers = await mediaServerList();
+      this.jellyfinEpoch += 1;
+    } catch (error) {
+      this.announce(`Could not read Jellyfin servers. ${describeApiError(error)}`);
+    }
+  }
+
+  async setJellyfinPreview(state: DemoJellyfinState): Promise<void> {
+    setDemoJellyfinState(state);
+    this.mediaServers = await mediaServerList();
+    this.jellyfinEpoch += 1;
+    this.announce(
+      state === "setup"
+        ? "Jellyfin setup preview ready"
+        : state === "empty"
+          ? "Empty Jellyfin library preview ready"
+          : "Jellyfin sample library ready",
+    );
   }
 
   applyKeyResult(result: TmdbKeyResult): void {
@@ -707,6 +752,7 @@ class AppStore {
     this.settings = payload.settings;
     this.subscribed = payload.settings.subscribedProviders.filter(isProviderId);
     this.localConnected = payload.settings.localServers.filter(isProviderId);
+    this.mediaServers = payload.mediaServers ?? [];
   }
 
   private async loadLibrary(): Promise<void> {

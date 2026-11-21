@@ -10,16 +10,23 @@
   let {
     title,
     progressPercent,
+    href,
+    badge,
+    showList = true,
   }: {
     title: Title;
     progressPercent?: number;
+    href?: string;
+    badge?: string | null;
+    showList?: boolean;
   } = $props();
 
   const inList = $derived(app.isInMyList(title.id));
+  const link = $derived(href ?? `#/detail/${title.id}`);
 </script>
 
 <article class="poster-card">
-  <a class="art-link" href={`#/detail/${title.id}`} aria-label={`Open ${title.title}`}>
+  <a class="art-link" href={link} aria-label={`Open ${title.title}`}>
     <span class="art">
       <Artwork
         src={posterUrl(title.posterPath)}
@@ -27,7 +34,11 @@
         title={title.title}
         accent={title.accent}
       />
-      {#if isBuiltinPlayableTitle(title.id)}
+      {#if badge === null}
+        <span class="sr-only">No score</span>
+      {:else if badge}
+        <span class="score num">{badge}</span>
+      {:else if isBuiltinPlayableTitle(title.id)}
         <span class="score public-domain">Public domain</span>
       {:else}
         <span class="score num">TMDB {title.score.toFixed(1)}</span>
@@ -37,17 +48,19 @@
       {/if}
     </span>
     <span class="name">{title.title}</span>
-    <span class="meta num">{title.year} · {kindLabel(title.kind)}</span>
+    <span class="meta num">{title.year || "Year TBA"} · {kindLabel(title.kind)}</span>
   </a>
-  <button
-    class="list-pill"
-    aria-pressed={inList}
-    aria-label={inList ? `Remove ${title.title} from My List` : `Add ${title.title} to My List`}
-    onclick={() => app.toggleMyList(title)}
-  >
-    <Icon name="bookmark" size={12} />
-    <span>{inList ? "In My List" : "My List"}</span>
-  </button>
+  {#if showList}
+    <button
+      class="list-pill"
+      aria-pressed={inList}
+      aria-label={inList ? `Remove ${title.title} from My List` : `Add ${title.title} to My List`}
+      onclick={() => app.toggleMyList(title)}
+    >
+      <Icon name="bookmark" size={12} />
+      <span>{inList ? "In My List" : "My List"}</span>
+    </button>
+  {/if}
 </article>
 
 <style>

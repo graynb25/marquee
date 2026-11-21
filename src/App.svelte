@@ -20,6 +20,8 @@
     switch (route.name) {
       case "detail":
         return `detail:${route.id}`;
+      case "jellyfin-item":
+        return `jellyfin:${route.serverId}:${route.itemId}`;
       case "watch":
         return `watch:${route.id}`;
       case "search":
@@ -48,6 +50,8 @@
       "my-list": "My List · Marquee",
       history: "History · Marquee",
       calendar: "Calendar · Marquee",
+      jellyfin: "Jellyfin · Marquee",
+      "jellyfin-item": "Jellyfin · Marquee",
       settings: "Settings · Marquee",
       help: "Help · Marquee",
       search: "Search · Marquee",

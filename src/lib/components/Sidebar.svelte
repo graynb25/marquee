@@ -10,7 +10,12 @@
   import ProviderMark from "./ProviderMark.svelte";
 
   const route = $derived(router.route);
-  const sidebarSources: ProviderId[] = ["netflix", "max", "jellyfin", "plex"];
+  const sidebarSources: ProviderId[] = ["netflix", "max", "plex"];
+  const jellyfin = providerById("jellyfin");
+  const jellyfinActive = $derived(
+    route.name === "jellyfin" || route.name === "jellyfin-item",
+  );
+  const otherSources = $derived(app.subscribed.length + app.localConnected.length > 0);
 
   const nextItem = $derived(
     upNextSeeds
@@ -95,6 +100,10 @@
     router.navigate("/home");
   }
 
+  function openJellyfin(): void {
+    router.navigate("/jellyfin");
+  }
+
   const browseItems: { name: RouteName; label: string; icon: IconName }[] = [
     { name: "home", label: "Home", icon: "home" },
     { name: "movies", label: "Movies", icon: "film" },
@@ -159,7 +168,28 @@
 
     <div class="nav-group sources">
       <h2 class="nav-label">Sources</h2>
-      {#if app.hasSources}
+      <button
+        class="nav-item source-item"
+        class:active={jellyfinActive}
+        aria-current={jellyfinActive ? "page" : undefined}
+        onclick={openJellyfin}
+        title={app.jellyfinConnected
+          ? `Open ${app.jellyfinServer?.name ?? "Jellyfin"}`
+          : "Setup needed: add a Jellyfin server in Settings"}
+      >
+        <span class="source-mark">
+          <ProviderMark provider={jellyfin} height={16} showLocalName={false} />
+        </span>
+        <span class="source-name">Jellyfin</span>
+        <span
+          class="src-state"
+          class:off={!app.jellyfinConnected}
+          class:setup={!app.jellyfinConnected}
+        >
+          {app.jellyfinConnected ? "CONNECTED" : "SETUP NEEDED"}
+        </span>
+      </button>
+      {#if otherSources}
         {#each sidebarSources as sourceId}
           {@const source = providerById(sourceId)}
           {@const state = app.sourceState(sourceId)}
@@ -195,7 +225,7 @@
           <Icon name="settings" size={14} />
           <span>Manage sources</span>
         </button>
-      {:else}
+      {:else if !app.jellyfinConnected}
         <div class="source-empty">
           <p>No sources yet.</p>
           <button class="manage-link" onclick={() => router.navigate("/settings")}>
@@ -411,6 +441,12 @@
 
   .src-state.off {
     color: #776b5a;
+  }
+
+  .src-state.setup {
+    color: #d6a15a;
+    font-size: 10px;
+    letter-spacing: 0.04em;
   }
 
   .manage-link {

@@ -16,6 +16,7 @@
   } from "../browse";
   import { providerById } from "../data/demo";
   import { app } from "../state/app.svelte";
+  import JellyfinLibrary from "./JellyfinLibrary.svelte";
   import { browsePool } from "../state/browse.svelte";
   import type { ProviderId } from "../types";
   import AttributionFooter from "./AttributionFooter.svelte";
@@ -86,11 +87,12 @@
 
   const genreOptions = $derived(genresFor(browseScope));
   const years = $derived(browseYears());
-  const localSource = $derived(
-    app.activeSource === "jellyfin" || app.activeSource === "plex",
-  );
+  const localSource = $derived(app.activeSource === "plex");
+  const jellyfinSource = $derived(app.activeSource === "jellyfin");
   const requestService = $derived(
-    app.activeSource === "all" || localSource ? null : app.activeSource,
+    app.activeSource === "all" || localSource || jellyfinSource
+      ? null
+      : app.activeSource,
   );
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
@@ -115,6 +117,21 @@
 
   async function loadFirst(): Promise<void> {
     const run = ++seq;
+    if (jellyfinSource) {
+      items = [];
+      status = "ready";
+      source = "Jellyfin";
+      demo = app.demo;
+      page = 1;
+      totalPages = 1;
+      totalResults = 0;
+      hasNext = false;
+      error = "";
+      stale = false;
+      offline = false;
+      loadingMore = false;
+      return;
+    }
     status = "loading";
     error = "";
     offline = false;
@@ -226,7 +243,7 @@
     <h1 class="page-title">{config.label}</h1>
     <p class="subtitle">{config.subtitle}</p>
     <div class="head-meta">
-      {#if status === "ready" || items.length > 0}
+      {#if (status === "ready" || items.length > 0) && !jellyfinSource}
         <span class="num">
           {totalResults} {totalResults === 1 ? config.noun : config.plural}
         </span>
@@ -235,8 +252,10 @@
         <span class="dot" aria-hidden="true">·</span>
         <span>Source: <b>{source}</b></span>
       {/if}
-      <span class="dot" aria-hidden="true">·</span>
-      <span>Region: <b>{region}</b></span>
+      {#if !jellyfinSource}
+        <span class="dot" aria-hidden="true">·</span>
+        <span>Region: <b>{region}</b></span>
+      {/if}
     </div>
   </header>
 
@@ -248,69 +267,72 @@
         onchange={(event) => setService(event.currentTarget.value)}
       >
         <option value="all">All services</option>
+        <option value="jellyfin">Jellyfin</option>
         {#each app.subscribed as id}
           <option value={id}>{providerById(id).name}</option>
         {/each}
-        {#if app.activeSource !== "all" && !app.subscribed.includes(app.activeSource) && !localSource}
+        {#if app.activeSource !== "all" && app.activeSource !== "jellyfin" && !app.subscribed.includes(app.activeSource) && !localSource}
           <option value={app.activeSource}>{providerById(app.activeSource).name}</option>
         {/if}
       </select>
     </label>
 
-    <label class="field">
-      <span>Genre</span>
-      <select
-        value={genre}
-        onchange={(event) => {
-          const value = event.currentTarget.value;
-          genre = value === "all" ? "all" : Number(value);
-        }}
-      >
-        <option value="all">Any genre</option>
-        {#each genreOptions as option}
-          <option value={option.id}>{option.label}</option>
-        {/each}
-      </select>
-    </label>
+    {#if !jellyfinSource}
+      <label class="field">
+        <span>Genre</span>
+        <select
+          value={genre}
+          onchange={(event) => {
+            const value = event.currentTarget.value;
+            genre = value === "all" ? "all" : Number(value);
+          }}
+        >
+          <option value="all">Any genre</option>
+          {#each genreOptions as option}
+            <option value={option.id}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
 
-    <label class="field">
-      <span>Year</span>
-      <select
-        value={year}
-        onchange={(event) => {
-          const value = event.currentTarget.value;
-          year = value === "all" ? "all" : Number(value);
-        }}
-      >
-        <option value="all">Any year</option>
-        {#each years as option}
-          <option value={option}>{option}</option>
-        {/each}
-      </select>
-    </label>
+      <label class="field">
+        <span>Year</span>
+        <select
+          value={year}
+          onchange={(event) => {
+            const value = event.currentTarget.value;
+            year = value === "all" ? "all" : Number(value);
+          }}
+        >
+          <option value="all">Any year</option>
+          {#each years as option}
+            <option value={option}>{option}</option>
+          {/each}
+        </select>
+      </label>
 
-    <label class="field">
-      <span>Sort</span>
-      <select
-        value={sort}
-        onchange={(event) => {
-          sort = event.currentTarget.value as BrowseSort;
-        }}
-      >
-        {#each BROWSE_SORTS as option}
-          <option value={option.id}>{option.label}</option>
-        {/each}
-      </select>
-    </label>
+      <label class="field">
+        <span>Sort</span>
+        <select
+          value={sort}
+          onchange={(event) => {
+            sort = event.currentTarget.value as BrowseSort;
+          }}
+        >
+          {#each BROWSE_SORTS as option}
+            <option value={option.id}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
 
-    <label class="field region">
-      <span>Region</span>
-      <select value={app.region} onchange={(event) => setRegion(event.currentTarget.value)}>
-        {#each BROWSE_REGIONS as option}
-          <option value={option.id}>{option.label}</option>
-        {/each}
-      </select>
-    </label>
+      <label class="field region">
+        <span>Region</span>
+        <select value={app.region} onchange={(event) => setRegion(event.currentTarget.value)}>
+          {#each BROWSE_REGIONS as option}
+            <option value={option.id}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
 
     <button class="reset" onclick={resetFilters}>
       <Icon name="refresh" size={14} />
@@ -318,6 +340,11 @@
     </button>
   </section>
 
+  {#if jellyfinSource}
+    <div class="jellyfin-wrap">
+      <JellyfinLibrary />
+    </div>
+  {:else}
   {#if localSource && sourceName}
     <div class="status-row">
       <span class="status-badge">Local source</span>
@@ -406,6 +433,7 @@
         <span class="end">End of the shelf.</span>
       {/if}
     </div>
+  {/if}
   {/if}
 
   <AttributionFooter flush />
@@ -536,6 +564,10 @@
 
   .notice-wrap {
     margin-top: 16px;
+  }
+
+  .jellyfin-wrap {
+    margin-top: 20px;
   }
 
   .shelf {
