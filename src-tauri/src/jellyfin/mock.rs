@@ -4,6 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration as StdDuration;
 use std::time::Duration;
 
 use url::Url;
@@ -147,10 +148,44 @@ fn read_request(mut stream: TcpStream) -> Option<RecordedRequest> {
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
-    let body = buffer
+    let mut body = buffer
         .get(body_start..(body_start + length).min(buffer.len()))
         .map(|value| String::from_utf8_lossy(value).to_string())
         .unwrap_or_default();
+
+    // A client that uses chunked framing must be drained before the reply, or
+    // the close can abort the request write on Windows.
+    if length == 0
+        && headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        loop {
+            while !buffer.windows(2).any(|window| window == b"\r\n") {
+                let read = stream.read(&mut chunk).ok()?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let position = buffer.windows(2).position(|window| window == b"\r\n")?;
+            let size_text = String::from_utf8_lossy(&buffer[..position]).to_string();
+            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+            buffer.drain(..position + 2);
+            if size == 0 {
+                break;
+            }
+            while buffer.len() < size + 2 {
+                let read = stream.read(&mut chunk).ok()?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            body.push_str(&String::from_utf8_lossy(&buffer[..size]));
+            buffer.drain(..(size + 2).min(buffer.len()));
+        }
+    }
 
     Some(RecordedRequest {
         method,
@@ -183,4 +218,6 @@ fn write_reply(mut stream: TcpStream, reply: Reply) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+    // Give the client a moment to read the reply before the socket closes.
+    thread::sleep(StdDuration::from_millis(10));
 }

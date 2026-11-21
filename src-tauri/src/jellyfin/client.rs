@@ -70,7 +70,8 @@ impl JellyfinClient {
             .user_agent(format!("Marquee/{version}"))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::limited(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .gzip(true)
             .build()
             .map_err(|_| AppError::internal("The Jellyfin network client could not start."))?;
@@ -291,6 +292,11 @@ impl JellyfinClient {
         if status.is_server_error() {
             return Err(AppError::media_server_unreachable(
                 "The Jellyfin server could not complete the request.",
+            ));
+        }
+        if status.is_redirection() {
+            return Err(AppError::media_server_invalid(
+                "The Jellyfin server redirected the request. Use the final server address.",
             ));
         }
         if !status.is_success() {
@@ -647,6 +653,13 @@ mod tests {
             Some("tok")
         );
         assert!(!item_request.path.contains("tok"));
+    }
+
+    #[tokio::test]
+    async fn redirects_are_rejected_instead_of_followed() {
+        let server = MockJellyfin::start(|_| Reply::status(302));
+        let error = client(&server).public_info().await.expect_err("redirect");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaServerInvalid);
     }
 
     #[tokio::test]
