@@ -11,8 +11,9 @@ use crate::db::extensions::{ExtensionLogRow, ExtensionRow};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::ext::host::{self, ExtLogger, ExtStorage, HostLimits};
+use crate::ext::install::{self, ExtensionInspect, PendingStore};
 use crate::ext::manifest::{ExtensionOp, Manifest};
-use crate::ext::package::ExtPackage;
+use crate::ext::package::{parse_package, ExtPackage};
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, StreamItem};
 
 const MAX_CONCURRENT_CALLS: usize = 4;
@@ -28,6 +29,7 @@ pub struct ExtensionInfo {
     pub api_version: String,
     pub kind: String,
     pub trust: String,
+    pub source: String,
     pub enabled: bool,
     pub capabilities: Vec<String>,
     pub legal_kind: String,
@@ -76,15 +78,26 @@ pub struct ExtensionService {
     db: Db,
     calls: Arc<Semaphore>,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pending: PendingStore,
 }
 
 impl ExtensionService {
     pub fn new(db: Db) -> Self {
+        Self::with_pending(db, PendingStore::new())
+    }
+
+    fn with_pending(db: Db, pending: PendingStore) -> Self {
         Self {
             db,
             calls: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
             locks: Arc::new(Mutex::new(HashMap::new())),
+            pending,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_pending_ttl(db: Db, ttl: std::time::Duration) -> Self {
+        Self::with_pending(db, PendingStore::with_ttl(ttl))
     }
 
     pub async fn list(&self) -> AppResult<Vec<ExtensionInfo>> {
@@ -92,6 +105,74 @@ impl ExtensionService {
             .run(|conn| {
                 let rows = db::extensions::list(conn)?;
                 Ok(rows.iter().map(info_from_row).collect())
+            })
+            .await
+    }
+
+    /// Inspect a file without running it. The bytes and manifest stay in the
+    /// pending store until the permission sheet's Install action or expiry.
+    pub async fn inspect(&self, path: String) -> AppResult<ExtensionInspect> {
+        let (bytes, package) = tokio::task::spawn_blocking(move || install::read_and_parse(&path))
+            .await
+            .map_err(|_| AppError::internal("The package reader stopped unexpectedly."))??;
+        let id = package.manifest.id.clone();
+        let existing = self
+            .db
+            .run(move |conn| db::extensions::get(conn, &id))
+            .await?;
+        let token = self.pending.insert(
+            bytes.clone(),
+            package.manifest.clone(),
+            package.code_sha256(),
+        )?;
+        install::build_inspect(token, &bytes, &package, existing.as_ref())
+    }
+
+    /// Install only from the reviewed pending bytes. Consent is explicit and a
+    /// missing or expired token is a typed error.
+    pub async fn install(&self, token: String, consent: bool) -> AppResult<ExtensionInfo> {
+        if !consent {
+            return Err(AppError::extension_consent_required());
+        }
+        let pending = self.pending.take(&token)?;
+        let package = parse_package(&pending.bytes)
+            .map_err(|error| AppError::extension_package_invalid(error.message))?;
+        if package.manifest.id != pending.manifest.id
+            || package.code_sha256() != pending.code_sha256
+        {
+            return Err(AppError::extension_package_invalid(
+                "The inspected package changed before install. Choose the file again.",
+            ));
+        }
+        self.db
+            .run(move |conn| {
+                let row = db::extensions::install_community(
+                    conn,
+                    &package.manifest,
+                    &package.code,
+                    &package.code_sha256(),
+                )?;
+                Ok(info_from_row(&row))
+            })
+            .await
+    }
+
+    pub async fn remove(&self, extension_id: String) -> AppResult<()> {
+        self.db
+            .run(move |conn| db::extensions::remove_community(conn, &extension_id))
+            .await
+    }
+
+    pub async fn toggle(&self, extension_id: String, enabled: bool) -> AppResult<ExtensionInfo> {
+        self.db
+            .run(move |conn| {
+                if db::extensions::get(conn, &extension_id)?.is_none() {
+                    return Err(AppError::not_found("That extension is not installed."));
+                }
+                db::extensions::set_enabled(conn, &extension_id, enabled)?;
+                let row = db::extensions::get(conn, &extension_id)?
+                    .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                Ok(info_from_row(&row))
             })
             .await
     }
@@ -209,6 +290,11 @@ fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
         api_version: row.api_version.clone(),
         kind: "provider".to_string(),
         trust: row.trust.clone(),
+        source: if row.trust == "builtin" {
+            "builtin".to_string()
+        } else {
+            "sideload".to_string()
+        },
         enabled: row.enabled,
         capabilities: manifest
             .as_ref()
@@ -269,7 +355,7 @@ fn load_package(db: &Db, id: &str) -> AppResult<ExtPackage> {
     if !row.enabled {
         return Err(AppError::extension_disabled());
     }
-    if row.trust != "builtin" {
+    if row.trust != "builtin" && row.trust != "community" {
         return Err(AppError::extension_untrusted());
     }
     let manifest = row.manifest()?;
@@ -280,7 +366,11 @@ fn load_package(db: &Db, id: &str) -> AppResult<ExtPackage> {
             "The stored extension code does not match its recorded hash.",
         ));
     }
-    Ok(ExtPackage { manifest, code })
+    Ok(ExtPackage {
+        manifest,
+        code,
+        icon_present: false,
+    })
 }
 
 fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
@@ -444,14 +534,476 @@ impl ExtLogger for DbLogger {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use crate::ext::builtin;
+    use crate::ext::manifest::{valid_manifest, Capability};
+    use crate::ext::package::fixtures::package_zip;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempPackage {
+        path: PathBuf,
+    }
+
+    impl TempPackage {
+        fn new(bytes: &[u8]) -> Self {
+            let dir = std::env::temp_dir().join("marquee-ext-tests");
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("package-{seq}.mqx"));
+            std::fs::write(&path, bytes).expect("write package");
+            Self { path }
+        }
+
+        fn path_string(&self) -> String {
+            self.path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempPackage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 
     fn service() -> ExtensionService {
         let db = Db::open_in_memory().expect("db");
         db.with_conn(|conn| builtin::install(conn))
             .expect("install");
         ExtensionService::new(db)
+    }
+
+    fn community_manifest() -> Manifest {
+        let mut manifest = valid_manifest();
+        manifest.id = "app.marquee.community-test".to_string();
+        manifest.name = "Community Test".to_string();
+        manifest.metadata.description = "A test community package.".to_string();
+        manifest.capabilities = vec![
+            Capability::Catalog,
+            Capability::Metadata,
+            Capability::Stream,
+        ];
+        manifest.permissions.media_origins = vec!["https://example.com".to_string()];
+        manifest
+    }
+
+    const COMMUNITY_CODE: &str = r#"
+globalThis.marquee = {
+  "catalog.list"() {
+    return { items: [{
+      id: "community-test:one",
+      title: "One",
+      year: 2010,
+      kind: "clip",
+      overview: "A test clip.",
+      runtimeSec: 30,
+      artworkUrl: "",
+      licenseLabel: "CC0 1.0",
+      licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+      sourcePage: "https://example.com/one"
+    }] };
+  },
+  "catalog.search"(args) {
+    return { items: [] };
+  },
+  "metadata.get"() {
+    return {
+      id: "community-test:one",
+      title: "One",
+      year: 2010,
+      kind: "clip",
+      overview: "A test clip.",
+      runtimeSec: 30,
+      artworkUrl: "",
+      licenseLabel: "CC0 1.0",
+      licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+      sourcePage: "https://example.com/one"
+    };
+  },
+  "availability.list"() {
+    return { items: [{
+      id: "community-test:one",
+      regions: ["US"],
+      monetization: "free",
+      provider: "Example"
+    }] };
+  },
+  "stream.resolve"() {
+    return {
+      id: "community-test:one",
+      url: "https://example.com/media.mp4",
+      kind: "mp4",
+      licenseLabel: "CC0 1.0",
+      licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+      sourcePage: "https://example.com/one",
+      sourceName: "Example"
+    };
+  }
+};
+"#;
+
+    fn community_zip() -> Vec<u8> {
+        package_zip(&community_manifest(), COMMUNITY_CODE, &[])
+    }
+
+    async fn install_current(service: &ExtensionService, file: &TempPackage) -> ExtensionInfo {
+        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        service
+            .install(inspection.token, true)
+            .await
+            .expect("install")
+    }
+
+    #[tokio::test]
+    async fn inspect_summarizes_a_valid_package_without_running_it() {
+        let service = service();
+        let file = TempPackage::new(&community_zip());
+        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        assert_eq!(inspection.id, "app.marquee.community-test");
+        assert_eq!(inspection.trust, "community");
+        assert_eq!(inspection.legal_kind, "public-domain");
+        assert_eq!(inspection.capabilities.len(), 3);
+        assert_eq!(inspection.network_hosts, vec!["example.com"]);
+        assert_eq!(inspection.media_origins, vec!["https://example.com"]);
+        assert_eq!(inspection.storage_kb, 128);
+        assert_eq!(inspection.code_sha256.len(), 64);
+        assert!(inspection.code_bytes > 0);
+        assert!(inspection.archive_bytes > 0);
+        assert!(!inspection.icon_present);
+        assert!(inspection.existing_id.is_none());
+        assert!(inspection.update.is_none());
+        assert_eq!(inspection.token.len(), 64);
+
+        assert_eq!(service.list().await.expect("list").len(), 1);
+        assert_eq!(
+            service
+                .logs("app.marquee.community-test".to_string(), None)
+                .await
+                .expect_err("not installed")
+                .code
+                .as_str(),
+            "NOT_FOUND"
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_rejects_bad_files_and_keeps_the_path_out_of_the_error() {
+        let service = service();
+        let not_zip = TempPackage::new(b"not a zip");
+        let error = service
+            .inspect(not_zip.path_string())
+            .await
+            .expect_err("bad zip");
+        assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
+        assert!(!error.message.contains(&not_zip.path_string()));
+
+        let wrong_extension = TempPackage::new(&community_zip());
+        let renamed = wrong_extension.path.with_extension("zip");
+        std::fs::write(&renamed, community_zip()).expect("rename copy");
+        let error = service
+            .inspect(renamed.to_string_lossy().into_owned())
+            .await
+            .expect_err("wrong extension");
+        assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
+        let _ = std::fs::remove_file(renamed);
+
+        let missing = std::env::temp_dir()
+            .join("marquee-ext-tests")
+            .join("does-not-exist.mqx");
+        let error = service
+            .inspect(missing.to_string_lossy().into_owned())
+            .await
+            .expect_err("missing");
+        assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
+    }
+
+    #[tokio::test]
+    async fn install_needs_consent_and_a_live_token() {
+        let service = service();
+        let file = TempPackage::new(&community_zip());
+        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        let error = service
+            .install(inspection.token.clone(), false)
+            .await
+            .expect_err("no consent");
+        assert_eq!(error.code.as_str(), "EXT_CONSENT_REQUIRED");
+        let installed = service
+            .install(inspection.token, true)
+            .await
+            .expect("install after consent");
+        assert!(installed.enabled);
+        assert_eq!(installed.source, "sideload");
+
+        let error = service
+            .install("missing-token".to_string(), true)
+            .await
+            .expect_err("unknown token");
+        assert_eq!(error.code.as_str(), "EXT_PENDING_EXPIRED");
+
+        let expired_service = ExtensionService::with_pending_ttl(
+            {
+                let db = Db::open_in_memory().expect("db");
+                db.with_conn(|conn| builtin::install(conn))
+                    .expect("builtin");
+                db
+            },
+            std::time::Duration::ZERO,
+        );
+        let expired = expired_service
+            .inspect(file.path_string())
+            .await
+            .expect("inspect");
+        let error = expired_service
+            .install(expired.token, true)
+            .await
+            .expect_err("expired");
+        assert_eq!(error.code.as_str(), "EXT_PENDING_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn builtin_ids_cannot_be_replaced_and_are_flagged_on_inspect() {
+        let service = service();
+        let mut manifest = community_manifest();
+        manifest.id = builtin::PUBLIC_DOMAIN_ID.to_string();
+        manifest.name = "Fake Public Domain".to_string();
+        let zip = package_zip(&manifest, COMMUNITY_CODE, &[]);
+        let file = TempPackage::new(&zip);
+        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        assert_eq!(
+            inspection.existing_id.as_deref(),
+            Some(builtin::PUBLIC_DOMAIN_ID)
+        );
+        assert_eq!(inspection.existing_trust.as_deref(), Some("builtin"));
+        let error = service
+            .install(inspection.token, true)
+            .await
+            .expect_err("builtin");
+        assert_eq!(error.code.as_str(), "EXT_ALREADY_BUILTIN");
+
+        let error = service
+            .remove(builtin::PUBLIC_DOMAIN_ID.to_string())
+            .await
+            .expect_err("builtin remove");
+        assert_eq!(error.code.as_str(), "EXT_ALREADY_BUILTIN");
+
+        let list = service.list().await.expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Public Domain");
+    }
+
+    #[tokio::test]
+    async fn update_keeps_storage_and_reports_added_hosts_and_capabilities() {
+        let service = service();
+        let first = TempPackage::new(&community_zip());
+        let installed = install_current(&service, &first).await;
+        service
+            .db
+            .with_conn(|conn| {
+                db::extensions::storage_set(conn, &installed.id, "saved", "value", 128)
+            })
+            .expect("storage");
+        service
+            .toggle(installed.id.clone(), false)
+            .await
+            .expect("disable");
+
+        let mut next_manifest = community_manifest();
+        next_manifest.version = "1.1.0".to_string();
+        next_manifest.metadata.description = "An updated community package.".to_string();
+        next_manifest.capabilities.push(Capability::Availability);
+        next_manifest.permissions.media_origins = vec![
+            "https://example.com".to_string(),
+            "https://media.example.org".to_string(),
+        ];
+        let next_zip = package_zip(&next_manifest, &format!("{COMMUNITY_CODE}\n// v1.1\n"), &[]);
+        let next = TempPackage::new(&next_zip);
+        let inspection = service.inspect(next.path_string()).await.expect("inspect");
+        let update = inspection.update.expect("update diff");
+        assert_eq!(update.previous_version, "1.0.0");
+        assert_eq!(update.next_version, "1.1.0");
+        assert_eq!(update.capabilities_added, vec!["availability"]);
+        assert!(update.capabilities_removed.is_empty());
+        assert_eq!(update.hosts_added, vec!["media.example.org"]);
+        assert!(update
+            .origins_added
+            .contains(&"https://media.example.org".to_string()));
+        assert!(update.permission_widened);
+        assert!(update.description_changed);
+        assert!(update.code_changed);
+
+        let updated = service
+            .install(inspection.token, true)
+            .await
+            .expect("update");
+        assert_eq!(updated.version, "1.1.0");
+        assert_eq!(updated.trust, "community");
+        assert!(!updated.enabled, "an update keeps the user's enabled flag");
+        let stored = service
+            .db
+            .with_conn(|conn| db::extensions::storage_get(conn, &updated.id, "saved"))
+            .expect("storage get");
+        assert_eq!(stored.as_deref(), Some("value"));
+    }
+
+    #[tokio::test]
+    async fn toggle_and_remove_work_for_a_community_package() {
+        let service = service();
+        let file = TempPackage::new(&community_zip());
+        let installed = install_current(&service, &file).await;
+        service
+            .db
+            .with_conn(|conn| {
+                db::extensions::storage_set(conn, &installed.id, "saved", "value", 128)
+            })
+            .expect("storage");
+
+        let disabled = service
+            .toggle(installed.id.clone(), false)
+            .await
+            .expect("disable");
+        assert!(!disabled.enabled);
+        let error = service
+            .run(installed.id.clone(), "catalog.list".to_string(), None)
+            .await
+            .expect_err("disabled");
+        assert_eq!(error.code.as_str(), "EXT_DISABLED");
+
+        let enabled = service
+            .toggle(installed.id.clone(), true)
+            .await
+            .expect("enable");
+        assert!(enabled.enabled);
+
+        service.remove(installed.id.clone()).await.expect("remove");
+        assert_eq!(service.list().await.expect("list").len(), 1);
+        let leftovers: i64 = service
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT
+                       (SELECT COUNT(*) FROM extension_storage WHERE extension_id = ?1) +
+                       (SELECT COUNT(*) FROM extension_logs WHERE extension_id = ?1)",
+                    [&installed.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("cascade counts");
+        assert_eq!(leftovers, 0);
+        let error = service
+            .logs(installed.id.clone(), None)
+            .await
+            .expect_err("removed");
+        assert_eq!(error.code.as_str(), "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn a_different_id_installs_separately_instead_of_updating_another_row() {
+        let service = service();
+        let first_file = TempPackage::new(&community_zip());
+        let first = install_current(&service, &first_file).await;
+
+        let mut other_manifest = community_manifest();
+        other_manifest.id = "app.marquee.community-other".to_string();
+        other_manifest.name = "Other Community".to_string();
+        let other_file = TempPackage::new(&package_zip(&other_manifest, COMMUNITY_CODE, &[]));
+        let other = install_current(&service, &other_file).await;
+
+        assert_ne!(first.id, other.id);
+        let list = service.list().await.expect("list");
+        assert_eq!(list.len(), 3);
+        let original = list
+            .iter()
+            .find(|extension| extension.id == first.id)
+            .expect("original row");
+        assert_eq!(original.name, "Community Test");
+        let added = list
+            .iter()
+            .find(|extension| extension.id == other.id)
+            .expect("other row");
+        assert_eq!(added.name, "Other Community");
+    }
+
+    #[tokio::test]
+    async fn installed_community_code_runs_and_health_is_recorded() {
+        let service = service();
+        let file = TempPackage::new(&community_zip());
+        let installed = install_current(&service, &file).await;
+
+        let run = service
+            .run(installed.id.clone(), "catalog.list".to_string(), None)
+            .await
+            .expect("run");
+        assert_eq!(run.items.len(), 1);
+        assert_eq!(run.items[0].id, "community-test:one");
+        assert_eq!(run.dropped, 0);
+
+        let stream = service
+            .run(
+                installed.id.clone(),
+                "stream.resolve".to_string(),
+                Some(serde_json::json!({ "id": "community-test:one" })),
+            )
+            .await
+            .expect("stream");
+        assert_eq!(stream.stream.expect("stream").kind.as_str(), "mp4");
+
+        let health = service.health(installed.id.clone()).await.expect("health");
+        assert!(health.ok);
+        let list = service.list().await.expect("list");
+        let row = list
+            .iter()
+            .find(|extension| extension.id == installed.id)
+            .expect("row");
+        assert_eq!(row.trust, "community");
+        assert_eq!(row.last_health.as_ref().map(|health| health.ok), Some(true));
+    }
+
+    #[tokio::test]
+    async fn community_sample_archive_is_valid_and_installs() {
+        let bytes = include_bytes!("../../../extensions/community-sample.mqx");
+        let package = parse_package(bytes).expect("sample archive");
+        assert_eq!(package.manifest.id, "app.marquee.community-sample");
+        assert_eq!(package.manifest.legal.kind.as_str(), "creative-commons");
+        assert_eq!(
+            package.manifest.capabilities(),
+            vec!["catalog", "metadata", "stream"]
+        );
+        assert!(package.icon_present);
+
+        let service = service();
+        let file = TempPackage::new(bytes);
+        let installed = install_current(&service, &file).await;
+        assert_eq!(installed.name, "Community Sample");
+        assert!(installed.enabled);
+        let run = service
+            .run(installed.id.clone(), "catalog.list".to_string(), None)
+            .await
+            .expect("catalog");
+        assert_eq!(run.items.len(), 2);
+        assert!(run
+            .items
+            .iter()
+            .any(|item| item.id == "community-sample:sintel-trailer"));
+        assert!(run
+            .items
+            .iter()
+            .any(|item| item.id == "community-sample:flower"));
+        let stream = service
+            .run(
+                installed.id.clone(),
+                "stream.resolve".to_string(),
+                Some(serde_json::json!({ "id": "community-sample:flower" })),
+            )
+            .await
+            .expect("stream");
+        assert!(stream
+            .stream
+            .expect("stream")
+            .url
+            .starts_with("https://interactive-examples.mdn.mozilla.net/"));
     }
 
     #[tokio::test]

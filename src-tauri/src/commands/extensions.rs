@@ -2,12 +2,44 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::error::AppResult;
+use crate::ext::install::ExtensionInspect;
 use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionRunResult};
 use crate::state::AppState;
 
 #[tauri::command]
 pub async fn extension_list(state: State<'_, AppState>) -> AppResult<Vec<ExtensionInfo>> {
     state.extensions.list().await
+}
+
+#[tauri::command]
+pub async fn extension_inspect(
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionInspect> {
+    state.extensions.inspect(path).await
+}
+
+#[tauri::command]
+pub async fn extension_install(
+    token: String,
+    consent: bool,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionInfo> {
+    state.extensions.install(token, consent).await
+}
+
+#[tauri::command]
+pub async fn extension_remove(extension_id: String, state: State<'_, AppState>) -> AppResult<()> {
+    state.extensions.remove(extension_id).await
+}
+
+#[tauri::command]
+pub async fn extension_toggle(
+    extension_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionInfo> {
+    state.extensions.toggle(extension_id, enabled).await
 }
 
 #[tauri::command]

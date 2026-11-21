@@ -949,6 +949,7 @@ mod tests {
         ExtPackage {
             manifest: valid_manifest(),
             code: code.to_string(),
+            icon_present: false,
         }
     }
 
@@ -956,6 +957,7 @@ mod tests {
         ExtPackage {
             manifest,
             code: code.to_string(),
+            icon_present: false,
         }
     }
 

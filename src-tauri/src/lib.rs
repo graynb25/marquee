@@ -37,6 +37,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -77,6 +78,10 @@ pub fn run() {
             commands::library::history_clear,
             commands::calendar::calendar,
             commands::extensions::extension_list,
+            commands::extensions::extension_inspect,
+            commands::extensions::extension_install,
+            commands::extensions::extension_remove,
+            commands::extensions::extension_toggle,
             commands::extensions::extension_health,
             commands::extensions::extension_run,
             commands::extensions::extension_logs,

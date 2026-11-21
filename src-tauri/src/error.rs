@@ -49,6 +49,14 @@ pub enum ErrorCode {
     ExtensionDisabled,
     #[serde(rename = "EXT_UNTRUSTED")]
     ExtensionUntrusted,
+    #[serde(rename = "EXT_PENDING_EXPIRED")]
+    ExtensionPendingExpired,
+    #[serde(rename = "EXT_ALREADY_BUILTIN")]
+    ExtensionAlreadyBuiltin,
+    #[serde(rename = "EXT_PACKAGE_INVALID")]
+    ExtensionPackageInvalid,
+    #[serde(rename = "EXT_CONSENT_REQUIRED")]
+    ExtensionConsentRequired,
     Validation,
     Internal,
 }
@@ -86,6 +94,10 @@ impl ErrorCode {
             Self::ExtensionInvalid => "EXT_INVALID",
             Self::ExtensionDisabled => "EXT_DISABLED",
             Self::ExtensionUntrusted => "EXT_UNTRUSTED",
+            Self::ExtensionPendingExpired => "EXT_PENDING_EXPIRED",
+            Self::ExtensionAlreadyBuiltin => "EXT_ALREADY_BUILTIN",
+            Self::ExtensionPackageInvalid => "EXT_PACKAGE_INVALID",
+            Self::ExtensionConsentRequired => "EXT_CONSENT_REQUIRED",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -228,7 +240,32 @@ impl AppError {
     pub fn extension_untrusted() -> Self {
         Self::new(
             ErrorCode::ExtensionUntrusted,
-            "This package has no trusted install path yet. Only the built-in extension can run in this slice.",
+            "This package has an unsupported trust level. Only built-in and community packages can run.",
+        )
+    }
+
+    pub fn extension_pending_expired() -> Self {
+        Self::new(
+            ErrorCode::ExtensionPendingExpired,
+            "That package inspection has expired. Choose the .mqx file again.",
+        )
+    }
+
+    pub fn extension_already_builtin() -> Self {
+        Self::new(
+            ErrorCode::ExtensionAlreadyBuiltin,
+            "That id belongs to a built-in package. Built-in packages cannot be replaced or removed.",
+        )
+    }
+
+    pub fn extension_package_invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ExtensionPackageInvalid, message)
+    }
+
+    pub fn extension_consent_required() -> Self {
+        Self::new(
+            ErrorCode::ExtensionConsentRequired,
+            "Install needs explicit consent on the permission sheet.",
         )
     }
 

@@ -132,12 +132,77 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionRow> {
     })
 }
 
-#[cfg(test)]
 pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> AppResult<()> {
     conn.execute(
         "UPDATE extensions SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
         rusqlite::params![id, i64::from(enabled), now_secs()],
     )?;
+    Ok(())
+}
+
+/// Store a sideloaded package. A same-id community update keeps its storage,
+/// logs and enabled flag; only the code, manifest and quotas change. A built-in
+/// row is never overwritten.
+pub fn install_community(
+    conn: &Connection,
+    manifest: &Manifest,
+    code: &str,
+    code_sha256: &str,
+) -> AppResult<ExtensionRow> {
+    if let Some(existing) = get(conn, &manifest.id)? {
+        if existing.trust == "builtin" {
+            return Err(AppError::extension_already_builtin());
+        }
+        if existing.trust != "community" {
+            return Err(AppError::extension_untrusted());
+        }
+    }
+    let now = now_secs();
+    conn.execute(
+        "INSERT INTO extensions
+           (id, name, version, api_version, kind, manifest_json, code, code_sha256,
+            trust, enabled, storage_kb, installed_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'provider', ?5, ?6, ?7, 'community', 1, ?8, ?9, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           version = excluded.version,
+           api_version = excluded.api_version,
+           manifest_json = excluded.manifest_json,
+           code = excluded.code,
+           code_sha256 = excluded.code_sha256,
+           trust = 'community',
+           storage_kb = excluded.storage_kb,
+           updated_at = excluded.updated_at,
+           last_error = NULL,
+           last_health_at = NULL,
+           last_health_ok = NULL,
+           last_health_message = NULL",
+        rusqlite::params![
+            manifest.id,
+            manifest.name,
+            manifest.version,
+            manifest.api_version,
+            manifest.to_json()?,
+            code.as_bytes(),
+            code_sha256,
+            manifest.permissions.storage_kb,
+            now
+        ],
+    )?;
+    get(conn, &manifest.id)?.ok_or_else(|| {
+        AppError::internal("The installed extension could not be read back from the local store.")
+    })
+}
+
+/// Delete a community package. Storage and logs cascade through their foreign
+/// keys. The built-in row is protected.
+pub fn remove_community(conn: &Connection, id: &str) -> AppResult<()> {
+    let row =
+        get(conn, id)?.ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+    if row.trust == "builtin" {
+        return Err(AppError::extension_already_builtin());
+    }
+    conn.execute("DELETE FROM extensions WHERE id = ?1", [id])?;
     Ok(())
 }
 

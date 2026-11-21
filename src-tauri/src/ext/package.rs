@@ -1,6 +1,5 @@
-// The zip/manifest primitives are used by the sideload install slice. They
-// ship now with tests so the package format and its caps are fixed first.
-#![allow(dead_code)]
+// Zip/manifest primitives used by inspect and install. An archive is read in
+// memory, validated against fixed caps and never extracted to disk.
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
@@ -21,6 +20,7 @@ const MAX_FILE_NAME_BYTES: usize = 128;
 pub struct ExtPackage {
     pub manifest: Manifest,
     pub code: String,
+    pub icon_present: bool,
 }
 
 impl ExtPackage {
@@ -124,7 +124,17 @@ pub fn parse_package(bytes: &[u8]) -> AppResult<ExtPackage> {
     if code.len() > MAX_CODE_BYTES {
         return Err(invalid("index.js is larger than 2 MB"));
     }
-    Ok(ExtPackage { manifest, code })
+    let icon_present = manifest
+        .metadata
+        .icon
+        .as_ref()
+        .map(|icon| names.contains(&icon.to_ascii_lowercase()))
+        .unwrap_or(false);
+    Ok(ExtPackage {
+        manifest,
+        code,
+        icon_present,
+    })
 }
 
 /// Check the general-purpose flags in every central directory record before
@@ -172,15 +182,10 @@ fn invalid(message: impl Into<String>) -> AppError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
+pub(crate) mod fixtures {
+    use std::io::{Cursor, Write};
 
-    fn sample_manifest() -> String {
-        serde_json::to_string(&crate::ext::manifest::valid_manifest()).expect("manifest")
-    }
-
-    fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
             let mut writer = zip::ZipWriter::new(Cursor::new(&mut bytes));
@@ -192,6 +197,30 @@ mod tests {
             writer.finish().expect("finish zip");
         }
         bytes
+    }
+
+    pub fn manifest_json(manifest: &super::Manifest) -> String {
+        serde_json::to_string(manifest).expect("manifest")
+    }
+
+    pub fn package_zip(manifest: &super::Manifest, code: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let manifest = manifest_json(manifest);
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("manifest.json", manifest.as_bytes()),
+            ("index.js", code.as_bytes()),
+        ];
+        entries.extend_from_slice(extra);
+        zip_with(&entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{package_zip, zip_with};
+    use super::*;
+
+    fn sample_manifest() -> String {
+        serde_json::to_string(&crate::ext::manifest::valid_manifest()).expect("manifest")
     }
 
     fn sample_zip() -> Vec<u8> {
@@ -208,6 +237,20 @@ mod tests {
         assert_eq!(package.manifest.id, "app.marquee.test");
         assert!(package.code.contains("globalThis.marquee"));
         assert_eq!(package.code_sha256().len(), 64);
+        assert!(!package.icon_present);
+    }
+
+    #[test]
+    fn icon_presence_is_reported_from_the_archive() {
+        let manifest = crate::ext::manifest::valid_manifest();
+        let with_icon = package_zip(
+            &manifest,
+            "globalThis.marquee = {};",
+            &[("icon.png", b"png")],
+        );
+        assert!(parse_package(&with_icon).expect("icon").icon_present);
+        let without_icon = package_zip(&manifest, "globalThis.marquee = {};", &[]);
+        assert!(!parse_package(&without_icon).expect("no icon").icon_present);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub fn sample_package() -> AppResult<ExtPackage> {
     Ok(ExtPackage {
         manifest,
         code: PUBLIC_DOMAIN_CODE.to_string(),
+        icon_present: true,
     })
 }
 
