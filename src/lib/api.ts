@@ -1,0 +1,1076 @@
+import { invoke } from "@tauri-apps/api/core";
+
+import jellyfinLogo from "../assets/providers/jellyfin.svg";
+import plexLogo from "../assets/providers/plex.svg";
+import {
+  breakingBadEpisodes,
+  demoProfile,
+  episodeKey,
+  providers as demoProviders,
+  providerById,
+  resumeSeeds,
+  titleById,
+  titles,
+  topTenIds,
+  trendingIds,
+  upNextSeeds,
+} from "./data/demo";
+import { providerLogoUrl } from "./data/tmdb";
+import { isTauri } from "./ipc";
+import type { AppInfo as ShellAppInfo } from "./ipc";
+import type {
+  Availability,
+  AvailabilityType,
+  HistoryEntry as DemoHistoryEntry,
+  MediaKind,
+  Provider,
+  ProviderId,
+  Title,
+} from "./types";
+
+export type ApiErrorCode =
+  | "NETWORK_OFFLINE"
+  | "NETWORK_TIMEOUT"
+  | "NETWORK_ERROR"
+  | "TMDB_401"
+  | "TMDB_429"
+  | "TMDB_ERROR"
+  | "NO_TMDB_KEY"
+  | "KEYRING_UNAVAILABLE"
+  | "DB_BUSY"
+  | "DB_CORRUPT"
+  | "DB_ERROR"
+  | "NOT_FOUND"
+  | "VALIDATION"
+  | "INTERNAL";
+
+export interface ApiErrorEnvelope {
+  code: ApiErrorCode;
+  message: string;
+  diagnosticsId: string;
+  retryAfterSec?: number;
+}
+
+export class ApiCallError extends Error {
+  readonly code: ApiErrorCode;
+  readonly diagnosticsId: string;
+  readonly retryAfterSec: number | undefined;
+
+  constructor(envelope: ApiErrorEnvelope) {
+    super(envelope.message);
+    this.name = "ApiCallError";
+    this.code = envelope.code;
+    this.diagnosticsId = envelope.diagnosticsId;
+    this.retryAfterSec = envelope.retryAfterSec;
+  }
+}
+
+export interface AppInfo extends ShellAppInfo {
+  schemaVersion: number;
+  tmdbKeyPresent: boolean;
+}
+
+export type LibraryStatus = "planned" | "watching" | "paused" | "completed" | "dropped";
+export type Monetization = "flatrate" | "free" | "ads" | "rent" | "buy" | "addon";
+
+export interface ProgressSummary {
+  episodeId: string | null;
+  season: number | null;
+  episode: number | null;
+  positionSec: number;
+  durationSec: number;
+  percent: number;
+  updatedAt: number;
+}
+
+export interface ApiAvailability {
+  providerId: string;
+  type: AvailabilityType;
+}
+
+export interface ApiTitleSummary extends Omit<Title, "providers" | "availability"> {
+  providers: string[];
+  availability: ApiAvailability[];
+  inLibrary: boolean;
+  progress?: ProgressSummary;
+}
+
+export interface ApiProvider {
+  id: string;
+  tmdbProviderId: number | null;
+  name: string;
+  slug: string;
+  logoPath: string | null;
+  logoUrl?: string;
+  displayPriority: number;
+  kind: string;
+  local: boolean;
+  enabled: boolean;
+}
+
+export interface ApiPrice {
+  amountCents: number;
+  currency: string;
+}
+
+export interface ApiOffer {
+  id: string;
+  region: string;
+  provider: ApiProvider;
+  monetization: Monetization;
+  quality: string | null;
+  price: ApiPrice | null;
+  deepLink: string | null;
+  source: string;
+  confidence: number;
+  observedAt: number;
+  expiresAt: number | null;
+}
+
+export interface ApiSeasonSummary {
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  posterPath: string | null;
+  airDate: string | null;
+  episodeCount: number;
+}
+
+export interface ApiEpisode {
+  id: string;
+  titleId: string;
+  season: number;
+  number: number;
+  name: string;
+  overview: string;
+  stillPath: string | null;
+  airDate: string | null;
+  runtimeMin: number | null;
+  special: boolean;
+  watched: boolean;
+  progress?: ProgressSummary;
+}
+
+export interface ApiSeasonDetail {
+  titleId: string;
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  posterPath: string | null;
+  airDate: string | null;
+  episodes: ApiEpisode[];
+  stale: boolean;
+}
+
+export interface ApiCredit {
+  id: string;
+  name: string;
+  role: string;
+  character: string | null;
+  profilePath: string | null;
+}
+
+export interface ApiVideo {
+  id: string;
+  name: string;
+  key: string;
+  site: string;
+  type: string;
+  official: boolean;
+}
+
+export interface ApiExternalId {
+  source: string;
+  id: string;
+  primary: boolean;
+}
+
+export interface ApiNextUp {
+  episodeId: string;
+  season: number;
+  episode: number;
+  name: string;
+  stillPath: string | null;
+  airDate: string | null;
+}
+
+export interface ApiLibraryEntry {
+  titleId: string;
+  status: LibraryStatus;
+  rating: number | null;
+  favorite: boolean;
+  notes: string | null;
+  addedAt: number;
+  updatedAt: number;
+  lastActivityAt: number | null;
+  title?: ApiTitleSummary;
+  progress?: ProgressSummary;
+}
+
+export interface ApiHistoryEntry {
+  id: string;
+  titleId: string;
+  episodeId: string | null;
+  title: ApiTitleSummary;
+  episode: {
+    id: string;
+    season: number;
+    number: number;
+    name: string;
+  } | null;
+  watchedAt: number;
+  positionSec: number;
+  durationSec: number;
+  completed: boolean;
+  origin: string;
+}
+
+export interface ApiTitleDetail extends ApiTitleSummary {
+  originalTitle: string | null;
+  tagline: string | null;
+  seasons: ApiSeasonSummary[];
+  credits: ApiCredit[];
+  videos: ApiVideo[];
+  externalIds: ApiExternalId[];
+  offers: ApiOffer[];
+  recommendations: ApiTitleSummary[];
+  library: ApiLibraryEntry | null;
+  nextUp: ApiNextUp | null;
+  stale: boolean;
+  lastCheckedAt: number | null;
+  demo: boolean;
+}
+
+export interface ApiSection {
+  id: string;
+  title: string;
+  kind: string;
+  items: ApiTitleSummary[];
+  stale: boolean;
+}
+
+export interface HomePayload {
+  sections: ApiSection[];
+  region: string;
+  generatedAt: number;
+  stale: boolean;
+  demo: boolean;
+}
+
+export interface SearchPage {
+  query: string;
+  page: number;
+  totalPages: number;
+  totalResults: number;
+  items: ApiTitleSummary[];
+  localOnly: boolean;
+  stale: boolean;
+  demo: boolean;
+}
+
+export interface SearchInput {
+  query: string;
+  page?: number;
+  kind?: MediaKind;
+}
+
+export interface TitleDetailInput {
+  id: string;
+}
+
+export interface SeasonDetailInput {
+  titleId: string;
+  season: number;
+}
+
+export interface LibraryListInput {
+  status?: LibraryStatus;
+  query?: string;
+  limit?: number;
+}
+
+export interface LibraryUpsertInput {
+  titleId: string;
+  status: LibraryStatus;
+  rating?: number | null;
+  favorite?: boolean | null;
+  notes?: string | null;
+}
+
+export interface ProgressSetInput {
+  titleId: string;
+  episodeId?: string | null;
+  positionSec: number;
+  durationSec: number;
+  completed?: boolean | null;
+}
+
+export interface HistoryListInput {
+  limit?: number;
+  before?: number;
+}
+
+export interface HistoryClearResult {
+  cleared: number;
+}
+
+export interface AppSettings {
+  region: string;
+  language: string;
+  theme: string;
+  onboardingComplete: boolean;
+  subscribedProviders: string[];
+  localServers: string[];
+}
+
+export interface SettingsPatch {
+  region?: string;
+  language?: string;
+  theme?: string;
+  onboardingComplete?: boolean;
+  subscribedProviders?: string[];
+  localServers?: string[];
+}
+
+export interface SourceState {
+  tmdbEnabled: boolean;
+  subscribedProviders: string[];
+  localServers: string[];
+}
+
+export interface Bootstrap {
+  appVersion: string;
+  schemaVersion: number;
+  demoMode: boolean;
+  region: string;
+  language: string;
+  theme: string;
+  onboardingComplete: boolean;
+  settings: AppSettings;
+  tmdbKeyPresent: boolean;
+  tmdbKeyKind: string;
+  providers: ApiProvider[];
+  sources: SourceState;
+}
+
+export interface TmdbKeyResult {
+  keyPresent: boolean;
+  keyKind: string;
+  demoMode: boolean;
+}
+
+export interface TmdbTestResult {
+  ok: boolean;
+  keyKind: string;
+  message: string;
+  checkedAt: number;
+}
+
+export type CatalogueTitle = Title & {
+  inLibrary: boolean;
+  progress?: ProgressSummary;
+};
+
+export interface CatalogueDetail extends CatalogueTitle {
+  originalTitle: string | null;
+  tagline: string | null;
+  seasons: ApiSeasonSummary[];
+  credits: ApiCredit[];
+  videos: ApiVideo[];
+  externalIds: ApiExternalId[];
+  offers: ApiOffer[];
+  recommendations: CatalogueTitle[];
+  library: CatalogueLibraryEntry | null;
+  nextUp: ApiNextUp | null;
+  stale: boolean;
+  lastCheckedAt: number | null;
+  demo: boolean;
+}
+
+export interface CatalogueLibraryEntry extends Omit<ApiLibraryEntry, "title"> {
+  title?: CatalogueTitle;
+}
+
+export interface CatalogueHistoryEntry extends Omit<ApiHistoryEntry, "title"> {
+  title: CatalogueTitle;
+}
+
+const DEMO_NOW = Math.floor(Date.now() / 1000);
+
+const PROVIDER_IDS: readonly ProviderId[] = [
+  "netflix",
+  "prime-video",
+  "disney-plus",
+  "max",
+  "hulu",
+  "paramount-plus",
+  "apple-tv-plus",
+  "peacock",
+  "crunchyroll",
+  "jellyfin",
+  "plex",
+];
+
+const PROVIDER_ID_SET = new Set<string>(PROVIDER_IDS);
+
+const BRAND_COLORS: Record<ProviderId, string> = {
+  netflix: "#e50914",
+  "prime-video": "#00a8e1",
+  "disney-plus": "#8fb9ff",
+  max: "#7a8cff",
+  hulu: "#1ce783",
+  "paramount-plus": "#4b8bff",
+  "apple-tv-plus": "#f7efe3",
+  peacock: "#f5c518",
+  crunchyroll: "#f47521",
+  jellyfin: "#00a4dc",
+  plex: "#e5a00d",
+};
+
+function isProviderId(value: string): value is ProviderId {
+  return PROVIDER_ID_SET.has(value);
+}
+
+function isKnownAvailability(
+  item: ApiAvailability,
+): item is ApiAvailability & { providerId: ProviderId } {
+  return isProviderId(item.providerId);
+}
+
+export async function getAppInfo(): Promise<AppInfo> {
+  if (!isTauri()) return previewAppInfo();
+  try {
+    return await call<AppInfo>("app_info", {});
+  } catch {
+    return previewAppInfo();
+  }
+}
+
+export async function bootstrap(): Promise<Bootstrap> {
+  if (!isTauri()) return demoBootstrap();
+  return call<Bootstrap>("bootstrap", {});
+}
+
+export async function catalogHome(): Promise<HomePayload> {
+  return withDemo(() => call<HomePayload>("catalog_home", {}), demoHome);
+}
+
+export async function catalogSearch(input: SearchInput): Promise<SearchPage> {
+  return withDemo(
+    () => call<SearchPage>("catalog_search", { input }),
+    () => demoSearch(input),
+  );
+}
+
+export async function titleDetail(input: TitleDetailInput): Promise<ApiTitleDetail> {
+  return withDemo(
+    () => call<ApiTitleDetail>("title_detail", { input }),
+    () => demoDetail(input.id),
+  );
+}
+
+export async function seasonDetail(input: SeasonDetailInput): Promise<ApiSeasonDetail> {
+  return withDemo(
+    () => call<ApiSeasonDetail>("season_detail", { input }),
+    () => demoSeasonDetail(input.titleId, input.season),
+  );
+}
+
+export async function providersList(): Promise<ApiProvider[]> {
+  if (!isTauri()) return demoApiProviders();
+  return call<ApiProvider[]>("providers_list", {});
+}
+
+export async function libraryList(input?: LibraryListInput): Promise<ApiLibraryEntry[]> {
+  if (!isTauri()) return demoLibrary();
+  return call<ApiLibraryEntry[]>("library_list", { input: input ?? null });
+}
+
+export async function libraryUpsert(input: LibraryUpsertInput): Promise<ApiLibraryEntry> {
+  if (!isTauri()) return demoLibraryUpsert(input);
+  return call<ApiLibraryEntry>("library_upsert", { input });
+}
+
+export async function libraryRemove(titleId: string): Promise<void> {
+  if (!isTauri()) return;
+  await call<void>("library_remove", { titleId });
+}
+
+export async function progressSet(input: ProgressSetInput): Promise<ProgressSummary> {
+  if (!isTauri()) return demoProgressSet(input);
+  return call<ProgressSummary>("progress_set", { input });
+}
+
+export async function historyList(input?: HistoryListInput): Promise<ApiHistoryEntry[]> {
+  if (!isTauri()) return demoHistory();
+  return call<ApiHistoryEntry[]>("history_list", { input: input ?? null });
+}
+
+export async function historyClear(): Promise<HistoryClearResult> {
+  if (!isTauri()) return { cleared: demoProfile.history.length };
+  return call<HistoryClearResult>("history_clear", {});
+}
+
+export async function settingsGet(): Promise<AppSettings> {
+  if (!isTauri()) return demoSettings();
+  return call<AppSettings>("settings_get", {});
+}
+
+export async function settingsUpdate(patch: SettingsPatch): Promise<AppSettings> {
+  if (!isTauri()) return { ...demoSettings(), ...patch };
+  return call<AppSettings>("settings_update", { patch });
+}
+
+export async function tmdbSetKey(key: string): Promise<TmdbKeyResult> {
+  if (!isTauri()) throw browserKeyError();
+  return call<TmdbKeyResult>("tmdb_set_key", { key });
+}
+
+export async function tmdbTestKey(key?: string): Promise<TmdbTestResult> {
+  if (!isTauri()) throw browserKeyError();
+  return call<TmdbTestResult>("tmdb_test_key", { key: key ?? null });
+}
+
+export async function tmdbClearKey(): Promise<TmdbKeyResult> {
+  if (!isTauri()) return { keyPresent: false, keyKind: "none", demoMode: true };
+  return call<TmdbKeyResult>("tmdb_clear_key", {});
+}
+
+export function toCatalogueTitle(title: ApiTitleSummary): CatalogueTitle {
+  const providers = title.providers.filter(isProviderId);
+  const availability = title.availability.filter(isKnownAvailability);
+  return {
+    ...title,
+    providers,
+    availability,
+  };
+}
+
+export function toCatalogueDetail(detail: ApiTitleDetail): CatalogueDetail {
+  return {
+    ...toCatalogueTitle(detail),
+    originalTitle: detail.originalTitle,
+    tagline: detail.tagline,
+    seasons: detail.seasons,
+    credits: detail.credits,
+    videos: detail.videos,
+    externalIds: detail.externalIds,
+    offers: detail.offers,
+    recommendations: detail.recommendations.map(toCatalogueTitle),
+    library: detail.library ? toCatalogueLibraryEntry(detail.library) : null,
+    nextUp: detail.nextUp,
+    stale: detail.stale,
+    lastCheckedAt: detail.lastCheckedAt,
+    demo: detail.demo,
+  };
+}
+
+export function toCatalogueLibraryEntry(entry: ApiLibraryEntry): CatalogueLibraryEntry {
+  return {
+    ...entry,
+    title: entry.title ? toCatalogueTitle(entry.title) : undefined,
+  };
+}
+
+export function toCatalogueHistoryEntry(entry: ApiHistoryEntry): CatalogueHistoryEntry {
+  return {
+    ...entry,
+    title: toCatalogueTitle(entry.title),
+  };
+}
+
+export function toCatalogueProvider(provider: ApiProvider): Provider | null {
+  if (!isProviderId(provider.slug)) return null;
+  const id = provider.slug;
+  const logo =
+    provider.logoUrl ??
+    (provider.logoPath
+      ? providerLogoUrl(provider.logoPath)
+      : id === "jellyfin"
+        ? jellyfinLogo
+        : id === "plex"
+          ? plexLogo
+          : "");
+  return {
+    id,
+    name: provider.name,
+    shortName: provider.name,
+    logo,
+    local: provider.local,
+    brandColor: BRAND_COLORS[id],
+  };
+}
+
+async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+async function withDemo<T>(runner: () => Promise<T>, fallback: () => T): Promise<T> {
+  if (!isTauri()) return fallback();
+  try {
+    return await runner();
+  } catch (error) {
+    if (error instanceof ApiCallError && error.code === "NO_TMDB_KEY") {
+      return fallback();
+    }
+    throw error;
+  }
+}
+
+function normalizeError(error: unknown): ApiCallError {
+  if (error instanceof ApiCallError) return error;
+  if (isApiErrorEnvelope(error)) return new ApiCallError(error);
+  return new ApiCallError({
+    code: "INTERNAL",
+    message:
+      typeof error === "string" && error.length > 0
+        ? error
+        : "The desktop command failed. See the local diagnostics log.",
+    diagnosticsId: "ipc-unknown",
+  });
+}
+
+function isApiErrorEnvelope(value: unknown): value is ApiErrorEnvelope {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.code === "string" &&
+    typeof record.message === "string" &&
+    typeof record.diagnosticsId === "string"
+  );
+}
+
+function previewAppInfo(): AppInfo {
+  return {
+    name: "Marquee",
+    version: "0.1.0",
+    platform: "browser preview",
+    arch: "web",
+    demo: true,
+    schemaVersion: 0,
+    tmdbKeyPresent: false,
+  };
+}
+
+function browserKeyError(): ApiCallError {
+  return new ApiCallError({
+    code: "VALIDATION",
+    message: "TMDB keys are stored by the desktop app. This browser preview uses demo data.",
+    diagnosticsId: "browser-preview",
+  });
+}
+
+function demoSettings(): AppSettings {
+  return {
+    region: "US",
+    language: "en-US",
+    theme: "dark",
+    onboardingComplete: false,
+    subscribedProviders: demoProfile.subscribed,
+    localServers: demoProfile.localConnected,
+  };
+}
+
+function demoBootstrap(): Bootstrap {
+  const settings = demoSettings();
+  return {
+    appVersion: "0.1.0",
+    schemaVersion: 0,
+    demoMode: true,
+    region: settings.region,
+    language: settings.language,
+    theme: settings.theme,
+    onboardingComplete: settings.onboardingComplete,
+    settings,
+    tmdbKeyPresent: false,
+    tmdbKeyKind: "none",
+    providers: demoApiProviders(),
+    sources: {
+      tmdbEnabled: false,
+      subscribedProviders: settings.subscribedProviders,
+      localServers: settings.localServers,
+    },
+  };
+}
+
+function demoProgress(titleId: string): ProgressSummary | undefined {
+  const seed = resumeSeeds.find((item) => item.titleId === titleId);
+  if (!seed) return undefined;
+  const positionSec = seed.positionMin * 60;
+  const durationSec = seed.totalMin * 60;
+  return {
+    episodeId: seed.season !== undefined && seed.episode !== undefined
+      ? `episode:demo-${seed.season}-${seed.episode}`
+      : null,
+    season: seed.season ?? null,
+    episode: seed.episode ?? null,
+    positionSec,
+    durationSec,
+    percent: durationSec > 0 ? Math.round((positionSec / durationSec) * 100) : 0,
+    updatedAt: DEMO_NOW,
+  };
+}
+
+function demoSummary(title: Title): ApiTitleSummary {
+  return {
+    ...title,
+    providers: [...title.providers],
+    availability: title.availability.map((item) => ({ ...item })),
+    inLibrary: demoProfile.myList.includes(title.id),
+    progress: demoProgress(title.id),
+  };
+}
+
+function demoApiProviders(): ApiProvider[] {
+  return demoProviders.map((provider, index) => ({
+    id: provider.id,
+    tmdbProviderId: null,
+    name: provider.name,
+    slug: provider.id,
+    logoPath: null,
+    logoUrl: provider.logo,
+    displayPriority: index + 1,
+    kind: provider.local ? "personal" : "subscription",
+    local: provider.local,
+    enabled:
+      demoProfile.subscribed.includes(provider.id) ||
+      demoProfile.localConnected.includes(provider.id),
+  }));
+}
+
+function demoTitleList(ids: string[]): ApiTitleSummary[] {
+  return ids
+    .map((id) => titleById(id))
+    .filter((title): title is Title => title !== undefined)
+    .map(demoSummary);
+}
+
+function demoHome(): HomePayload {
+  const continueItems = resumeSeeds
+    .map((seed) => titleById(seed.titleId))
+    .filter((title): title is Title => title !== undefined)
+    .map(demoSummary);
+
+  const serviceItems = titles
+    .filter((title) =>
+      title.providers.some(
+        (provider) =>
+          demoProfile.subscribed.includes(provider) ||
+          demoProfile.localConnected.includes(provider),
+      ),
+    )
+    .map(demoSummary);
+
+  const sections: ApiSection[] = [
+    {
+      id: "continue",
+      title: "Continue watching",
+      kind: "continue",
+      items: continueItems,
+      stale: false,
+    },
+    {
+      id: "trending-today",
+      title: "TMDB trending today",
+      kind: "poster",
+      items: demoTitleList(trendingIds),
+      stale: false,
+    },
+    {
+      id: "top-rated-week",
+      title: "TMDB top rated this week",
+      kind: "top10",
+      items: demoTitleList(topTenIds),
+      stale: false,
+    },
+    {
+      id: "your-services",
+      title: "From your services",
+      kind: "service",
+      items: serviceItems,
+      stale: false,
+    },
+  ];
+
+  return {
+    sections,
+    region: "US",
+    generatedAt: DEMO_NOW,
+    stale: false,
+    demo: true,
+  };
+}
+
+function demoSearch(input: SearchInput): SearchPage {
+  const query = input.query.trim().toLowerCase();
+  const wantedKind = input.kind;
+  const matches = titles.filter((title) => {
+    if (wantedKind && title.kind !== wantedKind) return false;
+    if (!query) return true;
+    const haystack = [
+      title.title,
+      String(title.year),
+      title.synopsis,
+      ...title.genres,
+      ...title.cast,
+      ...title.creators,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(query);
+  });
+
+  return {
+    query: input.query,
+    page: 1,
+    totalPages: 1,
+    totalResults: matches.length,
+    items: matches.map(demoSummary),
+    localOnly: true,
+    stale: false,
+    demo: true,
+  };
+}
+
+function demoOfferAvailability(
+  title: Title,
+  availability: Availability,
+  index: number,
+): ApiOffer | null {
+  const provider = providerById(availability.providerId);
+  const monetization: Monetization =
+    availability.type === "rent"
+      ? "rent"
+      : availability.type === "buy"
+        ? "buy"
+        : "flatrate";
+  return {
+    id: `demo-offer:${title.id}:${index}`,
+    region: "US",
+    provider: {
+      id: provider.id,
+      tmdbProviderId: null,
+      name: provider.name,
+      slug: provider.id,
+      logoPath: null,
+      logoUrl: provider.logo,
+      displayPriority: index + 1,
+      kind: provider.local ? "personal" : "subscription",
+      local: provider.local,
+      enabled: true,
+    },
+    monetization,
+    quality: null,
+    price: null,
+    deepLink: null,
+    source: "demo",
+    confidence: 1,
+    observedAt: DEMO_NOW,
+    expiresAt: null,
+  };
+}
+
+function demoLibraryEntry(title: Title): ApiLibraryEntry {
+  const progress = demoProgress(title.id);
+  const status: LibraryStatus = progress
+    ? progress.percent >= 90
+      ? "completed"
+      : "watching"
+    : "planned";
+  return {
+    titleId: title.id,
+    status,
+    rating: null,
+    favorite: false,
+    notes: null,
+    addedAt: DEMO_NOW - 86_400,
+    updatedAt: DEMO_NOW,
+    lastActivityAt: progress ? DEMO_NOW : null,
+    title: demoSummary(title),
+    progress,
+  };
+}
+
+function demoDetail(id: string): ApiTitleDetail {
+  const title = titleById(id) ?? titles[0];
+  if (!title) throw new Error("The demo catalogue is empty.");
+
+  const seasonCount = title.seasonCount ?? (title.kind === "film" ? 0 : 1);
+  const seasons: ApiSeasonSummary[] = Array.from({ length: seasonCount }, (_, index) => ({
+    seasonNumber: index + 1,
+    name: `Season ${index + 1}`,
+    overview: "",
+    posterPath: null,
+    airDate: null,
+    episodeCount:
+      title.id === "breaking-bad"
+        ? breakingBadEpisodes.filter((episode) => episode.season === index + 1).length
+        : 0,
+  }));
+
+  const credits: ApiCredit[] = [
+    ...title.creators.map((name, index) => ({
+      id: `creator-${index}`,
+      name,
+      role: "Creator",
+      character: null,
+      profilePath: null,
+    })),
+    ...title.cast.map((name, index) => ({
+      id: `cast-${index}`,
+      name,
+      role: "Actor",
+      character: null,
+      profilePath: null,
+    })),
+  ];
+
+  const offers = title.availability
+    .map((item, index) => demoOfferAvailability(title, item, index))
+    .filter((offer): offer is ApiOffer => offer !== null);
+
+  const recommendations = titles
+    .filter(
+      (candidate) =>
+        candidate.id !== title.id &&
+        candidate.genres.some((genre) => title.genres.includes(genre)),
+    )
+    .slice(0, 6)
+    .map(demoSummary);
+
+  const seed = upNextSeeds.find((item) => item.titleId === title.id);
+
+  return {
+    ...demoSummary(title),
+    originalTitle: title.title,
+    tagline: null,
+    seasons,
+    credits,
+    videos: [],
+    externalIds: [{ source: "tmdb", id: String(title.tmdbId), primary: true }],
+    offers,
+    recommendations,
+    library: demoProfile.myList.includes(title.id) ? demoLibraryEntry(title) : null,
+    nextUp: seed
+      ? {
+          episodeId: seed.id,
+          season: seed.season,
+          episode: seed.number,
+          name: seed.episodeTitle,
+          stillPath: seed.stillPath,
+          airDate: null,
+        }
+      : null,
+    stale: false,
+    lastCheckedAt: null,
+    demo: true,
+  };
+}
+
+function demoSeasonDetail(titleId: string, season: number): ApiSeasonDetail {
+  const episodes =
+    titleId === "breaking-bad"
+      ? breakingBadEpisodes
+          .filter((episode) => episode.season === season)
+          .map((episode, index) => ({
+            id: `episode:demo-${season}-${episode.number}-${index}`,
+            titleId,
+            season: episode.season,
+            number: episode.number,
+            name: episode.title,
+            overview: "",
+            stillPath: null,
+            airDate: episode.airDate ?? null,
+            runtimeMin: episode.runtimeMin ?? null,
+            special: false,
+            watched: demoProfile.watchedEpisodes.includes(
+              episodeKey(titleId, episode.season, episode.number),
+            ),
+          }))
+      : [];
+
+  return {
+    titleId,
+    seasonNumber: season,
+    name: `Season ${season}`,
+    overview: "",
+    posterPath: null,
+    airDate: null,
+    episodes,
+    stale: false,
+  };
+}
+
+function demoLibrary(): ApiLibraryEntry[] {
+  return demoProfile.myList
+    .map((id) => titleById(id))
+    .filter((title): title is Title => title !== undefined)
+    .map(demoLibraryEntry);
+}
+
+function demoLibraryUpsert(input: LibraryUpsertInput): ApiLibraryEntry {
+  const title = titleById(input.titleId) ?? titles[0];
+  if (!title) throw new Error("The demo catalogue is empty.");
+  return {
+    ...demoLibraryEntry(title),
+    status: input.status,
+    rating: input.rating ?? null,
+    favorite: input.favorite ?? false,
+    notes: input.notes ?? null,
+  };
+}
+
+function demoProgressSet(input: ProgressSetInput): ProgressSummary {
+  const durationSec = Math.max(0, input.durationSec);
+  const positionSec = durationSec > 0
+    ? Math.min(Math.max(0, input.positionSec), durationSec)
+    : Math.max(0, input.positionSec);
+  return {
+    episodeId: input.episodeId ?? null,
+    season: null,
+    episode: null,
+    positionSec,
+    durationSec,
+    percent: durationSec > 0 ? Math.round((positionSec / durationSec) * 100) : 0,
+    updatedAt: DEMO_NOW,
+  };
+}
+
+function demoHistory(): ApiHistoryEntry[] {
+  const entries: ApiHistoryEntry[] = [];
+  for (const [index, entry] of demoProfile.history.entries()) {
+    const title = titleById(entry.titleId);
+    if (!title) continue;
+    const episode = demoHistoryEpisode(entry);
+    entries.push({
+      id: entry.id,
+      titleId: title.id,
+      episodeId: episode?.id ?? null,
+      title: demoSummary(title),
+      episode,
+      watchedAt: DEMO_NOW - index * 86_400,
+      positionSec: 0,
+      durationSec: 0,
+      completed: entry.kind === "finished",
+      origin: "manual",
+    });
+  }
+  return entries;
+}
+
+function demoHistoryEpisode(entry: DemoHistoryEntry): ApiHistoryEntry["episode"] {
+  const match = /S(\d+)\s*E(\d+)/i.exec(entry.detail);
+  if (!match) return null;
+  const season = Number(match[1]);
+  const number = Number(match[2]);
+  return {
+    id: `episode:demo-${season}-${number}`,
+    season,
+    number,
+    name: entry.detail,
+  };
+}
