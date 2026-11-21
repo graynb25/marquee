@@ -3,9 +3,47 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.62.0` is the 62nd commit. It contains the six sideload commits below plus
-this release commit. The 0.55.0 section records the 54 commits that preceded
-the first release and its version and governance files.
+`0.66.0` is the 66th commit. It contains the three image cache commits below
+plus this release commit. The 0.62.0 section records the sideload flow, and the
+0.55.0 section records the 54 commits that preceded the first release.
+
+## 0.66.0 - 2026-11-21
+
+### Added
+
+- A disk cache for TMDB posters, backdrops, stills, hero logos and provider
+  marks. JPEG, PNG and WebP decode, optional width resizing keeps alpha, and
+  output is lossless WebP.
+- The cache is served through the Tauri asset protocol, scoped only to
+  `$APPDATA/image-cache/**` and converted with `convertFileSrc`.
+- A 512 MB cap, 30 day unused expiry, prune on startup and after writes, a 15
+  second timeout, a 10 MB source cap and a strict `https://image.tmdb.org/t/p/`
+  allowlist.
+- A frontend image helper with in-flight dedupe, a session URL cache and a CDN
+  fallback. The browser preview keeps direct TMDB URLs.
+- Settings About reports cached files, MB used of 512 MB and the oldest entry.
+
+### Security
+
+- The asset scope is limited to the image cache directory, not the app data
+  folder. The WebView never supplies a cache path and no partial file remains
+  after a failed fetch.
+- Jellyfin proxy images stay on the authenticated proxy. They are not written to
+  the TMDB cache.
+
+### Verified
+
+- The desktop asset URL loaded a cached 342 by 513 WebP in the running app, not
+  only in the browser preview.
+- Settings reported 11 entries and 774 KB used after the Home load.
+
+### Commit trail
+
+- `cf975f5` feat: add disk image cache for TMDB artwork
+- `91a8ece` feat: serve cached TMDB artwork in the UI
+- `93beac0` docs: record the image cache and its limits
+
+The release commit adds this section and the version and README changes.
 
 ## 0.62.0 - 2026-11-21
 

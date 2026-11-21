@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current build, 0.62.0. This document describes the implemented system,
+Status: current build, 0.66.0. This document describes the implemented system,
 not the full research plan. Read `docs/PLAN.md` for the wider roadmap and
 `docs/DECISIONS.md` for the choices behind it.
 
