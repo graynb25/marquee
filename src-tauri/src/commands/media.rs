@@ -14,7 +14,7 @@ use crate::jellyfin::client::{PlaybackReport, PlaybackReportEvent};
 use crate::jellyfin::service::{jellyfin_web_url, page_items, rewrite_page_image_urls};
 use crate::jellyfin::url::normalize_server_url;
 use crate::player::{PlaybackPlan, PlaybackSourceLink};
-use crate::plex::client::PlexClient;
+use crate::plex::client::{plex_web_url, PlexClient};
 use crate::plex::service::rewrite_page_image_urls as rewrite_plex_image_urls;
 use crate::plex::url::{normalize_plex_url, validate_plex_token};
 use crate::security::keyring::{
@@ -525,7 +525,7 @@ pub async fn media_playback_plan(
     let item_id = item_id.trim();
     if item_id.is_empty() || item_id.len() > 200 {
         return Err(AppError::media_playback_rejected(
-            "Choose a Jellyfin item to play.",
+            "Choose a media server item to play.",
         ));
     }
     let row = connected_server(&state, &server_id).await?;
@@ -541,18 +541,39 @@ pub async fn media_playback_plan(
         .run(|conn| crate::db::settings::load(conn))
         .await?
         .default_quality;
-    state
-        .jellyfin
-        .playback_plan(
-            &row,
-            &token,
-            &item_id,
-            &proxy_base,
-            local.as_ref(),
-            &default_quality,
-            state.version,
-        )
-        .await
+    match row.kind.as_str() {
+        "jellyfin" => {
+            state
+                .jellyfin
+                .playback_plan(
+                    &row,
+                    &token,
+                    &item_id,
+                    &proxy_base,
+                    local.as_ref(),
+                    &default_quality,
+                    state.version,
+                )
+                .await
+        }
+        "plex" => {
+            state
+                .plex
+                .playback_plan(
+                    &row,
+                    &token,
+                    &item_id,
+                    &proxy_base,
+                    local.as_ref(),
+                    &default_quality,
+                    state.version,
+                )
+                .await
+        }
+        _ => Err(AppError::media_playback_rejected(
+            "Only a Jellyfin or Plex library can play in this player.",
+        )),
+    }
 }
 
 #[tauri::command]
@@ -574,7 +595,7 @@ pub async fn media_progress_set(
     let item_id = crate::domain::parse_media_item_id(&row.id, input.item_id.trim()).to_string();
     if item_id.is_empty() || item_id.len() > 128 {
         return Err(AppError::media_playback_rejected(
-            "The Jellyfin item id is not valid.",
+            "The media server item id is not valid.",
         ));
     }
     let duration_sec = input.duration_sec.clamp(0, 100 * 60 * 60);
@@ -612,17 +633,41 @@ pub async fn media_progress_set(
         position_sec,
         paused: input.paused && event != PlaybackReportEvent::Stopped,
     };
-    let reported = match state
-        .jellyfin
-        .report_progress(&row, &token, event, &report, state.version)
-        .await
-    {
+    let result = match row.kind.as_str() {
+        "jellyfin" => {
+            state
+                .jellyfin
+                .report_progress(&row, &token, event, &report, state.version)
+                .await
+        }
+        "plex" => {
+            state
+                .plex
+                .report_progress(
+                    &row,
+                    &token,
+                    event,
+                    &item_id,
+                    position_sec,
+                    duration_sec,
+                    played,
+                    input.paused && event != PlaybackReportEvent::Stopped,
+                    state.version,
+                )
+                .await
+        }
+        _ => Err(AppError::media_playback_rejected(
+            "Only a Jellyfin or Plex library can report progress.",
+        )),
+    };
+    let reported = match result {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(
                 code = error.code.as_str(),
                 event = event.as_str(),
-                "Jellyfin progress report failed"
+                server_kind = %row.kind,
+                "media server progress report failed"
             );
             false
         }
@@ -639,7 +684,7 @@ pub async fn media_progress_set(
             None
         } else {
             Some(
-                "Playback continues; Jellyfin did not acknowledge the last progress report."
+                "Playback continues; the media server did not acknowledge the last progress report."
                     .to_string(),
             )
         },
@@ -655,15 +700,18 @@ pub async fn media_playback_open(
 ) -> AppResult<PlaybackSourceLink> {
     let row = connected_server(&state, &server_id).await?;
     let item_id = crate::domain::parse_media_item_id(&row.id, item_id.trim());
-    let url = jellyfin_web_url(&row.base_url, item_id)?;
+    let url = match row.kind.as_str() {
+        "plex" => plex_web_url(&row.base_url, &row.user_id, item_id)?,
+        _ => jellyfin_web_url(&row.base_url, item_id)?,
+    };
     let display_host = url::Url::parse(&url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "jellyfin".to_string());
+        .unwrap_or_else(|| row.kind.clone());
     app.opener()
         .open_url(url.clone(), None::<&str>)
         .map_err(|_| AppError::opener_error("Your default browser could not be opened."))?;
-    tracing::info!(server_id = %row.id, "opened the Jellyfin web item page");
+    tracing::info!(server_id = %row.id, kind = %row.kind, "opened the media server web item page");
     Ok(PlaybackSourceLink { url, display_host })
 }
 
@@ -671,7 +719,7 @@ async fn connected_server(state: &AppState, server_id: &str) -> AppResult<MediaS
     let id = server_id.trim();
     if id.is_empty() {
         return Err(AppError::media_playback_rejected(
-            "Choose a connected Jellyfin server first.",
+            "Choose a connected media server first.",
         ));
     }
     let row = state
@@ -682,14 +730,9 @@ async fn connected_server(state: &AppState, server_id: &str) -> AppResult<MediaS
         })
         .await?
         .ok_or_else(|| AppError::not_found("That media server is not connected."))?;
-    if row.kind == "plex" {
+    if row.kind != "jellyfin" && row.kind != "plex" {
         return Err(AppError::media_playback_rejected(
-            "Plex playback arrives with the Plex player.",
-        ));
-    }
-    if row.kind != "jellyfin" {
-        return Err(AppError::media_playback_rejected(
-            "Only a Jellyfin library can play in this player.",
+            "Only a Jellyfin or Plex library can play in this player.",
         ));
     }
     Ok(row)

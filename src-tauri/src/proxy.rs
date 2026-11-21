@@ -16,7 +16,9 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
-use crate::plex::client::{plex_image_path_allowed, TOKEN_HEADER as PLEX_TOKEN_HEADER};
+use crate::plex::client::{
+    plex_image_path_allowed, plex_media_path_allowed, TOKEN_HEADER as PLEX_TOKEN_HEADER,
+};
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -65,7 +67,7 @@ impl ProxyAuth {
     fn path_allowed(self, path: &str) -> bool {
         match self {
             Self::Jellyfin => jellyfin_path_allowed(path),
-            Self::Plex => plex_image_path_allowed(path),
+            Self::Plex => plex_image_path_allowed(path) || plex_media_path_allowed(path),
         }
     }
 }
@@ -395,11 +397,15 @@ fn jellyfin_path_allowed(path: &str) -> bool {
 
 fn build_upstream(base: &Url, rest: &str, query: Option<&str>) -> Option<Url> {
     let prefix = base.path().trim_end_matches('/');
-    let mut url = base.clone();
-    url.set_path(&format!("{prefix}/{rest}"));
+    let mut root = base.clone();
+    root.set_path(&format!("{prefix}/"));
+    let mut url = root.join(rest.trim_start_matches('/')).ok()?;
     url.set_query(query);
     url.set_fragment(None);
     if !same_origin(base, &url) {
+        return None;
+    }
+    if !url.path().starts_with(&format!("{prefix}/")) {
         return None;
     }
     Some(url)
@@ -741,9 +747,114 @@ mod tests {
 
         assert!(ProxyAuth::Plex.path_allowed("library/metadata/123/thumb"));
         assert!(ProxyAuth::Plex.path_allowed("library/metadata/123/art/1700000000"));
+        assert!(ProxyAuth::Plex.path_allowed("library/parts/456/1700000000/film.mp4"));
+        assert!(ProxyAuth::Plex.path_allowed("library/parts/456/film.webm"));
         assert!(!ProxyAuth::Plex.path_allowed("library/metadata/123/children"));
         assert!(!ProxyAuth::Plex.path_allowed("library/sections/1/all"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/parts/456"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/parts/456/../film.mp4"));
         assert!(!ProxyAuth::Plex.path_allowed("Items/movie-1/Images/Primary"));
+    }
+
+    #[tokio::test]
+    async fn plex_media_parts_forward_range_and_the_token_header() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/parts/456/1700000000/film.mp4"
+                && request.headers.get("range").map(String::as_str) == Some("bytes=0-3")
+            {
+                Reply::bytes_with_headers(
+                    206,
+                    "video/mp4",
+                    b"RIFF".to_vec(),
+                    vec![
+                        ("Content-Range".to_string(), "bytes 0-3/16".to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                )
+            } else {
+                Reply::status(416)
+            }
+        });
+        let proxy = plex_session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/library/parts/456/1700000000/film.mp4",
+                proxy.public_base()
+            ))
+            .header(RANGE, "bytes=0-3")
+            .send()
+            .await
+            .expect("plex media range");
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            response.bytes().await.expect("range body").as_ref(),
+            b"RIFF"
+        );
+
+        let request = server.requests().pop().expect("upstream request");
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-456")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(PLEX_CLIENT_ID)
+        );
+        assert!(!proxy.public_base().contains("plex-secret-456"));
+    }
+
+    #[tokio::test]
+    async fn plex_media_paths_reject_other_items_and_escapes() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = plex_session(server.base_url()).await;
+        let http = client();
+        for path in [
+            "library/parts/456",
+            "library/parts/456/../film.mp4",
+            "library/metadata/456/children",
+            "library/sections/1/all",
+        ] {
+            let response = http
+                .get(format!("{}/{path}", proxy.public_base()))
+                .send()
+                .await
+                .expect("bad plex path");
+            assert!(
+                response.status() == 400 || response.status() == 404,
+                "{path} returned {}",
+                response.status()
+            );
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn build_upstream_preserves_an_encoded_filename() {
+        let base = Url::parse("http://192.168.1.20:32400/plex").expect("base");
+        let upstream = build_upstream(&base, "library/parts/456/1700000000/My%20Film.mp4", None)
+            .expect("upstream");
+        assert_eq!(
+            upstream.as_str(),
+            "http://192.168.1.20:32400/plex/library/parts/456/1700000000/My%20Film.mp4"
+        );
+        assert!(build_upstream(&base, "../secret", None).is_none());
     }
 
     #[tokio::test]

@@ -246,7 +246,11 @@ impl JellyfinService {
                     "{proxy_base}/Videos/{}/stream.{container}?static=true&mediaSourceId={source_id}",
                     item.item_id
                 ),
-                kind: PlaybackKind::Mp4,
+                kind: if container == "webm" {
+                    PlaybackKind::Webm
+                } else {
+                    PlaybackKind::Mp4
+                },
                 height,
                 bitrate,
             });

@@ -45,6 +45,7 @@ const PAID_SERVICE_HOSTS: &[&str] = &[
 #[serde(rename_all = "lowercase")]
 pub enum PlaybackKind {
     Mp4,
+    Webm,
     /// Reserved for the HLS path. No built-in HLS source ships yet.
     #[allow(dead_code)]
     Hls,
@@ -678,6 +679,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&PlaybackKind::Mp4).expect("mp4"),
             "\"mp4\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PlaybackKind::Webm).expect("webm"),
+            "\"webm\""
         );
         assert_eq!(
             serde_json::to_string(&PlaybackKind::Hls).expect("hls"),

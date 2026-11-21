@@ -4,11 +4,15 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
-use crate::db::media::MediaServerRecord;
+use crate::db::media::{MediaPlaybackRecord, MediaServerRecord};
 use crate::db::now_secs;
 use crate::domain::{parse_media_item_id_for, MediaItemDto, MediaItemPage, MediaServerBrowseInput};
 use crate::error::{AppError, AppResult};
-use crate::plex::client::{plex_image_path_allowed, section_item, PlexClient, PlexSection};
+use crate::player::{PlaybackKind, PlaybackPlan, PlaybackVariant};
+use crate::plex::client::{
+    build_image_url, plex_image_path_allowed, plex_media_path_allowed, plex_web_url, section_item,
+    PlexClient, PlexPlaybackItem, PlexPlaybackMedia, PlexPlaybackPart, PlexSection,
+};
 
 pub const LIBRARY_PAGE_TTL_SECS: u64 = 30;
 
@@ -119,7 +123,7 @@ impl PlexService {
                 ));
             }
             return Err(AppError::media_server_invalid(
-                "Plex search arrives with the Plex player. Browse a library for now.",
+                "Plex search is not wired yet. Browse a library for now.",
             ));
         }
 
@@ -184,6 +188,154 @@ impl PlexService {
         };
         self.store_page(key, result.clone());
         Ok(result)
+    }
+
+    /// Resolve the first browser-compatible direct-play part for one Plex item.
+    /// The returned URL points at the loopback proxy, never at the server and
+    /// never carries the Plex token. Plex offers no quality menu here: the first
+    /// compatible Media/Part is the one Source.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn playback_plan(
+        &self,
+        server: &MediaServerRecord,
+        token: &str,
+        item_id: &str,
+        proxy_base: &str,
+        local_playback: Option<&MediaPlaybackRecord>,
+        _default_quality: &str,
+        version: &str,
+    ) -> AppResult<PlaybackPlan> {
+        let base_url = Url::parse(&server.base_url)
+            .map_err(|_| AppError::media_server_invalid("The stored Plex address is invalid."))?;
+        let client = client_for(server, version)?;
+        let item_id = crate::domain::parse_media_item_id(&server.id, item_id).to_string();
+        let item = client.playback_metadata(token, &item_id).await?;
+        let web_url = plex_web_url(&server.base_url, &server.user_id, &item.rating_key)?;
+
+        let direct = select_direct_part(&item);
+        let Some((media, part, container)) = direct else {
+            return Err(AppError::plex_transcode_required(
+                format!(
+                    "{} needs transcoding before the built-in player can play it. Open it in Plex instead.",
+                    item.title
+                ),
+                web_url,
+            ));
+        };
+
+        let part_id = if part.id.is_empty() {
+            media.id.clone()
+        } else {
+            part.id.clone()
+        };
+        if part_id.is_empty() {
+            return Err(AppError::media_playback_failed(
+                "Plex did not return a usable direct-play part id.",
+            ));
+        }
+        let key = part.key.trim_start_matches('/');
+        if !plex_media_path_allowed(key) {
+            return Err(AppError::media_playback_failed(
+                "Plex returned a media path that Marquee cannot proxy.",
+            ));
+        }
+        let url = format!("{proxy_base}/{key}");
+        let duration_sec = duration_sec(&item, media, part);
+        let poster = build_image_url(&base_url, &item.rating_key, item.thumb.as_deref(), 300)
+            .and_then(|direct| proxy_media_url(proxy_base, &base_url, &direct))
+            .unwrap_or_default();
+        let kind = if container == "webm" {
+            PlaybackKind::Webm
+        } else {
+            PlaybackKind::Mp4
+        };
+        let variant = PlaybackVariant {
+            id: part_id.clone(),
+            label: "Source".to_string(),
+            url: url.clone(),
+            kind,
+            height: part
+                .streams
+                .iter()
+                .find(|stream| stream.stream_type == Some(1))
+                .and_then(|stream| stream.height)
+                .or(media.height),
+            bitrate: media.bitrate.or_else(|| {
+                part.streams
+                    .iter()
+                    .find(|stream| stream.stream_type == Some(1))
+                    .and_then(|stream| stream.bitrate)
+            }),
+        };
+        let resume_position_sec = choose_resume(local_playback, &item, duration_sec);
+        let episode_label = if item.kind == "episode" {
+            item.grandparent_title.as_ref().map(|show| {
+                let code = match (item.season, item.episode) {
+                    (Some(season), Some(episode)) => format!(" · S{season} E{episode}"),
+                    _ => String::new(),
+                };
+                format!("{show}{code} · Direct play · {}", server.name)
+            })
+        } else {
+            None
+        };
+
+        Ok(PlaybackPlan {
+            title_id: crate::domain::media_item_boundary_id("plex", &server.id, &item.rating_key),
+            title: item.title.clone(),
+            year: item.year.unwrap_or(0),
+            url,
+            kind,
+            variants: vec![variant],
+            default_variant_id: part_id,
+            duration_sec,
+            poster,
+            subtitles: Vec::new(),
+            headers: Vec::new(),
+            license_label: episode_label
+                .unwrap_or_else(|| format!("{} · Direct play", server.name)),
+            license_url: String::new(),
+            source_page: web_url,
+            source_name: "Plex".to_string(),
+            play_session_id: None,
+            item_id: Some(item.rating_key.clone()),
+            server_id: Some(server.id.clone()),
+            resume_position_sec,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_progress(
+        &self,
+        server: &MediaServerRecord,
+        token: &str,
+        event: crate::jellyfin::client::PlaybackReportEvent,
+        rating_key: &str,
+        position_sec: i64,
+        duration_sec: i64,
+        played: bool,
+        paused: bool,
+        version: &str,
+    ) -> AppResult<()> {
+        let client = client_for(server, version)?;
+        let state = match event {
+            crate::jellyfin::client::PlaybackReportEvent::Playing => "playing",
+            crate::jellyfin::client::PlaybackReportEvent::Progress => {
+                if paused {
+                    "paused"
+                } else {
+                    "playing"
+                }
+            }
+            crate::jellyfin::client::PlaybackReportEvent::Stopped => "stopped",
+        };
+        client
+            .report_timeline(token, rating_key, state, position_sec, duration_sec)
+            .await?;
+        if played && event == crate::jellyfin::client::PlaybackReportEvent::Stopped {
+            client.scrobble(token, rating_key).await?;
+        }
+        Ok(())
     }
 
     async fn sections(
@@ -258,6 +410,106 @@ fn client_for(server: &MediaServerRecord, version: &str) -> AppResult<PlexClient
     PlexClient::new(base_url, version).map(|client| client.for_server(&server.id))
 }
 
+fn select_direct_part(
+    item: &PlexPlaybackItem,
+) -> Option<(&PlexPlaybackMedia, &PlexPlaybackPart, String)> {
+    for media in &item.media {
+        for part in &media.parts {
+            let container = normalized_container(if part.container.is_empty() {
+                &media.container
+            } else {
+                &part.container
+            });
+            if !matches!(container.as_str(), "mp4" | "m4v" | "webm") {
+                continue;
+            }
+            if !plex_media_path_allowed(part.key.trim_start_matches('/')) {
+                continue;
+            }
+            let Some(video) = stream_codec(media, part, 1) else {
+                continue;
+            };
+            if !matches!(
+                normalized_codec(&video).as_str(),
+                "h264" | "avc" | "avc1" | "vp9" | "vp09"
+            ) {
+                continue;
+            }
+            if let Some(audio) = stream_codec(media, part, 2) {
+                if !matches!(normalized_codec(&audio).as_str(), "aac" | "opus") {
+                    continue;
+                }
+            }
+            return Some((media, part, container));
+        }
+    }
+    None
+}
+
+fn normalized_container(value: &str) -> String {
+    value.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn normalized_codec(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
+fn stream_codec(
+    media: &PlexPlaybackMedia,
+    part: &PlexPlaybackPart,
+    stream_type: i64,
+) -> Option<String> {
+    part.streams
+        .iter()
+        .find(|stream| stream.stream_type == Some(stream_type))
+        .and_then(|stream| stream.codec.clone())
+        .or_else(|| match stream_type {
+            1 => media.video_codec.clone(),
+            2 => media.audio_codec.clone(),
+            _ => None,
+        })
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn duration_sec(
+    item: &PlexPlaybackItem,
+    media: &PlexPlaybackMedia,
+    part: &PlexPlaybackPart,
+) -> i64 {
+    [part.duration_ms, media.duration_ms, item.duration_ms]
+        .into_iter()
+        .find(|value| *value > 0)
+        .map(|millis| millis / 1000)
+        .unwrap_or(0)
+}
+
+/// Prefer the newer of the local `media_playback` row and the Plex
+/// `viewOffset`. A completed row starts at zero. A position above 95 percent is
+/// treated as finished and never resumes.
+pub fn choose_resume(
+    local: Option<&MediaPlaybackRecord>,
+    item: &PlexPlaybackItem,
+    duration_sec: i64,
+) -> Option<i64> {
+    let local_at = local.map(|record| record.updated_at).unwrap_or(0);
+    let plex_at = item.last_viewed_at.unwrap_or(0);
+    let candidate = if local.is_some() && local_at >= plex_at {
+        let record = local?;
+        if record.played {
+            return None;
+        }
+        Some(record.position_sec)
+    } else {
+        if item.view_count > 0 {
+            return None;
+        }
+        Some(item.view_offset_ms / 1000)
+    };
+    candidate
+        .filter(|position| *position > 4)
+        .filter(|position| duration_sec <= 0 || (*position as f64) < (duration_sec as f64) * 0.95)
+}
+
 /// Replace the direct Plex image URLs with authenticated loopback proxy URLs
 /// after the page is persisted. The proxy URL carries only its own path token,
 /// never the Plex token.
@@ -307,6 +559,7 @@ fn proxy_media_url(proxy_base: &str, base: &Url, direct: &str) -> Option<String>
 mod tests {
     use super::*;
     use crate::jellyfin::mock::{MockJellyfin, Reply};
+    use crate::plex::client::PlexPlaybackStream;
 
     fn server(base_url: &str) -> MediaServerRecord {
         MediaServerRecord {
@@ -509,5 +762,391 @@ mod tests {
         assert!(rewrite("http://192.168.1.20:32400/library/sections/1/all").is_none());
         assert!(rewrite("http://192.168.1.20:32400/library/metadata/1001/children").is_none());
         assert!(rewrite("http://evil.example/library/metadata/1001/thumb").is_none());
+    }
+
+    fn playback_item(
+        view_offset_ms: i64,
+        view_count: i64,
+        last_viewed_at: Option<i64>,
+    ) -> PlexPlaybackItem {
+        PlexPlaybackItem {
+            rating_key: "1001".to_string(),
+            kind: "movie".to_string(),
+            title: "A Film".to_string(),
+            grandparent_title: None,
+            season: None,
+            episode: None,
+            year: Some(2024),
+            duration_ms: 7_200_000,
+            view_offset_ms,
+            last_viewed_at,
+            view_count,
+            thumb: Some("/library/metadata/1001/thumb".to_string()),
+            media: Vec::new(),
+        }
+    }
+
+    fn local_playback(position_sec: i64, played: bool, updated_at: i64) -> MediaPlaybackRecord {
+        MediaPlaybackRecord {
+            server_id: "px_test".to_string(),
+            item_id: "1001".to_string(),
+            position_sec,
+            duration_sec: 7200,
+            played,
+            play_session_id: None,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn resume_uses_the_newer_position_and_completed_rows_start_at_zero() {
+        let plex_partial = playback_item(300_000, 0, Some(100));
+        assert_eq!(
+            choose_resume(Some(&local_playback(120, false, 200)), &plex_partial, 7200),
+            Some(120)
+        );
+        assert_eq!(
+            choose_resume(Some(&local_playback(120, false, 50)), &plex_partial, 7200),
+            Some(300)
+        );
+        assert_eq!(
+            choose_resume(Some(&local_playback(120, true, 200)), &plex_partial, 7200),
+            None
+        );
+        assert_eq!(
+            choose_resume(Some(&local_playback(120, false, 50)), &plex_partial, 7200),
+            Some(300)
+        );
+        let plex_completed = playback_item(0, 1, Some(300));
+        assert_eq!(
+            choose_resume(
+                Some(&local_playback(120, false, 200)),
+                &plex_completed,
+                7200
+            ),
+            None
+        );
+        assert_eq!(choose_resume(None, &plex_partial, 7200), Some(300));
+        let near_end = playback_item(7_000_000, 0, Some(100));
+        assert_eq!(choose_resume(None, &near_end, 7200), None);
+        let tiny = playback_item(2_000, 0, Some(100));
+        assert_eq!(choose_resume(None, &tiny, 7200), None);
+    }
+
+    #[test]
+    fn direct_part_selection_skips_incompatible_media() {
+        let mut item = playback_item(0, 0, None);
+        item.media = vec![
+            PlexPlaybackMedia {
+                id: "11".to_string(),
+                container: "mkv".to_string(),
+                duration_ms: 7_200_000,
+                bitrate: None,
+                height: Some(2160),
+                video_codec: Some("hevc".to_string()),
+                audio_codec: Some("ac3".to_string()),
+                parts: vec![PlexPlaybackPart {
+                    id: "21".to_string(),
+                    key: "/library/parts/21/1700000000/film.mkv".to_string(),
+                    container: "mkv".to_string(),
+                    duration_ms: 7_200_000,
+                    streams: vec![
+                        PlexPlaybackStream {
+                            stream_type: Some(1),
+                            codec: Some("hevc".to_string()),
+                            height: Some(2160),
+                            bitrate: None,
+                        },
+                        PlexPlaybackStream {
+                            stream_type: Some(2),
+                            codec: Some("ac3".to_string()),
+                            height: None,
+                            bitrate: None,
+                        },
+                    ],
+                }],
+            },
+            PlexPlaybackMedia {
+                id: "12".to_string(),
+                container: "mp4".to_string(),
+                duration_ms: 7_200_000,
+                bitrate: Some(8_000_000),
+                height: Some(1080),
+                video_codec: Some("h264".to_string()),
+                audio_codec: Some("aac".to_string()),
+                parts: vec![PlexPlaybackPart {
+                    id: "22".to_string(),
+                    key: "/library/parts/22/1700000000/film.mp4".to_string(),
+                    container: "mp4".to_string(),
+                    duration_ms: 7_200_000,
+                    streams: vec![
+                        PlexPlaybackStream {
+                            stream_type: Some(1),
+                            codec: Some("h264".to_string()),
+                            height: Some(1080),
+                            bitrate: Some(8_000_000),
+                        },
+                        PlexPlaybackStream {
+                            stream_type: Some(2),
+                            codec: Some("aac".to_string()),
+                            height: None,
+                            bitrate: None,
+                        },
+                    ],
+                }],
+            },
+        ];
+        let selected = select_direct_part(&item).expect("direct part");
+        assert_eq!(selected.0.id, "12");
+        assert_eq!(selected.1.id, "22");
+        assert_eq!(selected.2, "mp4");
+
+        item.media.truncate(1);
+        assert!(select_direct_part(&item).is_none());
+    }
+
+    #[test]
+    fn direct_part_selection_accepts_webm_vp9_opus() {
+        let mut item = playback_item(0, 0, None);
+        item.media = vec![PlexPlaybackMedia {
+            id: "31".to_string(),
+            container: "webm".to_string(),
+            duration_ms: 1_000_000,
+            bitrate: Some(2_000_000),
+            height: Some(720),
+            video_codec: Some("vp9".to_string()),
+            audio_codec: Some("opus".to_string()),
+            parts: vec![PlexPlaybackPart {
+                id: "41".to_string(),
+                key: "/library/parts/41/film.webm".to_string(),
+                container: "webm".to_string(),
+                duration_ms: 1_000_000,
+                streams: vec![],
+            }],
+        }];
+        let selected = select_direct_part(&item).expect("webm");
+        assert_eq!(selected.2, "webm");
+    }
+
+    fn metadata_fixture() -> String {
+        r#"{"MediaContainer":{"size":1,"Video":[{
+            "ratingKey":"1001","type":"movie","title":"A Film","year":2024,
+            "duration":7200000,"viewOffset":60000,"lastViewedAt":100,
+            "viewCount":0,"thumb":"/library/metadata/1001/thumb",
+            "librarySectionID":"1",
+            "Media":[{
+              "id":11,"container":"mkv","duration":7200000,"height":2160,
+              "videoCodec":"hevc","audioCodec":"ac3",
+              "Part":[{"id":21,"key":"/library/parts/21/1700000000/film.mkv",
+                       "container":"mkv","duration":7200000,
+                       "Stream":[
+                         {"streamType":1,"codec":"hevc","height":2160},
+                         {"streamType":2,"codec":"ac3"}
+                       ]}]
+            },{
+              "id":12,"container":"mp4","duration":7200000,"bitrate":8000,
+              "height":1080,"videoCodec":"h264","audioCodec":"aac",
+              "Part":[{"id":22,"key":"/library/parts/22/1700000000/film.mp4",
+                       "container":"mp4","duration":7200000,
+                       "Stream":[
+                         {"streamType":1,"codec":"h264","height":1080,"bitrate":8000},
+                         {"streamType":2,"codec":"aac","language":"en"}
+                       ]}]
+            }]
+        }]}}"#
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn playback_plan_selects_the_first_compatible_part_without_a_token() {
+        let mock = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/1001" {
+                Reply::json(200, metadata_fixture())
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let plan = service
+            .playback_plan(
+                &row,
+                "plex-secret-123",
+                "1001",
+                "http://127.0.0.1:9/abc",
+                Some(&local_playback(120, false, 200)),
+                "auto",
+                "0.72.0",
+            )
+            .await
+            .expect("plan");
+        assert_eq!(plan.title, "A Film");
+        assert_eq!(plan.year, 2024);
+        assert_eq!(plan.duration_sec, 7200);
+        assert_eq!(plan.variants.len(), 1);
+        assert_eq!(plan.variants[0].label, "Source");
+        assert_eq!(plan.default_variant_id, "22");
+        assert_eq!(
+            plan.url,
+            "http://127.0.0.1:9/abc/library/parts/22/1700000000/film.mp4"
+        );
+        assert_eq!(plan.resume_position_sec, Some(120));
+        assert_eq!(plan.server_id.as_deref(), Some("px_test"));
+        assert_eq!(plan.item_id.as_deref(), Some("1001"));
+        assert!(plan
+            .poster
+            .starts_with("http://127.0.0.1:9/abc/library/metadata/1001/thumb"));
+        assert!(plan
+            .source_page
+            .contains("/web/index.html#!/server/machine-1/"));
+        assert!(!plan.url.contains("plex-secret-123"));
+        assert!(!plan.source_page.contains("token"));
+        for request in mock.requests() {
+            assert!(!request.path.contains("plex-secret-123"));
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_plan_rejects_an_incompatible_file_with_a_token_free_link() {
+        let mock = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/1001" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"Video":[{
+                        "ratingKey":"1001","type":"movie","title":"A Film","year":2024,
+                        "duration":7200000,"viewOffset":0,
+                        "Media":[{
+                          "id":11,"container":"mkv","duration":7200000,
+                          "videoCodec":"hevc","audioCodec":"ac3",
+                          "Part":[{"id":21,"key":"/library/parts/21/film.mkv",
+                                   "container":"mkv","duration":7200000,
+                                   "Stream":[
+                                     {"streamType":1,"codec":"hevc"},
+                                     {"streamType":2,"codec":"ac3"}
+                                   ]}]
+                        }]
+                    }]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let error = service
+            .playback_plan(
+                &row,
+                "plex-secret-123",
+                "1001",
+                "http://127.0.0.1:9/abc",
+                None,
+                "auto",
+                "0.72.0",
+            )
+            .await
+            .expect_err("transcode");
+        assert_eq!(error.code, crate::error::ErrorCode::PlexTranscodeRequired);
+        let external = error.external_url.expect("external url");
+        assert!(external.contains("/web/index.html#!/server/machine-1/"));
+        assert!(external.contains("key=%2Flibrary%2Fmetadata%2F1001"));
+        assert!(!external.contains("plex-secret-123"));
+        assert!(!error.message.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn progress_reports_timeline_and_scrobbles_only_a_completed_stop() {
+        let mock = MockJellyfin::start(|_| Reply::json(200, "{}"));
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+
+        service
+            .report_progress(
+                &row,
+                "plex-secret-123",
+                crate::jellyfin::client::PlaybackReportEvent::Playing,
+                "1001",
+                10,
+                7200,
+                false,
+                false,
+                "0.72.0",
+            )
+            .await
+            .expect("playing");
+        let playing = mock.requests().pop().expect("playing request");
+        assert!(playing.path.contains("state=playing"));
+        assert!(playing.path.contains("time=10000"));
+        assert!(playing.path.contains("duration=7200000"));
+
+        service
+            .report_progress(
+                &row,
+                "plex-secret-123",
+                crate::jellyfin::client::PlaybackReportEvent::Progress,
+                "1001",
+                120,
+                7200,
+                false,
+                true,
+                "0.72.0",
+            )
+            .await
+            .expect("paused");
+        let paused = mock.requests().pop().expect("paused request");
+        assert!(paused.path.contains("state=paused"));
+        assert!(paused.path.contains("time=120000"));
+
+        service
+            .report_progress(
+                &row,
+                "plex-secret-123",
+                crate::jellyfin::client::PlaybackReportEvent::Stopped,
+                "1001",
+                600,
+                7200,
+                false,
+                false,
+                "0.72.0",
+            )
+            .await
+            .expect("unfinished stop");
+        let stopped = mock.requests().pop().expect("stopped request");
+        assert!(stopped.path.contains("state=stopped"));
+        assert!(!stopped.path.starts_with("/:/scrobble"));
+
+        service
+            .report_progress(
+                &row,
+                "plex-secret-123",
+                crate::jellyfin::client::PlaybackReportEvent::Stopped,
+                "1001",
+                7200,
+                7200,
+                true,
+                false,
+                "0.72.0",
+            )
+            .await
+            .expect("completed stop");
+        let completed = mock.requests().pop().expect("completed request");
+        assert!(completed.path.starts_with("/:/scrobble?"));
+        assert!(completed.path.contains("key=1001"));
+        assert!(completed
+            .path
+            .contains("identifier=com.plexapp.plugins.library"));
+        assert_eq!(
+            completed.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert_eq!(
+            completed
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(crate::plex::client::CLIENT_ID)
+        );
+        for request in mock.requests() {
+            assert!(!request.path.contains("plex-secret-123"));
+        }
     }
 }
