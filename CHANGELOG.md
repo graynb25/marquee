@@ -3,9 +3,54 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.55.0` is the 55th commit. It contains the 54 commits listed below plus this
-release commit, which adds the version source, changelog, architecture,
-governance files and the local-only `AGENTS.md` (not committed).
+`0.62.0` is the 62nd commit. It contains the six sideload commits below plus
+this release commit. The 0.55.0 section records the 54 commits that preceded
+the first release and its version and governance files.
+
+## 0.62.0 - 2026-11-21
+
+### Added
+
+- `.mqx` sideload end to end: native file picker, in-memory inspection, a five
+  minute one-time token, explicit consent, install and same-id update.
+- Permission sheet with trust, capabilities, legal kind, hosts, media origins,
+  storage, code size, code hash and an update diff that calls out added hosts,
+  origins and capabilities.
+- Community extension rows with enable/disable, health, catalog test, logs and
+  remove. Installed code runs through the same QuickJS sandbox as the built-in
+  package.
+- A committed unsigned community sample at `extensions/community-sample.mqx`.
+- Built-in package IDs cannot be installed over or removed.
+
+### Security
+
+- Inspect never runs package code. Install only reads the pending bytes from the
+  one-time token and re-validates the package.
+- Archive and code caps, manifest and legal-kind validation, storage-preserving
+  updates and explicit consent remain enforced in Rust.
+- Paths and tokens stay out of errors and logs.
+
+### Fixed
+
+- Include added media origins in the update diff.
+- Keep the browser preview permission copy honest about a real desktop install.
+
+### Documentation
+
+- Extension API, IPC contract, implementation status and parking lot updated for
+  the sideload flow.
+
+### Commit trail
+
+- `61c29cf` feat: add community extension sample package
+- `3566fa7` feat: add .mqx inspect and install backend
+- `8d7ff02` feat: add extension permission sheet and install controls
+- `850eabf` docs: record extension sideload flow
+- `932ad5f` fix: include added media origins in extension update diff
+- `ba0d53c` fix: keep preview permission copy honest
+
+The release commit adds this section, the version bump and the README and
+architecture updates.
 
 ## 0.55.0 - 2026-11-21
 

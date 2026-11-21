@@ -4,7 +4,7 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Current build: **0.55.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+Current build: **0.62.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Screens
 
@@ -24,6 +24,10 @@ Current build: **0.55.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 |---|---|
 | ![Extensions](docs/screenshots/extensions-1440x900.png) | ![Playback quality](docs/screenshots/player-quality-1440x900.png) |
 
+| Extension install | Community extension |
+|---|---|
+| ![Extension install](docs/screenshots/extensions-install-1440x900.png) | ![Community extension](docs/screenshots/extensions-community-1440x900.png) |
+
 ## What it does
 
 - **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
@@ -33,7 +37,7 @@ Current build: **0.55.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
-- **Extend.** A built-in Public Domain provider runs in a QuickJS sandbox with catalog, metadata and legal stream capabilities. `.mqx` sideloading is next.
+- **Extend.** A built-in Public Domain provider and unsigned `.mqx` sideloading. Every package runs in the QuickJS sandbox and goes through an inspect step and an explicit permission sheet.
 - **Stay local.** SQLite is the source of truth. TMDB and Jellyfin tokens live in Windows Credential Manager. No telemetry.
 
 ## Playback boundary
@@ -55,7 +59,8 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 - SQLite in WAL mode. One database file, checked-in migrations.
 - Bundled Fraunces and Inter. No runtime font fetch.
 - QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
-- Planned: `.mqx` sideloading, Plex, AniList and Trakt sync, image cache, libmpv or server-side transcoding.
+- Sideloaded `.mqx` packages with a native picker, in-memory inspection, a one-time pending token, a permission sheet and community trust.
+- Planned: Plex, AniList and Trakt sync, image cache, libmpv or server-side transcoding and a signed registry.
 
 ## Run
 
@@ -88,9 +93,9 @@ The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue 
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, the quality selector, color-coded ratings and the QuickJS extension host with a built-in Public Domain provider.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, the quality selector, color-coded ratings, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Still open: live verification against a real Jellyfin server, `.mqx` sideload install, Plex, image caching, libmpv or server-side transcoding, AniList and Trakt, stats, backup and the updater.
+Still open: live verification against a real Jellyfin server, Plex, image caching, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 
