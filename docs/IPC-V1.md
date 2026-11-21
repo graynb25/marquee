@@ -57,6 +57,10 @@ the demo payloads in `src/lib/data/demo.ts`.
 | `history_list` | `{ input: HistoryListInput \| null }` | `HistoryEntry[]` |
 | `history_clear` | none | `{ cleared: number }` |
 | `calendar` | `{ input: CalendarInput }` | `CalendarPayload` |
+| `extension_list` | none | `ExtensionInfo[]` |
+| `extension_health` | `{ extensionId: string }` | `ExtensionHealth` |
+| `extension_run` | `{ extensionId: string; op: string; args?: object \| null }` | `ExtensionRunResult` |
+| `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
 | `media_server_test` | `{ serverId: string }` | `MediaServerHealth` |
@@ -690,7 +694,129 @@ leaves the media host allowlist (`archive.org`, `media.w3.org`,
 `http://127.0.0.1:*` origin for Jellyfin, and `img-src` for Internet Archive and
 Jellyfin artwork; no remote page is rendered or embedded.
 
-### 6.4 Player quality selection
+### 6.4 Extensions
+
+The QuickJS host is the only path from a provider package to catalog, metadata,
+availability or stream data. The contract and authoring guide are in
+`docs/EXTENSION-API.md`. The built-in Public Domain package is seeded on start
+with trust `builtin`, enabled by default.
+
+```ts
+type ExtensionTrust = "builtin" | "verified" | "community" | "local";
+type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
+type ExtensionOp =
+  | "health.check"
+  | "catalog.list"
+  | "catalog.search"
+  | "metadata.get"
+  | "availability.list"
+  | "stream.resolve";
+
+type ExtensionHealth = {
+  extensionId: string;
+  ok: boolean;
+  checkedAt: number;
+  durationMs: number;
+  message: string;
+};
+
+type ExtensionInfo = {
+  id: string;
+  name: string;
+  version: string;
+  apiVersion: string;
+  kind: "provider";
+  trust: ExtensionTrust;
+  enabled: boolean;
+  capabilities: ExtensionCapability[];
+  legalKind:
+    | "public-domain"
+    | "creative-commons"
+    | "user-library"
+    | "official-free"
+    | "local-files"
+    | "unknown";
+  description: string;
+  storageKb: number;
+  installedAt: number;
+  updatedAt: number;
+  codeSha256: string;
+  lastError: string | null;
+  lastHealth: ExtensionHealth | null;
+};
+
+type ExtensionCatalogItem = {
+  id: string;
+  title: string;
+  year: number | null;
+  kind: "movie" | "series" | "clip" | null;
+  overview: string | null;
+  runtimeSec: number | null;
+  artworkUrl: string | null;
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+};
+
+type ExtensionAvailabilityItem = {
+  id: string;
+  regions: string[];
+  monetization: "free" | "library";
+  provider: string;
+};
+
+type ExtensionStream = {
+  id: string;
+  url: string;
+  kind: "mp4" | "hls";
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+  sourceName: string;
+};
+
+type ExtensionRunResult = {
+  extensionId: string;
+  op: ExtensionOp;
+  items: ExtensionCatalogItem[];
+  availability: ExtensionAvailabilityItem[];
+  metadata: ExtensionCatalogItem | null;
+  stream: ExtensionStream | null;
+  health: ExtensionHealth | null;
+  dropped: number;
+};
+
+type ExtensionLogEntry = {
+  id: number;
+  level: "info" | "warn" | "error";
+  message: string;
+  createdAt: number;
+};
+```
+
+`extension_health` returns a recorded result with `ok: false` for a runtime
+failure, so the page can show the last check. An unknown, disabled or untrusted
+package returns the matching typed command error. `extension_run` accepts only
+the six operations, requires the declared capability, and accepts no URL, code,
+path or manifest from the WebView. Only `builtin` packages can run in this
+slice; other stored trust values return `EXT_UNTRUSTED` until sideload install
+and the permission sheet exist.
+
+The built-in sample is `app.marquee.public-domain` version `1.0.0`, API `1.0`,
+with catalog, metadata, availability and stream capabilities and the legal kind
+`public-domain`. `catalog.list` returns Night of the Living Dead (1968,
+Internet Archive), the Sintel trailer (CC BY 3.0, W3C) and Flower (CC0 1.0,
+MDN). Each item carries a string id, a license label and a source page.
+`stream.resolve` returns the verified HTTPS MP4 URL and license label. The
+sample makes no network request. The manifest still lists its media origins:
+`archive.org`, `*.archive.org`, `media.w3.org` and
+`interactive-examples.mdn.mozilla.net`.
+
+`extension_logs` returns newest first, up to 200 rows. The ring keeps 500 rows
+per extension and redacts token-like values before storage. The page loads the
+newest 50.
+
+### 6.5 Player quality selection
 
 The player starts on `defaultVariantId` and lists every variant in a glass
 popover next to subtitles and fullscreen. The current variant is checked. A
@@ -781,6 +907,12 @@ Codes implemented by this slice:
 | `MEDIA_SERVER_AUTH` | Jellyfin rejected the sign-in or the stored token is missing or belongs to another account |
 | `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid Jellyfin |
 | `MEDIA_SERVER_DENIED` | A private or LAN address was used without the explicit private-network grant |
+| `EXT_TIMEOUT` | The extension exceeded 8 seconds, or 15 for a stream resolve |
+| `EXT_OOM` | The QuickJS memory cap was hit |
+| `EXT_DENIED` | A capability, host, storage quota or media rule was denied |
+| `EXT_INVALID` | The package, manifest or result is not valid `.mqx` v1 |
+| `EXT_DISABLED` | The extension row is disabled |
+| `EXT_UNTRUSTED` | The package has no trusted install path in this slice |
 | `VALIDATION` | Invalid input such as region, theme or progress |
 | `INTERNAL` | Local failure; correlation id is in the log |
 
@@ -790,7 +922,7 @@ failures become `INTERNAL` with `diagnosticsId: "ipc-unknown"`.
 
 ## 9. Demo fallback
 
-There are two demo paths:
+There are three fallback paths:
 
 1. **Browser preview.** `isTauri()` is false. `getAppInfo`, `bootstrap`, home,
    browse, search, calendar, detail, seasons, providers, library, history,
@@ -805,7 +937,13 @@ There are two demo paths:
    preview returns a labelled `Jellyfin preview sample` plan that plays the
    CC-BY sample, and one sample item returns the transcode error so the
    incompatible-file panel can be checked. No preview progress reaches a server.
-2. **Tauri without a key.** The Rust commands for `catalog_home`,
+2. **Browser preview extensions.** `extension_list`, `extension_health`,
+   `extension_run` and `extension_logs` return the bundled Public Domain
+   package, a simulated health result, the three legal catalog items, the sample
+   stream and a local log ring. The page says `Preview data`, and the cards
+   carry the same licenses. No package file is read and no QuickJS runtime runs
+   in the browser.
+3. **Tauri without a key.** The Rust commands for `catalog_home`,
    `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
    `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
    and returns the same demo payload with `demo: true`. Continue uses the local
@@ -885,6 +1023,11 @@ and no session-only silent fallback.
 - `media_playback` stores the last `position_sec`, `duration_sec`, `played`
   flag, optional `play_session_id` and `updated_at` per `(server_id, item_id)`.
   It holds no token and no stream URL, and a server delete cascades to it.
+- `extensions` stores manifest JSON, code BLOB, code SHA-256, trust, enabled,
+  storage KB, timestamps, last error and last health. `extension_storage` stores
+  DPAPI-encrypted `dpapi:v1:<base64>` BLOBs with a plaintext byte count for
+  quota. `extension_logs` stores up to 500 redacted rows per extension. An
+  extension delete cascades its storage and logs.
 
 ## 12. Tests
 
@@ -897,6 +1040,16 @@ and playback plan validation for schemes, userinfo, private hosts, ports, paid
 services and the built-in host allowlist. No live key is needed. The browser
 player checks cover play, pause, seek, resume, the keyboard map, fullscreen and
 the plan and media error states.
+
+Extension tests cover manifest fields and legal kinds, unsafe ids and media
+origins, paid and DRM host rejection, zip size caps, path traversal, absolute
+paths, symlinks, duplicate and encrypted entries, capability denial, ambient
+escape hatches, the call deadline, the memory cap, host allowlist denial,
+DPAPI storage round trip, storage quota, log redaction, the built-in health,
+catalog, search, metadata and stream results, dropped bad rows, disabled and
+unknown packages, and the typed `EXT_*` errors. The browser preview checks the
+Extensions page, Health check, Test catalog and the expanded log panel at
+1440 by 900.
 
 Jellyfin tests run against a local mock HTTP server on a loopback port. They
 cover sign-in success, sign-in failure, public info, views, item and episode

@@ -2,26 +2,38 @@
 
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
 integration vertical slice, the offer handoff slice, the discovery and calendar
-slice, the built-in public-domain player, and the Jellyfin connection, library
-browsing, playback, authenticated images and progress slice on `master`. Home,
-Browse, Search, Calendar, Detail, My List, History, Jellyfin and Settings call
-the typed commands in `src/lib/api.ts`. Browse has real filters and paging,
-Continue has one card per title and Calendar groups TMDB air dates by local
-day. A user can add a Jellyfin server, authenticate, browse its libraries and
-items, press Play or Resume, watch a browser-compatible direct-play stream in
-the existing full-window player, and see progress on the server. Jellyfin
-images, streams and subtitles use an in-process loopback proxy. The access token
-stays in Windows Credential Manager and never enters a URL, SQLite, the page
-store or a log. A file that needs transcoding shows a clear panel and an Open in
-Jellyfin button. Every direct-play source is a labelled quality variant, the
-player switches between them without losing position or play state, and Settings
-stores a default quality that bootstrap restores. The demo catalogue remains the
-fallback in the browser preview
-and whenever no TMDB key is stored. Paid offers open a validated browser link;
-no paid service is played or embedded in Marquee. The first in-app player
-streams Night of the Living Dead (1968) from the Internet Archive under its
-public-domain mark. HTML5 video handles direct-play MP4 and WebM; libmpv remains
-the next advanced-format step.
+slice, the built-in public-domain player, the Jellyfin connection and playback
+slice, and the QuickJS extension foundation on `master`. Home, Browse, Search,
+Calendar, Detail, My List, History, Jellyfin, Extensions and Settings call the
+typed commands in `src/lib/api.ts`. Browse has real filters and paging, Continue
+has one card per title and Calendar groups TMDB air dates by local day. A user
+can add a Jellyfin server, authenticate, browse its libraries and items, press
+Play or Resume, watch a browser-compatible direct-play stream in the existing
+full-window player, and see progress on the server. Jellyfin images, streams and
+subtitles use an in-process loopback proxy. The access token stays in Windows
+Credential Manager and never enters a URL, SQLite, the page store or a log. A
+file that needs transcoding shows a clear panel and an Open in Jellyfin button.
+Every direct-play source is a labelled quality variant, the player switches
+between them without losing position or play state, and Settings stores a
+default quality that bootstrap restores.
+
+The extension foundation ships a real QuickJS host, a built-in Public Domain
+package and an Extensions page. One runtime and fresh context run per call on a
+blocking worker with an 8 second deadline, 15 seconds for stream resolve, 64 MB
+memory and a 1 MB stack. The frozen bridge exposes only allowlisted `net.fetch`,
+Rust-side `html.select`/`attr`, SHA-256/HMAC/random, base64, per-extension DPAPI
+storage and local logs. There is no filesystem, process, environment, `require`,
+`eval`, `Function`, ambient network or paid-service path. Capability checks and
+result validation run in Rust. The sample returns three legal items and their
+verified HTTPS MP4 URLs. Sideload install is deliberately disabled and labelled
+Next slice.
+
+The demo catalogue remains the fallback in the browser preview and whenever no
+TMDB key is stored. Paid offers open a validated browser link; no paid service
+is played or embedded in Marquee. The first in-app player streams Night of the
+Living Dead (1968) from the Internet Archive under its public-domain mark. HTML5
+video handles direct-play MP4 and WebM; libmpv remains the next advanced-format
+step.
 
 ## Verified
 
@@ -30,10 +42,20 @@ the next advanced-format step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 111 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 170 passed, 1 ignored live TMDB smoke test
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- Extension host: manifest and zip safety, capability denial, ambient API
+  absence, timeout, OOM, host allowlist, DPAPI storage round trip, storage
+  quota, log redaction, sample health, catalog, search, metadata, stream and
+  dropped bad rows all pass offline
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
-  My List, History, Jellyfin and Settings render from the demo catalogue with
-  0 console errors
+  My List, History, Jellyfin, Extensions and Settings render from the demo
+  catalogue with 0 console errors
+- Browser preview: the Extensions page shows the built-in Public Domain
+  package, Trust Built in, version, id, four capabilities, legal kind, enabled
+  state and the last health result; Health check, Test catalog and the expanded
+  log panel render with 0 console errors and capture
+  `docs/screenshots/extensions-1440x900.png`
 - Browser preview: the Jellyfin setup state, connected sample library and empty
   library render at 1440 by 900 with 0 console errors; the LAN grant gates
   Connect, the preview Connect succeeds, and the sidebar shows Connected or
@@ -135,6 +157,7 @@ Reference screenshots live in `docs/screenshots/`:
 - `settings-jellyfin-1440x900.png`
 - `settings-jellyfin-setup-1440x900.png`
 - `settings-jellyfin-connected-1440x900.png`
+- `extensions-1440x900.png`
 
 ## Works
 
@@ -388,6 +411,61 @@ Reference screenshots live in `docs/screenshots/`:
   Interstellar sample shows the transcode panel. Every Jellyfin screen carries
   a Preview data notice.
 
+### Extensions
+
+- A real QuickJS host in `src-tauri/src/ext/` runs one runtime and a fresh
+  context per call on `spawn_blocking`. A global semaphore allows four calls and
+  a per-extension lock allows one call per package at a time.
+- Limits are an 8 second deadline, 15 seconds for `stream.resolve`, 64 MB of
+  memory and a 1 MB stack. A JavaScript loop is interrupted at the deadline and
+  a large allocation returns `EXT_OOM`; the app stays responsive.
+- The frozen bridge is `net.fetch`, `html.select`, `html.attr`, `crypto.sha256`,
+  `crypto.hmac`, `crypto.random`, `base64.encode`, `base64.decode`,
+  `storage.get`, `storage.set`, `storage.remove` and `log.info`, `log.warn`,
+  `log.error`. `eval`, `Function`, `require`, `process`, `env`, `fs`,
+  `WebSocket` and `XMLHttpRequest` are removed or undefined.
+- `net.fetch` is HTTPS only, rechecks every redirect against the manifest media
+  origins, follows at most three hops, and caps the response at 5 MB. It allows
+  only `GET` and `POST` and a small header allowlist. A manifest with network
+  false cannot fetch at all.
+- `html.select` and `html.attr` run through Rust `scraper`, capped at 4 MB of
+  input, 500 nodes, 64 KB of text and 256 KB of HTML per node, 64 attributes,
+  1 MB total output and the call deadline. The QuickJS memory cap does not have
+  to cover the native parser.
+- `.mqx` v1 validation covers id, name, version, API `1.0`, provider kind,
+  `index.js` entry, capability subset, metadata, availability regions, stream
+  kinds, legal kind, network, media origins and a 1 to 1024 KB storage quota.
+  Paid-service and DRM legal kinds and hosts are rejected. Unknown fields are
+  rejected.
+- Zip safety covers the 4 MB archive, 64 entries, 8 MB unpacked, 64 KB
+  manifest, 2 MB code, path traversal, absolute and nested paths, symlinks,
+  duplicate names and encrypted entries. The archive is read in memory and
+  never written to disk.
+- `extension_list`, `extension_health`, `extension_run` and `extension_logs`
+  are the only extension commands. `extension_run` takes an id, a known op and
+  JSON args. It cannot take a URL, code, path or manifest from the WebView.
+- Every result is validated at the Rust boundary. Good catalog and availability
+  rows survive, bad rows are dropped with an extension log line, a malformed
+  whole result returns `EXT_INVALID`, a host outside the manifest returns
+  `EXT_DENIED`, and `stream.resolve` must return a declared kind, a public
+  HTTPS URL inside the media origins, a license label and a source page.
+- The built-in `app.marquee.public-domain` package is seeded as `builtin`,
+  enabled by default, stored as manifest JSON plus a code BLOB and a SHA-256
+  hash. Its code is the bundled `extensions/public-domain/index.js`; the app
+  never executes from the package folder.
+- Manifest, code hash, enabled state, storage quota, last error and last health
+  result are stored in `extensions`. `extension_storage` stores DPAPI-protected
+  values as `dpapi:v1:<base64>` BLOBs with a plaintext byte count for quota
+  accounting. `extension_logs` keeps 500 rows per extension and redacts
+  token-like values.
+- The Extensions page lives under Sources at `/extensions`. It shows the
+  built-in package with Trust Built in, version, id, capabilities, legal kind,
+  enabled state and the last health result. Health check, Test catalog and a
+  compact expandable log panel use the real commands in the desktop app and a
+  labelled preview sample in the browser.
+- The Install .mqx control is disabled and labelled Next slice. No file path is
+  accepted by any command this session.
+
 ### Tracking
 
 - My List uses `libraryList`, `libraryUpsert` and `libraryRemove` when live.
@@ -475,6 +553,14 @@ Reference screenshots live in `docs/screenshots/`:
   token redaction on requests and errors.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
+- Extension package store with `extensions`, `extension_storage` and
+  `extension_logs` migrations. The built-in package is seeded at startup with
+  its manifest, code bytes, SHA-256, trust and enabled flag. Storage values are
+  DPAPI-protected BLOBs with a plaintext byte count for quota; logs are capped
+  and redacted. A package delete cascades both tables.
+- QuickJS host, manifest and zip validation, result validation and the
+  `EXT_TIMEOUT`, `EXT_OOM`, `EXT_DENIED`, `EXT_INVALID`, `EXT_DISABLED` and
+  `EXT_UNTRUSTED` errors. `docs/EXTENSION-API.md` is the authoring contract.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional
   `retryAfterSec`; no raw stacks over IPC.
 - Typed wrapper in `src/lib/api.ts` with browser preview and missing-key demo
@@ -507,7 +593,15 @@ Reference screenshots live in `docs/screenshots/`:
 - Exact provider title deep links. Marquee uses a verified provider search or
   the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
   remote page rendering.
-- Extension host, Trakt, AniList, sync, stats, backup and updater.
+- Sideload install and update. The Install .mqx control is disabled. The
+  manifest/zip parser, capability checks and DPAPI storage are built and
+  tested, but there is no file picker, permission sheet, enable/disable control,
+  remove flow or update diff this session.
+- Extension `net.fetch` against a live third-party API. Allowlist denial,
+  redirect policy and the bridge are tested offline; the built-in sample makes
+  no network request. No public registry, Plex extension or tracking extension
+  exists.
+- Trakt, AniList, sync, stats, backup and updater.
 - Calendar broadcast times. TMDB gives a date only, so the calendar shows a
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
@@ -530,17 +624,17 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Verify connect, browse, Play, Resume, progress, proxied images and the
+1. Add the sideload install slice: a file picker, `.mqx` install and update,
+   permission sheet, trust computation, enable/disable and remove, plus rollback
+   and update-diff tests.
+2. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server, including a LAN grant, a
    restart resume and a file that needs transcoding.
-2. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
+3. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
    resized, cached and available offline.
-3. Add the Plex client and the libmpv surface for advanced formats. Keep paid
+4. Add the Plex client and the libmpv surface for advanced formats. Keep paid
    services on the handoff path.
-4. Add Jellyfin next-up and Continue integration from `media_playback`, then
-   season paging for long series.
-5. Add the extension host, Trakt and AniList sync, then stats, backup and the
-   updater.
+5. Add Trakt and AniList sync, then stats, backup and the updater.
 
 ## Demo data
 

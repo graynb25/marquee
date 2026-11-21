@@ -2,9 +2,9 @@
 
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
-playback, authenticated images and progress, and playback quality selection are
-on `master`. Plex and transcoding are not. No sessions or dev servers are
-running.
+playback, authenticated images and progress, playback quality selection, and the
+QuickJS extension foundation are on `master`. Sideload install, Plex and
+transcoding are not. No sessions or dev servers are running.
 
 ## Last verified state
 
@@ -121,10 +121,37 @@ running.
 - The CC-BY sample plays in the browser preview at
   `/#/watch/builtin%3Asintel-trailer`; the archive film loads at
   `/#/watch/builtin%3Anight-of-the-living-dead-1968`.
+- A real QuickJS extension host runs one runtime and a fresh context per call
+  on `spawn_blocking`, with an 8 second deadline, 15 seconds for stream resolve,
+  64 MB memory, a 1 MB stack, a four-call global semaphore and one call per
+  extension. The bridge is frozen and exposes only allowlisted HTTPS
+  `net.fetch`, Rust-side `html.select`/`attr`, SHA-256/HMAC/random, base64,
+  DPAPI-backed storage and local logs. `eval`, `Function`, `require`, `process`,
+  `env`, `fs`, `WebSocket` and `XMLHttpRequest` are unavailable.
+- `app.marquee.public-domain` is seeded as `builtin`, enabled by default, and
+  stored as manifest JSON plus code BLOB and SHA-256. It returns Night of the
+  Living Dead (1968, Internet Archive), the Sintel trailer (CC BY 3.0, W3C) and
+  Flower (CC0, MDN), with string ids, license labels, source pages and verified
+  HTTPS MP4 URLs. It makes no network request.
+- `.mqx` v1 manifest and zip validation covers capability subset, legal kind,
+  media origins, 4 MB archive, 8 MB unpacked, 64 entries, 64 KB manifest, 2 MB
+  code, traversal, absolute paths, symlinks, duplicate and encrypted entries.
+  The parser is tested and ready for the sideload slice; the Install control is
+  disabled and labelled Next slice.
+- Extension commands are `extension_list`, `extension_health`, `extension_run`
+  and `extension_logs`. The run command accepts only a package id, a known op
+  and JSON args; no URL, code, path or manifest crosses from the WebView.
+  Capability checks, media-origin checks and result validation run in Rust. Bad
+  catalog rows are dropped with a log line.
+- The Extensions page is under Sources at `/extensions`. It shows the built-in
+  package with Trust Built in, version, id, capabilities, legal kind, enabled
+  state and the last health result. Health check, Test catalog and the compact
+  log panel work in the browser preview with a clearly labelled sample.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (111 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
+  `cargo test` (170 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
   and a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the
-  player, Settings and Jellyfin with 0 console errors.
+  player, Settings, Jellyfin and Extensions with 0 console errors. Capture:
+  `extensions-1440x900.png`.
 - Browser preview checked the Jellyfin Play enabled state, the
   `JELLYFIN_TRANSCODE_REQUIRED` panel with Open in Jellyfin, and the player
   branch with the labelled `Jellyfin preview sample`. Captures:
@@ -177,18 +204,20 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify connect, browse, Play, Resume, progress, proxied images and the
+1. Add the sideload install slice: a file picker, `.mqx` install and update,
+   permission sheet, trust computation, enable/disable, remove, rollback and
+   the update diff prompt. Reuse the manifest and zip primitives from
+   `src-tauri/src/ext/`.
+2. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server: LAN grant, bad password,
    views, movies, series, episodes, a restart resume, a file that needs
    transcoding, and a title with several direct sources where the default and
    every quality switch select the expected variant.
-2. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
+3. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
    resized, cached and available offline.
-3. Add Jellyfin next-up and Continue from `media_playback`, then season paging
+4. Add Jellyfin next-up and Continue from `media_playback`, then season paging
    for long series.
-4. Verify one live Browse filter set with paging, one live Continue row and one
-   live Calendar week with a real TMDB key, including a region change.
-5. Add Plex and the libmpv surface, then the QuickJS extension host. Keep paid
+5. Add Plex and the libmpv surface, then Trakt and AniList sync. Keep paid
    services on the handoff path.
 
 ## Known gaps
@@ -204,8 +233,14 @@ otherwise.
 - No image cache, blurhash or asset protocol scope. See the Jellyfin image gap
   below.
 - No Jellyfin transcoding, HLS, subtitle burn-in or Plex client. A file outside
-  the direct-play matrix opens in Jellyfin. No libmpv, hls.js or extension host.
-  The current player is HTML5 MP4 and WebM in the WebView.
+  the direct-play matrix opens in Jellyfin. No libmpv or hls.js. The current
+  player is HTML5 MP4 and WebM in the WebView.
+- No sideload install or update yet. The extension page's Install .mqx control
+  is disabled and labelled Next slice. No package file path is accepted by any
+  command, and no permission sheet or enable/disable control exists.
+- No live extension network call. The bridge allowlist, redirect policy and
+  denial paths are tested offline; the built-in sample never fetches. There is
+  no public registry, Plex extension or tracking capability.
 - No Rust disk image cache, WebP resize, blurhash or asset protocol. Jellyfin
   images use the proxy but are fetched again on each view.
 - Jellyfin next-up and Continue do not read `media_playback` yet. Series detail
