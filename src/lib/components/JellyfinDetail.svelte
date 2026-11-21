@@ -8,6 +8,7 @@
   } from "../api";
   import { formatEpisodeCode, pluralize } from "../format";
   import { runtimeLabel } from "../jellyfin";
+  import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import Artwork from "./Artwork.svelte";
@@ -46,6 +47,19 @@
   );
   const bannerUrl = $derived(item?.backdropUrl ?? "");
   const posterUrl = $derived(item?.posterUrl ?? "");
+  const nextEpisode = $derived(
+    episodes.find((episode) => (episode.playedPercent ?? 0) < 99) ??
+      episodes[0] ??
+      null,
+  );
+  const playTarget = $derived(
+    item?.kind === "series" ? nextEpisode : (item ?? null),
+  );
+  const resumePlayback = $derived(
+    (item?.kind === "movie" || item?.kind === "episode") &&
+      (item?.playedPercent ?? 0) > 0 &&
+      (item?.playedPercent ?? 0) < 99,
+  );
 
   onMount(async () => {
     await app.initRuntime();
@@ -98,6 +112,11 @@
   function openSettings(): void {
     router.navigate("/settings");
   }
+
+  function play(target: MediaItem | null): void {
+    if (!target) return;
+    router.navigate(watchPath(target.id));
+  }
 </script>
 
 {#if status === "ready" && item}
@@ -148,12 +167,20 @@
           <div class="actions">
             <button
               class="button-paper"
-              disabled
+              onclick={() => play(playTarget)}
+              disabled={!playTarget}
               aria-describedby="jellyfin-playback-note"
-              title="Playback arrives with the Jellyfin player"
             >
               <Icon name="play" size={17} />
-              <span>Play</span>
+              <span>
+                {#if resumePlayback}
+                  Resume
+                {:else if isSeries}
+                  Play next episode
+                {:else}
+                  Play
+                {/if}
+              </span>
             </button>
             <button class="button-line" onclick={openSettings}>
               <Icon name="settings" size={15} />
@@ -161,7 +188,13 @@
             </button>
           </div>
           <p class="deferred" id="jellyfin-playback-note">
-            Playback arrives with the Jellyfin player.
+            {#if app.demo}
+              Browser preview plays a clearly labelled sample clip, not your
+              server file.
+            {:else}
+              Streams through Marquee's local proxy. Progress reports to
+              Jellyfin.
+            {/if}
           </p>
         </div>
       </header>
@@ -240,9 +273,19 @@
                           {runtimeLabel(episode.runtimeSec) || "Runtime TBA"}
                           {#if episode.playedPercent !== null && episode.playedPercent >= 99}
                             · Watched
+                          {:else if (episode.playedPercent ?? 0) > 0}
+                            · Resume at {Math.round(episode.playedPercent ?? 0)}%
                           {/if}
                         </span>
                       </span>
+                      <button
+                        class="ep-play"
+                        onclick={() => play(episode)}
+                        aria-label={`Play ${formatEpisodeCode(episode.season ?? 0, episode.episode ?? 0)} ${episode.title}`}
+                        title={(episode.playedPercent ?? 0) > 0 ? "Resume" : "Play"}
+                      >
+                        <Icon name="play" size={16} />
+                      </button>
                     </div>
                   {/each}
                 </div>
@@ -269,9 +312,10 @@
                 <span class="server-name">{server?.name ?? "Your server"}</span>
               </div>
               <p>
-                This title lives on your own Jellyfin server. Marquee reads its
-                metadata and artwork. The player and stream proxy arrive in the
-                next slice, so Play stays off here rather than faking playback.
+                This title lives on your own Jellyfin server. Marquee plays a
+                browser-compatible direct stream through a loopback proxy and
+                sends position and pause state back to Jellyfin. A file that
+                needs transcoding opens in Jellyfin instead.
               </p>
               <div class="server-actions">
                 <button class="button-line" onclick={openSettings}>
@@ -304,7 +348,7 @@
               </span>
             </div>
             <div class="fact"><span>Item id</span><span class="mono">{item.itemId}</span></div>
-            <div class="fact"><span>Playback</span><span>Next slice</span></div>
+            <div class="fact"><span>Playback</span><span>Marquee player</span></div>
           </section>
 
           <section class="fact-panel">
@@ -613,6 +657,31 @@
     margin-top: 3px;
     color: var(--muted);
     font-size: 13px;
+  }
+
+  .ep-play {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--ink-2);
+    transition:
+      background-color 150ms ease-out,
+      border-color 150ms ease-out,
+      color 150ms ease-out;
+  }
+
+  .ep-play:hover {
+    border-color: var(--line-bright);
+    background: rgb(247 239 227 / 0.08);
+    color: var(--ink);
+  }
+
+  .ep-play :global(svg) {
+    margin-left: 2px;
   }
 
   .episode-empty {

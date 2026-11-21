@@ -586,8 +586,8 @@
 
         <p class="panel-note">
           {desktop
-            ? "Marquee talks to the server directly. The access token is stored in Windows Credential Manager, sent only in the X-Emby-Token header and never written to the database or a URL. Playback arrives with the Jellyfin player."
-            : "This browser preview uses a sample Jellyfin library. The desktop app contacts the real server and keeps the access token in Windows Credential Manager."}
+            ? "Marquee talks to the server directly. The access token is stored in Windows Credential Manager, sent only in the X-Emby-Token header and never written to the database or a URL. Playback, images and progress use a loopback proxy with a separate session token."
+            : "This browser preview uses a sample Jellyfin library and a labelled sample clip for playback. The desktop app contacts the real server and keeps the access token in Windows Credential Manager."}
         </p>
       </section>
 

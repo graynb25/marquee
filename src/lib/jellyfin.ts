@@ -2,6 +2,29 @@ import type { MediaItem, MediaItemKind, MediaServerSummary } from "./api";
 import type { MediaKind, Title } from "./types";
 
 const JELLYFIN_ACCENT = "#1d4f5c";
+const JELLYFIN_PREFIX = "jellyfin:";
+
+export function jellyfinBoundaryId(serverId: string, itemId: string): string {
+  return `${JELLYFIN_PREFIX}${serverId}:${itemId}`;
+}
+
+export function isJellyfinItemId(value: string): boolean {
+  return value.startsWith(JELLYFIN_PREFIX);
+}
+
+/** Parse `jellyfin:<serverId>:<itemId>` without treating the item id as a number. */
+export function parseJellyfinItemId(
+  value: string,
+): { serverId: string; itemId: string } | null {
+  if (!isJellyfinItemId(value)) return null;
+  const rest = value.slice(JELLYFIN_PREFIX.length);
+  const split = rest.indexOf(":");
+  if (split <= 0 || split >= rest.length - 1) return null;
+  return {
+    serverId: rest.slice(0, split),
+    itemId: rest.slice(split + 1),
+  };
+}
 
 export function jellyfinKindLabel(kind: MediaItemKind): string {
   switch (kind) {
@@ -52,6 +75,10 @@ export function mediaItemToTitle(item: MediaItem): Title {
 
 export function jellyfinItemHref(item: MediaItem): string {
   return jellyfinItemPath(item.serverId, item.itemId);
+}
+
+export function jellyfinWebItemUrl(baseUrl: string, itemId: string): string {
+  return `${baseUrl.replace(/\/+$/, "")}/web/#/details?id=${encodeURIComponent(itemId)}`;
 }
 
 export function jellyfinItemPath(serverId: string, itemId: string): string {

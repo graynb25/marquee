@@ -18,6 +18,7 @@ import {
 import { genreLabel, kindForScope, type BrowseScope, type BrowseSort } from "./browse";
 import { backdropUrl, posterUrl, providerLogoUrl } from "./data/tmdb";
 import { isTauri } from "./ipc";
+import { jellyfinWebItemUrl, parseJellyfinItemId } from "./jellyfin";
 import {
   builtinPlaybackPlan,
   isBuiltinPlayableTitle,
@@ -52,6 +53,10 @@ export type ApiErrorCode =
   | "OFFER_UNAVAILABLE"
   | "OPENER_ERROR"
   | "PLAYBACK_REJECTED"
+  | "MEDIA_PLAYBACK_REJECTED"
+  | "MEDIA_PLAYBACK_FAILED"
+  | "MEDIA_PLAYBACK_PROXY"
+  | "JELLYFIN_TRANSCODE_REQUIRED"
   | "MEDIA_SERVER_UNREACHABLE"
   | "MEDIA_SERVER_AUTH"
   | "MEDIA_SERVER_INVALID"
@@ -64,12 +69,14 @@ export interface ApiErrorEnvelope {
   message: string;
   diagnosticsId: string;
   retryAfterSec?: number;
+  externalUrl?: string;
 }
 
 export class ApiCallError extends Error {
   readonly code: ApiErrorCode;
   readonly diagnosticsId: string;
   readonly retryAfterSec: number | undefined;
+  readonly externalUrl: string | undefined;
 
   constructor(envelope: ApiErrorEnvelope) {
     super(envelope.message);
@@ -77,6 +84,7 @@ export class ApiCallError extends Error {
     this.code = envelope.code;
     this.diagnosticsId = envelope.diagnosticsId;
     this.retryAfterSec = envelope.retryAfterSec;
+    this.externalUrl = envelope.externalUrl;
   }
 }
 
@@ -431,6 +439,33 @@ export interface PlaybackPlan {
   licenseUrl: string;
   sourcePage: string;
   sourceName: string;
+  playSessionId?: string;
+  itemId?: string;
+  serverId?: string;
+  resumePositionSec?: number;
+  preview?: boolean;
+}
+
+export interface MediaProgressInput {
+  serverId: string;
+  itemId: string;
+  event: "playing" | "progress" | "stopped";
+  positionSec: number;
+  durationSec: number;
+  paused?: boolean;
+  playSessionId?: string | null;
+  played?: boolean;
+  mediaSourceId?: string | null;
+}
+
+export interface MediaProgressResult {
+  serverId: string;
+  itemId: string;
+  positionSec: number;
+  durationSec: number;
+  played: boolean;
+  reported: boolean;
+  message?: string;
 }
 
 export interface PlayerSourceOpenResult {
@@ -802,6 +837,10 @@ export async function offerOpen(input: OfferOpenInput): Promise<OfferOpenResult>
 }
 
 export async function playerSource(titleId: string): Promise<PlaybackPlan> {
+  const jellyfin = parseJellyfinItemId(titleId);
+  if (jellyfin) {
+    return mediaPlaybackPlan(jellyfin.serverId, jellyfin.itemId);
+  }
   if (!isTauri()) {
     const plan = builtinPlaybackPlan(titleId);
     if (plan) return plan;
@@ -815,9 +854,60 @@ export async function playerSource(titleId: string): Promise<PlaybackPlan> {
   return call<PlaybackPlan>("player_source", { titleId });
 }
 
+export async function mediaPlaybackPlan(
+  serverId: string,
+  itemId: string,
+): Promise<PlaybackPlan> {
+  if (!isTauri()) return demoJellyfinPlaybackPlan(serverId, itemId);
+  return call<PlaybackPlan>("media_playback_plan", { serverId, itemId });
+}
+
+export async function mediaProgressSet(
+  input: MediaProgressInput,
+): Promise<MediaProgressResult> {
+  if (!isTauri()) {
+    return {
+      serverId: input.serverId,
+      itemId: input.itemId,
+      positionSec: input.positionSec,
+      durationSec: input.durationSec,
+      played: input.played ?? false,
+      reported: false,
+      message: "Preview only. No Jellyfin server was contacted.",
+    };
+  }
+  return call<MediaProgressResult>("media_progress_set", { input });
+}
+
+export async function mediaPlaybackOpen(
+  serverId: string,
+  itemId: string,
+): Promise<PlayerSourceOpenResult> {
+  if (!isTauri()) {
+    const server = demoMediaServerList().find((entry) => entry.id === serverId);
+    const baseUrl = server?.baseUrl ?? "http://192.168.1.20:8096";
+    const url = jellyfinWebItemUrl(baseUrl, itemId);
+    const opened = window.open(url, "_blank", "noopener,noreferrer");
+    if (!opened) {
+      throw new ApiCallError({
+        code: "OPENER_ERROR",
+        message: "The browser blocked the new tab. Allow pop-ups and try again.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    return { url, displayHost: new URL(url).hostname };
+  }
+  return call<PlayerSourceOpenResult>("media_playback_open", {
+    serverId,
+    itemId,
+  });
+}
+
 export async function playerSourceOpen(
   titleId: string,
 ): Promise<PlayerSourceOpenResult> {
+  const jellyfin = parseJellyfinItemId(titleId);
+  if (jellyfin) return mediaPlaybackOpen(jellyfin.serverId, jellyfin.itemId);
   if (!isTauri()) {
     const plan = builtinPlaybackPlan(titleId);
     if (!plan) {
@@ -1356,6 +1446,76 @@ function demoMediaServerBrowse(input: MediaServerBrowseInput): MediaItemPage {
     source: "Jellyfin",
     stale: false,
     fetchedAt: DEMO_NOW,
+  };
+}
+
+function findDemoJellyfinItem(
+  serverId: string,
+  itemId: string,
+): MediaItem | null {
+  for (const view of demoLibraryViews()) {
+    const page = demoMediaServerBrowse({
+      serverId,
+      parentId: view.itemId,
+      page: 1,
+      perPage: 100,
+    });
+    const found = page.items.find((item) => item.itemId === itemId);
+    if (found) return found;
+    for (const item of page.items) {
+      if (item.kind !== "series") continue;
+      const episodes = demoMediaServerBrowse({
+        serverId,
+        parentId: item.itemId,
+        page: 1,
+        perPage: 100,
+      });
+      const episode = episodes.items.find((entry) => entry.itemId === itemId);
+      if (episode) return episode;
+    }
+  }
+  return null;
+}
+
+function demoJellyfinPlaybackPlan(
+  serverId: string,
+  itemId: string,
+): PlaybackPlan {
+  const server = demoMediaServerList().find((entry) => entry.id === serverId);
+  const baseUrl = server?.baseUrl ?? "http://192.168.1.20:8096";
+  const webUrl = jellyfinWebItemUrl(baseUrl, itemId);
+  const item = findDemoJellyfinItem(serverId, itemId);
+  const title = item?.title ?? "Jellyfin preview sample";
+  if (itemId.toLowerCase().includes("interstellar")) {
+    throw new ApiCallError({
+      code: "JELLYFIN_TRANSCODE_REQUIRED",
+      message: `${title} needs transcoding before the built-in player can play it. Open it in Jellyfin instead.`,
+      diagnosticsId: "browser-preview",
+      externalUrl: webUrl,
+    });
+  }
+  const sample = builtinPlaybackPlan("builtin:sintel-trailer");
+  if (!sample) {
+    throw new ApiCallError({
+      code: "MEDIA_PLAYBACK_FAILED",
+      message: "The browser preview sample is unavailable.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return {
+    ...sample,
+    titleId: item?.id ?? `jellyfin:${serverId}:${itemId}`,
+    title,
+    year: item?.year ?? 0,
+    poster: item?.posterUrl ?? "",
+    sourcePage: webUrl,
+    sourceName: "Jellyfin preview sample",
+    licenseLabel: "Preview sample · CC BY 3.0, not from your server",
+    playSessionId: `demo-${itemId}`,
+    itemId,
+    serverId,
+    resumePositionSec: 0,
+    preview: true,
   };
 }
 

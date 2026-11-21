@@ -9,7 +9,8 @@
     <h1 class="page-title">Jellyfin</h1>
     <p class="subtitle">
       Your own server, on your own network. Browse the libraries Marquee can
-      read; playback arrives with the Jellyfin player.
+      read, play browser-compatible direct streams and keep progress on the
+      server.
     </p>
   </header>
 

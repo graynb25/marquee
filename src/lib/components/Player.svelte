@@ -1,13 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import {
+    ApiCallError,
+    apiErrorCode,
     describeApiError,
+    mediaPlaybackOpen,
+    mediaProgressSet,
     playerSource,
     progressSet,
     titleDetail,
     type PlaybackPlan,
   } from "../api";
   import { formatRuntime } from "../format";
+  import { parseJellyfinItemId } from "../jellyfin";
   import { isBuiltinPlayableTitle } from "../player/sources";
   import {
     readPlaybackProgress,
@@ -23,6 +28,8 @@
   let status = $state<"loading" | "ready" | "error">("loading");
   let plan = $state<PlaybackPlan | null>(null);
   let planError = $state("");
+  let planErrorCode = $state("");
+  let planExternalUrl = $state("");
   let mediaError = $state("");
 
   let rootEl = $state<HTMLDivElement>();
@@ -49,6 +56,12 @@
   let lastSaved = 0;
   let hasStarted = false;
   let autoPlayPending = true;
+  let jellyfinStopped = false;
+
+  const isJellyfinPlan = $derived(
+    Boolean(plan?.serverId && plan?.itemId && plan?.playSessionId),
+  );
+  const jellyfinTitle = $derived(parseJellyfinItemId(id) !== null);
 
   const progressPercent = $derived(
     duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0,
@@ -96,7 +109,10 @@
   async function loadPlan(): Promise<void> {
     status = "loading";
     planError = "";
+    planErrorCode = "";
+    planExternalUrl = "";
     mediaError = "";
+    jellyfinStopped = false;
     try {
       const fetched = await playerSource(id);
       if (cancelled) return;
@@ -119,11 +135,33 @@
     } catch (caught) {
       if (cancelled) return;
       planError = describeApiError(caught);
+      planErrorCode = apiErrorCode(caught) ?? "";
+      planExternalUrl =
+        caught instanceof ApiCallError ? (caught.externalUrl ?? "") : "";
       status = "error";
     }
   }
 
   async function applyResume(fetched: PlaybackPlan): Promise<void> {
+    if (fetched.serverId) {
+      const positionSec = fetched.resumePositionSec ?? 0;
+      const expected = fetched.durationSec;
+      if (
+        positionSec < 5 ||
+        (expected > 0 && positionSec >= expected * 0.95)
+      ) {
+        return;
+      }
+      pendingResumeSec = positionSec;
+      resumeNote = `Resumed from ${formatTime(positionSec)}`;
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+      resumeTimer = window.setTimeout(() => {
+        resumeNote = "";
+        resumeTimer = null;
+      }, 5000);
+      return;
+    }
+
     const local = readPlaybackProgress(fetched.titleId);
     let positionSec: number | null = null;
     let completed = false;
@@ -157,7 +195,10 @@
     }, 5000);
   }
 
-  async function persist(completed = false): Promise<void> {
+  async function persist(
+    completed = false,
+    event: "progress" | "stopped" = "progress",
+  ): Promise<void> {
     if (!plan || !videoEl) return;
     const total =
       Number.isFinite(videoEl.duration) && videoEl.duration > 0
@@ -166,6 +207,32 @@
     if (total <= 0) return;
     const position = Math.min(Math.max(0, videoEl.currentTime), total);
     if (position < 1 && !completed) return;
+
+    if (isJellyfinPlan && plan.serverId && plan.itemId) {
+      if (event === "stopped" && jellyfinStopped) return;
+      if (event === "stopped") jellyfinStopped = true;
+      app.recordPlayerProgress(plan.titleId, position, total);
+      lastSaved = position;
+      try {
+        await mediaProgressSet({
+          serverId: plan.serverId,
+          itemId: plan.itemId,
+          playSessionId: plan.playSessionId,
+          event,
+          positionSec: Math.round(position),
+          durationSec: Math.round(total),
+          paused: event === "progress" && !playing,
+          played: completed || position / total >= 0.9,
+        });
+      } catch (error) {
+        if (event === "stopped") {
+          app.announce(
+            `Could not report playback to Jellyfin. ${describeApiError(error)}`,
+          );
+        }
+      }
+      return;
+    }
 
     const local = app.demo || isBuiltinPlayableTitle(plan.titleId);
     if (local) {
@@ -191,6 +258,42 @@
       } catch (error) {
         app.announce(`Could not save progress. ${describeApiError(error)}`);
       }
+    }
+  }
+
+  async function reportPlaying(): Promise<void> {
+    if (!plan || !isJellyfinPlan || !plan.serverId || !plan.itemId) return;
+    const total =
+      Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
+        ? (videoEl?.duration ?? 0)
+        : plan.durationSec;
+    try {
+      await mediaProgressSet({
+        serverId: plan.serverId,
+        itemId: plan.itemId,
+        playSessionId: plan.playSessionId,
+        event: "playing",
+        positionSec: Math.round(videoEl?.currentTime ?? 0),
+        durationSec: Math.round(total),
+        paused: false,
+      });
+    } catch {
+      // A missed start report is retried by the 10 second progress cadence.
+    }
+  }
+
+  async function openInJellyfin(): Promise<void> {
+    const parsed = parseJellyfinItemId(id);
+    if (parsed) {
+      try {
+        await mediaPlaybackOpen(parsed.serverId, parsed.itemId);
+      } catch (error) {
+        app.announce(describeApiError(error));
+      }
+      return;
+    }
+    if (planExternalUrl) {
+      window.open(planExternalUrl, "_blank", "noopener,noreferrer");
     }
   }
 
@@ -383,7 +486,9 @@
     playing = true;
     ended = false;
     hasStarted = true;
+    jellyfinStopped = false;
     buffering = false;
+    void reportPlaying();
     scheduleHide();
   }
 
@@ -398,7 +503,7 @@
     ended = true;
     buffering = false;
     showControls();
-    void persist(true);
+    void persist(true, "stopped");
   }
 
   function onWaiting(): void {
@@ -450,7 +555,16 @@
   }
 
   function goBack(): void {
-    if (plan && videoEl && videoEl.currentTime > 0) void persist(false);
+    if (plan && videoEl && videoEl.currentTime > 0) {
+      void persist(false, "stopped");
+    }
+    const parsed = parseJellyfinItemId(id);
+    if (parsed) {
+      router.back(
+        `/jellyfin/${encodeURIComponent(parsed.serverId)}/${encodeURIComponent(parsed.itemId)}`,
+      );
+      return;
+    }
     router.back(`/detail/${encodeURIComponent(id)}`);
   }
 
@@ -511,7 +625,7 @@
   }
 
   function onVisibilityChange(): void {
-    if (document.hidden && plan) void persist(false);
+    if (document.hidden && plan) void persist(false, "progress");
   }
 
   $effect(() => {
@@ -544,7 +658,9 @@
 
     return () => {
       cancelled = true;
-      if (plan && videoEl && videoEl.currentTime > 0) void persist(false);
+      if (plan && videoEl && videoEl.currentTime > 0) {
+        void persist(false, "stopped");
+      }
       if (idleTimer !== null) window.clearTimeout(idleTimer);
       if (resumeTimer !== null) window.clearTimeout(resumeTimer);
       window.removeEventListener("keydown", onKeydown);
@@ -585,19 +701,41 @@
   {:else if status === "error"}
     <div class="plan-error" role="alert">
       <span class="error-mark"><Icon name="alert" size={24} /></span>
-      <p class="eyebrow">Playback unavailable</p>
-      <h1>{plan?.title ?? "This title cannot play"}</h1>
-      <p class="error-copy">{planError}</p>
-      <p class="error-hint">
-        Marquee plays only verified built-in sources. Paid services stay on
-        the browser handoff.
-      </p>
-      <div class="error-actions">
-        <button class="button-paper" onclick={goBack}>
-          <Icon name="arrow-left" size={16} />
-          <span>Back to title</span>
-        </button>
-      </div>
+      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED"}
+        <p class="eyebrow">Jellyfin</p>
+        <h1>This file needs transcoding</h1>
+        <p class="error-copy">{planError}</p>
+        <p class="error-hint">
+          Marquee plays browser-compatible direct streams. Jellyfin can
+          transcode this file in its own web player.
+        </p>
+        <div class="error-actions">
+          <button class="button-paper" onclick={() => void openInJellyfin()}>
+            <Icon name="external" size={16} />
+            <span>Open in Jellyfin</span>
+          </button>
+          <button class="button-line" onclick={goBack}>Back to item</button>
+        </div>
+      {:else}
+        <p class="eyebrow">Playback unavailable</p>
+        <h1>{plan?.title ?? "This title cannot play"}</h1>
+        <p class="error-copy">{planError}</p>
+        <p class="error-hint">
+          {#if jellyfinTitle}
+            Check the Jellyfin connection in Settings, then try the item again.
+            Marquee only plays direct streams that the browser can decode.
+          {:else}
+            Marquee plays only verified built-in sources. Paid services stay on
+            the browser handoff.
+          {/if}
+        </p>
+        <div class="error-actions">
+          <button class="button-paper" onclick={goBack}>
+            <Icon name="arrow-left" size={16} />
+            <span>Back to title</span>
+          </button>
+        </div>
+      {/if}
     </div>
     <div class="top visible">
       <button class="back" onclick={goBack} aria-label="Back">
@@ -627,7 +765,7 @@
       onvolumechange={onVolumeChange}
       onerror={onMediaError}
     >
-      {#each plan.subtitles as subtitle (subtitle.language)}
+      {#each plan.subtitles as subtitle (subtitle.url)}
         <track
           kind="subtitles"
           src={subtitle.url}
@@ -677,7 +815,7 @@
             <Icon name="refresh" size={16} />
             <span>Try again</span>
           </button>
-          <button class="button-glass" onclick={goBack}>Back</button>
+          <button class="button-line" onclick={goBack}>Back</button>
         </div>
       </div>
     {:else if ended}
@@ -692,7 +830,7 @@
             <Icon name="play" size={16} />
             <span>Replay</span>
           </button>
-          <button class="button-glass" onclick={goBack}>Back to title</button>
+          <button class="button-line" onclick={goBack}>Back to title</button>
         </div>
       </div>
     {:else if !playing}
@@ -800,7 +938,7 @@
                 >
                   Off
                 </button>
-                {#each plan.subtitles as subtitle (subtitle.language)}
+                {#each plan.subtitles as subtitle (subtitle.url)}
                   <button
                     class:active={subtitleLanguage === subtitle.language}
                     role="menuitemradio"
@@ -1292,8 +1430,10 @@
   }
 
   .error-actions :global(.button-paper),
-  .error-actions :global(.button-glass) {
+  .error-actions :global(.button-glass),
+  .error-actions :global(.button-line) {
     min-height: 40px;
+    white-space: nowrap;
   }
 
   @keyframes spin {

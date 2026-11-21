@@ -530,7 +530,7 @@ function availabilityTypeLabel(type: AvailabilityType): string {
 
 function disabledNoteFor(provider: Provider): string {
   return provider.local
-    ? "Playback arrives with the media server client."
+    ? "Open this title from your Jellyfin library to play it."
     : "No browser link yet.";
 }
 
