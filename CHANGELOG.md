@@ -3,9 +3,53 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.66.0` is the 66th commit. It contains the three image cache commits below
-plus this release commit. The 0.62.0 section records the sideload flow, and the
-0.55.0 section records the 54 commits that preceded the first release.
+`0.70.0` is the 70th commit. It contains the three Plex browsing commits below
+plus this release commit. The 0.66.0 section records the image cache, 0.62.0 the
+sideload flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.70.0 - 2026-11-21
+
+### Added
+
+- Plex connection with a server URL and a pasted Plex token. The token is
+  validated, stored in Windows Credential Manager under `plex:<serverId>` and
+  sent only as `X-Plex-Token`.
+- Plex movie and show sections, poster grids, movie detail, and show seasons and
+  episodes. Plex rating keys stay TEXT.
+- Plex artwork through the loopback proxy with a narrow image path and no token
+  in the URL.
+- Plex CONNECTED and SETUP NEEDED states in Sources and Settings, with server
+  name, version, last seen and section counts.
+- Schema version 6: `media_servers` accepts `kind` `plex`, Plex section counts
+  are stored, `media_items.library_type` is added, and existing Jellyfin rows
+  are preserved.
+- Plex setup, library, empty and detail previews at 1440 by 900 and 1100 by 720.
+
+### Security
+
+- Plex tokens stay in Windows Credential Manager and never enter SQLite, a URL,
+  a log line or an error. The token is trimmed and bounded.
+- A private Plex LAN address requires the same explicit grant as Jellyfin.
+  Credentials, query strings and fragments in the server URL are rejected.
+- The proxy selects `X-Emby-Token` or `X-Plex-Token` per media-server kind and
+  accepts only the narrow Plex image path. Plex redirects and server errors are
+  typed and never echo a body.
+- Plex server and item cache failures are shown; they are not hidden as live
+  data.
+
+### Deferred
+
+- Plex playback, progress, search, next-up, transcoding, image caching and the
+  PIN/JWT account flow. Plex detail disables Play with "Playback arrives with
+  the Plex player."
+
+### Commit trail
+
+- `6239236` feat: add Plex server connect and library browsing
+- `3e83e03` feat: add Plex settings and library pages
+- `9c6e27c` docs: record Plex browsing and deferred playback
+
+The release commit adds this section and the version and README changes.
 
 ## 0.66.0 - 2026-11-21
 
