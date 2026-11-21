@@ -166,11 +166,20 @@
         <div>
           <h3 id="honesty-title">This package is not verified.</h3>
           <p id="permission-intro">
-            Marquee computed its trust from the file you chose: community and
-            unsigned. No publisher signature or review is attached. The code runs
-            in the QuickJS sandbox without a filesystem, a process, the
-            environment or ambient network access. It can only return catalog,
-            metadata and stream data inside the permissions below.
+            {#if preview}
+              Preview data. In the desktop app, Marquee computes trust from the
+              file you choose: community and unsigned. No publisher signature or
+              review is attached. The code runs in the QuickJS sandbox without a
+              filesystem, a process, the environment or ambient network access.
+              It can only return catalog, metadata and stream data inside the
+              permissions below.
+            {:else}
+              Marquee computed its trust from the file you chose: community and
+              unsigned. No publisher signature or review is attached. The code
+              runs in the QuickJS sandbox without a filesystem, a process, the
+              environment or ambient network access. It can only return catalog,
+              metadata and stream data inside the permissions below.
+            {/if}
           </p>
         </div>
       </section>
