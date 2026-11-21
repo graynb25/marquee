@@ -751,7 +751,10 @@ class AppStore {
     this.onboardingComplete = payload.onboardingComplete;
     this.settings = payload.settings;
     this.subscribed = payload.settings.subscribedProviders.filter(isProviderId);
-    this.localConnected = payload.settings.localServers.filter(isProviderId);
+    // Jellyfin state comes from media_servers, not the older local-server slug.
+    this.localConnected = payload.settings.localServers
+      .filter(isProviderId)
+      .filter((id) => id !== "jellyfin");
     this.mediaServers = payload.mediaServers ?? [];
   }
 

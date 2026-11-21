@@ -15,7 +15,11 @@
   const jellyfinActive = $derived(
     route.name === "jellyfin" || route.name === "jellyfin-item",
   );
-  const otherSources = $derived(app.subscribed.length + app.localConnected.length > 0);
+  const otherSources = $derived(
+    app.subscribed.length +
+      app.localConnected.filter((id) => id !== "jellyfin").length >
+      0,
+  );
 
   const nextItem = $derived(
     upNextSeeds

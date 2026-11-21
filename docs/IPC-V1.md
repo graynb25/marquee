@@ -388,8 +388,8 @@ under `jellyfin:<serverId>`, and inserts the server row. No token is stored in
 `media_server_test` calls `System/Info/Public` and `Users/Me` with the stored
 token. It updates `last_seen_at` and the public version only after both calls
 succeed. `media_server_remove` deletes the keyring entry, the server row and its
-cached `media_items` rows; removing the last server also clears the
-`jellyfin` local-server flag.
+cached `media_items` rows. Jellyfin state is read from `media_servers`, not
+from the older `localServers` setting list.
 
 `media_server_browse` has three shapes:
 

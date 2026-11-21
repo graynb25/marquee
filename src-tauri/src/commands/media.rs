@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 use crate::db::media::{self, MediaServerRecord};
-use crate::db::settings;
 use crate::domain::{
     MediaItemPage, MediaServerAddInput, MediaServerBrowseInput, MediaServerHealth,
     MediaServerSummary,
@@ -144,7 +143,6 @@ pub async fn media_server_add(
     }
 
     state.jellyfin.invalidate(&id);
-    remember_local_server(&state, true).await;
 
     tracing::info!(
         server_id = %id,
@@ -238,11 +236,6 @@ pub async fn media_server_remove(server_id: String, state: State<'_, AppState>) 
         })
         .await?;
     state.jellyfin.invalidate(&server_id);
-
-    let remaining = state.db.run(|conn| media::list_servers(conn)).await?;
-    if remaining.is_empty() {
-        remember_local_server(&state, false).await;
-    }
     tracing::info!(%server_id, "Jellyfin server removed");
     Ok(())
 }
@@ -294,32 +287,6 @@ async fn read_token(server_id: &str) -> AppResult<String> {
     token.ok_or_else(|| {
         AppError::media_server_auth("No Jellyfin access token is stored. Connect the server again.")
     })
-}
-
-async fn remember_local_server(state: &AppState, present: bool) {
-    let result = state
-        .db
-        .run(move |conn| {
-            let mut current = settings::load(conn)?;
-            let has = current
-                .local_servers
-                .iter()
-                .any(|value| value == "jellyfin");
-            if present && !has {
-                current.local_servers.push("jellyfin".to_string());
-            }
-            if !present && has {
-                current.local_servers.retain(|value| value != "jellyfin");
-            }
-            settings::save(conn, &current)
-        })
-        .await;
-    if let Err(error) = result {
-        tracing::warn!(
-            code = error.code.as_str(),
-            "could not update the local server setting"
-        );
-    }
 }
 
 fn new_server_id(base_url: &str, user_id: &str) -> String {
