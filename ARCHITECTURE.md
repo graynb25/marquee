@@ -43,7 +43,7 @@ Rust core (Tauri)
   |-- TMDB client: metadata, discover, search, offers
   |-- Jellyfin client: auth, views, items, playback info, progress
   |-- Loopback proxy (axum): authenticated Jellyfin images and direct streams
-  |-- QuickJS host (rquickjs): built-in and future provider packages
+  |-- QuickJS host (rquickjs): built-in, community and future provider packages
   |-- Windows Credential Manager: TMDB key and Jellyfin tokens
   |-- DPAPI: extension storage values
   |-- tauri-plugin-opener: validated official handoff
@@ -175,9 +175,13 @@ memory cap and a frozen bridge. It exposes `net.fetch` with a host allowlist,
 the filesystem, a process, the environment or ambient network.
 
 The package format is `.mqx`: a zip with `manifest.json`, `index.js`, an optional
-icon and README. Manifest validation, zip safety and trust computation are
-implemented. Sideload install is validated by the backend primitives but the
-file picker and permission sheet are the next slice. No public registry exists.
+icon and README. The app reads one selected file in memory, validates the
+manifest, archive caps and legal kind, and returns an inspect summary with a
+one-time token. The permission sheet shows the hosts, capabilities and legal
+kind, and install needs explicit consent. Pending bytes expire after five
+minutes, and a built-in id can never be replaced. Community code is stored in
+SQLite and loaded from there by the host. A same-id update keeps storage and
+enabled state and shows a diff. No public registry exists.
 
 ## Security boundaries
 
@@ -221,6 +225,7 @@ current commits, sets the version to the next commit count and syncs the files.
 - No Plex client yet.
 - No Trakt or AniList sync yet.
 - No image cache, blurhash or asset protocol cache yet.
-- No sideload extension install UI yet, and no public registry.
+- No signed extension registry, rollback generation or revocation. Local
+  sideload install and removal are implemented; there is no public registry.
 - No stats, backup/restore or updater yet.
 - Light theme is not in this build.

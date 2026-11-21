@@ -58,6 +58,10 @@ the demo payloads in `src/lib/data/demo.ts`.
 | `history_clear` | none | `{ cleared: number }` |
 | `calendar` | `{ input: CalendarInput }` | `CalendarPayload` |
 | `extension_list` | none | `ExtensionInfo[]` |
+| `extension_inspect` | `{ path: string }` | `ExtensionInspect` |
+| `extension_install` | `{ token: string; consent: boolean }` | `ExtensionInfo` |
+| `extension_remove` | `{ extensionId: string }` | `void` |
+| `extension_toggle` | `{ extensionId: string; enabled: boolean }` | `ExtensionInfo` |
 | `extension_health` | `{ extensionId: string }` | `ExtensionHealth` |
 | `extension_run` | `{ extensionId: string; op: string; args?: object \| null }` | `ExtensionRunResult` |
 | `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
@@ -699,11 +703,21 @@ Jellyfin artwork; no remote page is rendered or embedded.
 The QuickJS host is the only path from a provider package to catalog, metadata,
 availability or stream data. The contract and authoring guide are in
 `docs/EXTENSION-API.md`. The built-in Public Domain package is seeded on start
-with trust `builtin`, enabled by default.
+with trust `builtin`, enabled by default. A `.mqx` file chosen from disk is
+stored with trust `community`, source `sideload`, and enabled only after the
+permission sheet's Install action.
 
 ```ts
 type ExtensionTrust = "builtin" | "verified" | "community" | "local";
 type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
+type ExtensionSource = "builtin" | "sideload";
+type ExtensionLegalKind =
+  | "public-domain"
+  | "creative-commons"
+  | "user-library"
+  | "official-free"
+  | "local-files"
+  | "unknown";
 type ExtensionOp =
   | "health.check"
   | "catalog.list"
@@ -727,15 +741,10 @@ type ExtensionInfo = {
   apiVersion: string;
   kind: "provider";
   trust: ExtensionTrust;
+  source: ExtensionSource;
   enabled: boolean;
   capabilities: ExtensionCapability[];
-  legalKind:
-    | "public-domain"
-    | "creative-commons"
-    | "user-library"
-    | "official-free"
-    | "local-files"
-    | "unknown";
+  legalKind: ExtensionLegalKind;
   description: string;
   storageKb: number;
   installedAt: number;
@@ -743,6 +752,50 @@ type ExtensionInfo = {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+};
+
+type ExtensionUpdateDiff = {
+  previousVersion: string;
+  nextVersion: string;
+  codeChanged: boolean;
+  nameChanged: boolean;
+  descriptionChanged: boolean;
+  capabilitiesAdded: string[];
+  capabilitiesRemoved: string[];
+  hostsAdded: string[];
+  hostsRemoved: string[];
+  originsAdded: string[];
+  originsRemoved: string[];
+  networkBefore: boolean;
+  networkAfter: boolean;
+  storageKbBefore: number;
+  storageKbAfter: number;
+  legalKindBefore: string;
+  legalKindAfter: string;
+  permissionWidened: boolean;
+};
+
+type ExtensionInspect = {
+  token: string;
+  id: string;
+  name: string;
+  version: string;
+  apiVersion: string;
+  description: string;
+  capabilities: ExtensionCapability[];
+  legalKind: ExtensionLegalKind;
+  network: boolean;
+  networkHosts: string[];
+  mediaOrigins: string[];
+  storageKb: number;
+  codeBytes: number;
+  archiveBytes: number;
+  codeSha256: string;
+  iconPresent: boolean;
+  trust: "community";
+  existingId: string | null;
+  existingTrust: ExtensionTrust | null;
+  update: ExtensionUpdateDiff | null;
 };
 
 type ExtensionCatalogItem = {
@@ -798,9 +851,26 @@ type ExtensionLogEntry = {
 failure, so the page can show the last check. An unknown, disabled or untrusted
 package returns the matching typed command error. `extension_run` accepts only
 the six operations, requires the declared capability, and accepts no URL, code,
-path or manifest from the WebView. Only `builtin` packages can run in this
-slice; other stored trust values return `EXT_UNTRUSTED` until sideload install
-and the permission sheet exist.
+path or manifest from the WebView. Built-in and community packages run through
+the same host; `verified` and `local` have no install path and are refused with
+`EXT_UNTRUSTED`.
+
+`extension_inspect` reads one local `.mqx` file selected by the page through
+`@tauri-apps/plugin-dialog` under the narrow `dialog:allow-open` capability. It
+returns a summary and a one-time token; the file path never comes back. The
+pending bytes live in memory for five minutes and install re-parses them, so a
+file swapped between inspect and consent cannot change the package.
+`extension_install` needs `consent: true`, rejects a built-in id with
+`EXT_ALREADY_BUILTIN`, and stores `community` trust with `source: "sideload"`.
+A same-id update keeps storage, logs and the enabled flag and returns a diff
+through the next inspect.
+
+The committed community sample is `app.marquee.community-sample` version
+`1.0.0`, API `1.0`, trust `community`, with catalog, metadata and stream
+capabilities and legal kind `creative-commons`. It returns the Sintel trailer
+and Flower and is packed at `extensions/community-sample.mqx`. The browser
+preview shows it as a labelled preview row and can open the same permission
+sheet with the desktop Install action disabled.
 
 The built-in sample is `app.marquee.public-domain` version `1.0.0`, API `1.0`,
 with catalog, metadata, availability and stream capabilities and the legal kind
@@ -912,7 +982,11 @@ Codes implemented by this slice:
 | `EXT_DENIED` | A capability, host, storage quota or media rule was denied |
 | `EXT_INVALID` | The package, manifest or result is not valid `.mqx` v1 |
 | `EXT_DISABLED` | The extension row is disabled |
-| `EXT_UNTRUSTED` | The package has no trusted install path in this slice |
+| `EXT_UNTRUSTED` | The package has an unsupported trust level |
+| `EXT_PENDING_EXPIRED` | The inspection token is missing, used or older than five minutes |
+| `EXT_ALREADY_BUILTIN` | The id belongs to a built-in package and cannot be replaced or removed |
+| `EXT_PACKAGE_INVALID` | The file is not a readable, valid `.mqx` package inside the caps |
+| `EXT_CONSENT_REQUIRED` | Install was called without explicit consent |
 | `VALIDATION` | Invalid input such as region, theme or progress |
 | `INTERNAL` | Local failure; correlation id is in the log |
 
@@ -937,12 +1011,13 @@ There are three fallback paths:
    preview returns a labelled `Jellyfin preview sample` plan that plays the
    CC-BY sample, and one sample item returns the transcode error so the
    incompatible-file panel can be checked. No preview progress reaches a server.
-2. **Browser preview extensions.** `extension_list`, `extension_health`,
-   `extension_run` and `extension_logs` return the bundled Public Domain
-   package, a simulated health result, the three legal catalog items, the sample
-   stream and a local log ring. The page says `Preview data`, and the cards
-   carry the same licenses. No package file is read and no QuickJS runtime runs
-   in the browser.
+2. **Browser preview extensions.** `extension_list`, `extension_inspect`,
+   `extension_health`, `extension_run` and `extension_logs` return the bundled
+   Public Domain package, a labelled preview row for the community sample, a
+   simulated health result, the legal catalog items, the sample streams and a
+   local log ring. The permission sheet opens from the preview control with
+   `Preview data` and a disabled install action. No package file is read, no
+   install happens and no QuickJS runtime runs in the browser.
 3. **Tauri without a key.** The Rust commands for `catalog_home`,
    `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
    `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
@@ -1047,9 +1122,12 @@ paths, symlinks, duplicate and encrypted entries, capability denial, ambient
 escape hatches, the call deadline, the memory cap, host allowlist denial,
 DPAPI storage round trip, storage quota, log redaction, the built-in health,
 catalog, search, metadata and stream results, dropped bad rows, disabled and
-unknown packages, and the typed `EXT_*` errors. The browser preview checks the
-Extensions page, Health check, Test catalog and the expanded log panel at
-1440 by 900.
+unknown packages, inspect summaries, bad files, pending token expiry, consent
+required, built-in rejection, update diffs with added hosts and capabilities,
+storage preservation, toggle, remove, installed community code, and the
+committed community sample archive. The browser preview checks the Extensions
+page, the community row, the permission sheet, Health check, Test catalog, the
+expanded log panel and focus restoration at 1440 by 900.
 
 Jellyfin tests run against a local mock HTTP server on a loopback port. They
 cover sign-in success, sign-in failure, public info, views, item and episode

@@ -18,15 +18,18 @@ between them without losing position or play state, and Settings stores a
 default quality that bootstrap restores.
 
 The extension foundation ships a real QuickJS host, a built-in Public Domain
-package and an Extensions page. One runtime and fresh context run per call on a
-blocking worker with an 8 second deadline, 15 seconds for stream resolve, 64 MB
-memory and a 1 MB stack. The frozen bridge exposes only allowlisted `net.fetch`,
-Rust-side `html.select`/`attr`, SHA-256/HMAC/random, base64, per-extension DPAPI
-storage and local logs. There is no filesystem, process, environment, `require`,
+package, an unsigned community sample and a complete `.mqx` sideload flow. One
+runtime and fresh context run per call on a blocking worker with an 8 second
+deadline, 15 seconds for stream resolve, 64 MB memory and a 1 MB stack. The
+frozen bridge exposes only allowlisted `net.fetch`, Rust-side
+`html.select`/`attr`, SHA-256/HMAC/random, base64, per-extension DPAPI storage
+and local logs. There is no filesystem, process, environment, `require`,
 `eval`, `Function`, ambient network or paid-service path. Capability checks and
 result validation run in Rust. The sample returns three legal items and their
-verified HTTPS MP4 URLs. Sideload install is deliberately disabled and labelled
-Next slice.
+verified HTTPS MP4 URLs. A local `.mqx` file is inspected in memory, reviewed on
+a permission sheet and stored only after explicit consent. Community packages
+can be enabled, disabled, run or removed; the built-in row cannot be replaced
+or removed.
 
 The demo catalogue remains the fallback in the browser preview and whenever no
 TMDB key is stored. Paid offers open a validated browser link; no paid service
@@ -42,20 +45,25 @@ step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 170 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 182 passed, 1 ignored live TMDB smoke test
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
 - Extension host: manifest and zip safety, capability denial, ambient API
   absence, timeout, OOM, host allowlist, DPAPI storage round trip, storage
   quota, log redaction, sample health, catalog, search, metadata, stream and
   dropped bad rows all pass offline
+- Extension sideload: inspect summary, invalid file and path hygiene, one-time
+  token, expiry, no consent, built-in rejection, update diff with added hosts
+  and capabilities, storage preservation, toggle, remove, installed community
+  code, and the committed `extensions/community-sample.mqx` all pass offline
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
   My List, History, Jellyfin, Extensions and Settings render from the demo
   catalogue with 0 console errors
 - Browser preview: the Extensions page shows the built-in Public Domain
-  package, Trust Built in, version, id, four capabilities, legal kind, enabled
-  state and the last health result; Health check, Test catalog and the expanded
-  log panel render with 0 console errors and capture
-  `docs/screenshots/extensions-1440x900.png`
+  package, the unsigned community sample, the disabled Install .mqx control
+  with a desktop-only note, the permission sheet with Preview data, Escape and
+  Cancel closing, focus trapped in the dialog and restored on close, and 0
+  console errors; captures `docs/screenshots/extensions-install-1440x900.png`
+  and `docs/screenshots/extensions-community-1440x900.png`
 - Browser preview: the Jellyfin setup state, connected sample library and empty
   library render at 1440 by 900 with 0 console errors; the LAN grant gates
   Connect, the preview Connect succeeds, and the sidebar shows Connected or
@@ -158,6 +166,8 @@ Reference screenshots live in `docs/screenshots/`:
 - `settings-jellyfin-setup-1440x900.png`
 - `settings-jellyfin-connected-1440x900.png`
 - `extensions-1440x900.png`
+- `extensions-install-1440x900.png`
+- `extensions-community-1440x900.png`
 
 ## Works
 
@@ -441,9 +451,26 @@ Reference screenshots live in `docs/screenshots/`:
   manifest, 2 MB code, path traversal, absolute and nested paths, symlinks,
   duplicate names and encrypted entries. The archive is read in memory and
   never written to disk.
-- `extension_list`, `extension_health`, `extension_run` and `extension_logs`
-  are the only extension commands. `extension_run` takes an id, a known op and
-  JSON args. It cannot take a URL, code, path or manifest from the WebView.
+- `extension_list`, `extension_inspect`, `extension_install`, `extension_remove`,
+  `extension_toggle`, `extension_health`, `extension_run` and `extension_logs`
+  are the extension commands. `extension_run` takes an id, a known op and JSON
+  args. It cannot take a URL, code, path or manifest from the WebView.
+- `extension_inspect` reads one `.mqx` file selected through
+  `tauri-plugin-dialog` with only `dialog:allow-open` granted. The file is read
+  in memory with the 4 MB cap, the zip and manifest are validated, the code hash
+  is computed and a one-time token is returned with the summary. The pending
+  bytes and manifest live in memory for five minutes. No code runs during
+  inspect, and the path never comes back to the page.
+- `extension_install` needs the reviewed token and `consent: true`. It re-parses
+  the pending bytes, compares the id and SHA-256, rejects a built-in id, and
+  stores trust `community` with source `sideload`. A same-id update keeps
+  extension storage, logs and the enabled flag. Its diff lists added and
+  removed capabilities, hosts and origins, plus network, storage, legal kind and
+  code changes; added access is called out.
+- `extension_remove` deletes the community row and cascades storage and logs.
+  `extension_toggle` persists the enabled flag. The built-in row cannot be
+  removed or replaced. Typed errors are `EXT_PENDING_EXPIRED`,
+  `EXT_ALREADY_BUILTIN`, `EXT_PACKAGE_INVALID` and `EXT_CONSENT_REQUIRED`.
 - Every result is validated at the Rust boundary. Good catalog and availability
   rows survive, bad rows are dropped with an extension log line, a malformed
   whole result returns `EXT_INVALID`, a host outside the manifest returns
@@ -452,19 +479,28 @@ Reference screenshots live in `docs/screenshots/`:
 - The built-in `app.marquee.public-domain` package is seeded as `builtin`,
   enabled by default, stored as manifest JSON plus a code BLOB and a SHA-256
   hash. Its code is the bundled `extensions/public-domain/index.js`; the app
-  never executes from the package folder.
+  never executes from the package folder. Installed community code is loaded
+  from its SQLite BLOB and goes through the same host, bridge, deadlines, DPAPI
+  storage and logs.
 - Manifest, code hash, enabled state, storage quota, last error and last health
   result are stored in `extensions`. `extension_storage` stores DPAPI-protected
   values as `dpapi:v1:<base64>` BLOBs with a plaintext byte count for quota
   accounting. `extension_logs` keeps 500 rows per extension and redacts
   token-like values.
-- The Extensions page lives under Sources at `/extensions`. It shows the
-  built-in package with Trust Built in, version, id, capabilities, legal kind,
-  enabled state and the last health result. Health check, Test catalog and a
-  compact expandable log panel use the real commands in the desktop app and a
-  labelled preview sample in the browser.
-- The Install .mqx control is disabled and labelled Next slice. No file path is
-  accepted by any command this session.
+- The Extensions page lives under Sources at `/extensions`. It shows built-in
+  and community packages with trust, source, version, id, capabilities, legal
+  kind, enabled state and the last health result. Community rows carry an
+  Unsigned badge, an enabled switch, Health check, Test catalog when declared,
+  Logs and Remove. The built-in row has no Remove action.
+- Install .mqx opens the native file picker, then an accessible permission sheet
+  with name, id, version, Unsigned trust, capabilities, legal kind, network
+  hosts, media origins, storage, code size, code hash, icon presence, the update
+  diff and the sandbox limits. Escape and Cancel close it; focus is trapped and
+  restored. Install is an explicit action.
+- The browser preview shows the built-in sample and the community sample as a
+  labelled preview row, opens the same permission sheet with Preview data, and
+  keeps Install .mqx disabled with a desktop-only note. No install is claimed in
+  the browser.
 
 ### Tracking
 
@@ -593,10 +629,9 @@ Reference screenshots live in `docs/screenshots/`:
 - Exact provider title deep links. Marquee uses a verified provider search or
   the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
   remote page rendering.
-- Sideload install and update. The Install .mqx control is disabled. The
-  manifest/zip parser, capability checks and DPAPI storage are built and
-  tested, but there is no file picker, permission sheet, enable/disable control,
-  remove flow or update diff this session.
+- Extension rollback, signed registry, revocation, developer `local` trust and
+  a `.mqx` update available indicator. Local sideload install, same-id update,
+  enable/disable and remove are implemented; there is no public registry.
 - Extension `net.fetch` against a live third-party API. Allowlist denial,
   redirect policy and the bridge are tested offline; the built-in sample makes
   no network request. No public registry, Plex extension or tracking extension
@@ -624,9 +659,9 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Add the sideload install slice: a file picker, `.mqx` install and update,
-   permission sheet, trust computation, enable/disable and remove, plus rollback
-   and update-diff tests.
+1. Verify the desktop `.mqx` flow against a packaged build: file picker,
+   permission sheet, install, update with an added host, toggle, health, logs and
+   remove, then confirm the community sample catalog appears in the host.
 2. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server, including a LAN grant, a
    restart resume and a file that needs transcoding.

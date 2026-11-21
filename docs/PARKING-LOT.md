@@ -3,7 +3,7 @@
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
 playback, authenticated images and progress, playback quality selection, and the
-QuickJS extension foundation are on `master`. Sideload install, Plex and
+QuickJS extension foundation with `.mqx` sideload are on `master`. Plex and
 transcoding are not. No sessions or dev servers are running.
 
 ## Last verified state
@@ -136,22 +136,48 @@ transcoding are not. No sessions or dev servers are running.
 - `.mqx` v1 manifest and zip validation covers capability subset, legal kind,
   media origins, 4 MB archive, 8 MB unpacked, 64 entries, 64 KB manifest, 2 MB
   code, traversal, absolute paths, symlinks, duplicate and encrypted entries.
-  The parser is tested and ready for the sideload slice; the Install control is
-  disabled and labelled Next slice.
-- Extension commands are `extension_list`, `extension_health`, `extension_run`
-  and `extension_logs`. The run command accepts only a package id, a known op
-  and JSON args; no URL, code, path or manifest crosses from the WebView.
-  Capability checks, media-origin checks and result validation run in Rust. Bad
-  catalog rows are dropped with a log line.
-- The Extensions page is under Sources at `/extensions`. It shows the built-in
-  package with Trust Built in, version, id, capabilities, legal kind, enabled
-  state and the last health result. Health check, Test catalog and the compact
-  log panel work in the browser preview with a clearly labelled sample.
+- `extension_inspect` reads one `.mqx` file through `tauri-plugin-dialog` with
+  only `dialog:allow-open` granted, validates it in memory and returns a summary
+  plus a one-time token. The pending bytes and manifest expire after five
+  minutes. No package code runs during inspect and no path returns to the page.
+- `extension_install` needs the token and explicit consent. It re-parses the
+  pending bytes, rejects a built-in id, stores trust `community` with source
+  `sideload`, and enables the package only after consent. A same-id update keeps
+  storage, logs and the enabled flag and shows added capabilities and hosts in a
+  diff. `extension_remove` and `extension_toggle` manage community rows; the
+  built-in row cannot be removed or replaced. Typed errors are
+  `EXT_PENDING_EXPIRED`, `EXT_ALREADY_BUILTIN`, `EXT_PACKAGE_INVALID` and
+  `EXT_CONSENT_REQUIRED`.
+- `extensions/community-sample.mqx` is committed. It is an unsigned community
+  package with id `app.marquee.community-sample`, catalog, metadata and stream
+  capabilities, and the Sintel trailer and Flower clips under
+  `creative-commons`. It is parsed by a Rust test and can be installed from the
+  Extensions page.
+- Extension commands are `extension_list`, `extension_inspect`,
+  `extension_install`, `extension_remove`, `extension_toggle`,
+  `extension_health`, `extension_run` and `extension_logs`. The run command
+  accepts only a package id, a known op and JSON args; no URL, code, path or
+  manifest crosses from the WebView. Capability checks, media-origin checks and
+  result validation run in Rust. Bad catalog rows are dropped with a log line.
+- The Extensions page is under Sources at `/extensions`. Built-in and community
+  rows show trust, source, version, id, capabilities, legal kind, enabled state
+  and the last health result. Community rows carry an Unsigned badge, an enabled
+  switch, Health check, Test catalog, Logs and Remove. The built-in row has no
+  Remove.
+- Install .mqx opens the native picker and an accessible permission sheet with
+  name, id, version, Unsigned trust, capabilities, legal kind, network hosts,
+  media origins, storage, code size, code hash, icon presence, update diff and
+  the QuickJS sandbox limits. Escape and Cancel close it; focus is trapped and
+  restored. Install is an explicit action.
+- The browser preview shows the built-in package, a labelled community sample
+  row and the permission sheet with Preview data. Install .mqx is disabled with
+  a desktop-only note, and no install is claimed in the browser.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (170 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
+  `cargo test` (182 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
   and a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the
-  player, Settings, Jellyfin and Extensions with 0 console errors. Capture:
-  `extensions-1440x900.png`.
+  player, Settings, Jellyfin and Extensions with 0 console errors. Captures:
+  `extensions-install-1440x900.png` and
+  `extensions-community-1440x900.png`.
 - Browser preview checked the Jellyfin Play enabled state, the
   `JELLYFIN_TRANSCODE_REQUIRED` panel with Open in Jellyfin, and the player
   branch with the labelled `Jellyfin preview sample`. Captures:
@@ -204,10 +230,10 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Add the sideload install slice: a file picker, `.mqx` install and update,
-   permission sheet, trust computation, enable/disable, remove, rollback and
-   the update diff prompt. Reuse the manifest and zip primitives from
-   `src-tauri/src/ext/`.
+1. Verify the desktop `.mqx` flow in a packaged build: file picker, permission
+   sheet, install, update with an added host, toggle, health, logs and remove.
+   Then install `extensions/community-sample.mqx` and confirm its two clips run
+   through the host.
 2. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server: LAN grant, bad password,
    views, movies, series, episodes, a restart resume, a file that needs
@@ -235,9 +261,11 @@ otherwise.
 - No Jellyfin transcoding, HLS, subtitle burn-in or Plex client. A file outside
   the direct-play matrix opens in Jellyfin. No libmpv or hls.js. The current
   player is HTML5 MP4 and WebM in the WebView.
-- No sideload install or update yet. The extension page's Install .mqx control
-  is disabled and labelled Next slice. No package file path is accepted by any
-  command, and no permission sheet or enable/disable control exists.
+- No extension rollback generation, signed registry, revocation or developer
+  `local` trust. Local `.mqx` install, same-id update, enable, disable and remove
+  are implemented. The desktop install flow has not been exercised through a
+  packaged Tauri build in this environment; the backend, Rust tests and browser
+  preview are verified.
 - No live extension network call. The bridge allowlist, redirect policy and
   denial paths are tested offline; the built-in sample never fetches. There is
   no public registry, Plex extension or tracking capability.

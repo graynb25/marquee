@@ -1,10 +1,10 @@
 # Marquee Extension API
 
-Status: implemented for built-in packages on `master`. `.mqx` v1 is a QuickJS
-provider package. The app runs one runtime and a fresh context per call, stores
-the manifest and code in SQLite, and exposes only the catalog, metadata,
-availability and stream capabilities. Sideload install is the next slice; its
-manifest and zip validation primitives are implemented and tested.
+Status: implemented for built-in and sideloaded packages on `master`. `.mqx` v1
+is a QuickJS provider package. The app runs one runtime and a fresh context per
+call, stores the manifest and code in SQLite, and exposes only the catalog,
+metadata, availability and stream capabilities. Sideload install reads one
+local file, shows a permission sheet and stores only after explicit consent.
 
 The legal boundary is part of the API, not a policy note. There is no paid
 service stream, DRM, torrent, embed proxy, filesystem, child process,
@@ -30,11 +30,37 @@ from the SQLite `code` BLOB, not from the package path or any user-writable
 file.
 
 Marquee computes trust. A package cannot claim it. The values are `builtin`,
-`verified`, `community` and `local`. This slice seeds the compiled-in Public
-Domain package as `builtin`. Any other stored value is refused with
-`EXT_UNTRUSTED` until the install and permission-sheet slice lands. The built-in
-row is enabled on first install; a code or manifest update preserves the
-existing enabled flag.
+`verified`, `community` and `local`. This build seeds the compiled-in Public
+Domain package as `builtin`. A `.mqx` file chosen from disk is always
+`community`, the unsigned sideload path; it never becomes `verified` or
+`local`. The built-in row is enabled on first install; a code or manifest update
+preserves the existing enabled flag.
+
+## 1.1 Inspect, consent and install
+
+`extension_inspect` accepts one local path from the page after the native file
+picker returns it. Rust reads at most 4 MB, parses the archive in memory,
+validates `manifest.json`, the legal kind, the media origins and the 2 MB code
+cap, and returns a summary plus a one-time token. Inspection never runs package
+code. The token keys an in-memory pending record with the reviewed bytes and
+manifest; the record expires after five minutes and is removed on first use.
+
+`extension_install` accepts only that token and an explicit consent flag. A
+missing or expired token returns `EXT_PENDING_EXPIRED`; consent false returns
+`EXT_CONSENT_REQUIRED`; an invalid package returns `EXT_PACKAGE_INVALID`. The
+install path re-parses the pending bytes and compares the id and SHA-256 before
+it writes SQLite, so a file swapped on disk after inspection cannot change what
+the user reviewed. No path, token or raw body appears in an error.
+
+An install with a built-in id returns `EXT_ALREADY_BUILTIN`. A new community id
+is inserted enabled. A same-id community update replaces the code and manifest,
+keeps extension storage, logs and the enabled flag, and is shown with a diff:
+added and removed capabilities, added and removed hosts and media origins,
+network, storage quota, legal kind and code hash. Added access is called out
+and is never enabled silently. A package with a different id is a separate
+install; it never replaces or edits the row for another id. Removal deletes the
+row, code, manifest, storage and logs; the built-in row cannot be removed or
+replaced.
 
 ## 2. Manifest v1
 
@@ -249,8 +275,9 @@ The interrupt handler stops a loop at the deadline. A memory failure maps to
   token-like values are redacted before they reach SQLite. The UI shows the
   newest 50 by default.
 - Trust is computed by Rust from the install path. The manifest cannot set it.
-  The built-in package is `builtin`; any other stored trust is refused until
-  the install and permission-sheet slice.
+  The built-in package is `builtin`; a `.mqx` file chosen from disk is
+  `community`. `verified` and `local` have no install path in this build and a
+  stored row with either value is refused with `EXT_UNTRUSTED`.
 - Health is recorded on the row: last checked time, result and message. A
   runtime failure is recorded as an unhealthy result so the page can show it.
   Unknown, disabled and untrusted packages return typed command errors.
@@ -260,14 +287,27 @@ The interrupt handler stops a loop at the deadline. A memory failure maps to
 | Command | Arguments | Returns |
 |---|---|---|
 | `extension_list` | none | `ExtensionInfo[]` |
+| `extension_inspect` | `{ path }` | `ExtensionInspect` |
+| `extension_install` | `{ token, consent }` | `ExtensionInfo` |
+| `extension_remove` | `{ extensionId }` | `void` |
+| `extension_toggle` | `{ extensionId, enabled }` | `ExtensionInfo` |
 | `extension_health` | `{ extensionId }` | `ExtensionHealth` |
 | `extension_run` | `{ extensionId, op, args? }` | `ExtensionRunResult` |
 | `extension_logs` | `{ extensionId, limit? }` | `ExtensionLogEntry[]` |
 
+`ExtensionInfo` adds `source`, either `builtin` or `sideload`, alongside trust,
+enabled, version, capabilities, legal kind and the last health result.
+`extension_inspect` returns the inspection token, id, name, version, API
+version, description, capabilities, legal kind, network flag, network hosts,
+media origins, storage quota, code and archive sizes, code SHA-256, icon
+presence, trust `community`, `existingId`, `existingTrust` and an update diff
+when the id is already installed. The page receives no file path back.
+
 `extension_run` rejects any op outside the table in section 3, ignores unknown
 JSON fields, and cannot accept a URL, code string, path or manifest from the
 WebView. It loads the stored package by id, verifies the code hash, checks the
-enabled and trust state, then checks the capability.
+enabled and trust state, then checks the capability. Built-in and community
+code go through the same host, bridge, deadlines, DPAPI storage and logs.
 
 ## 8. Errors
 
@@ -278,10 +318,15 @@ enabled and trust state, then checks the capability.
 | `EXT_DENIED` | A capability, host, storage quota or media rule was denied |
 | `EXT_INVALID` | The package, manifest or result is not valid `.mqx` v1 |
 | `EXT_DISABLED` | The extension row is disabled |
-| `EXT_UNTRUSTED` | The package has no trusted install path in this slice |
+| `EXT_UNTRUSTED` | The package has an unsupported trust level |
+| `EXT_PENDING_EXPIRED` | The inspection token is missing, used or older than five minutes |
+| `EXT_ALREADY_BUILTIN` | The id belongs to a built-in package and cannot be replaced or removed |
+| `EXT_PACKAGE_INVALID` | The file is not a readable, valid `.mqx` package inside the caps |
+| `EXT_CONSENT_REQUIRED` | Install was called without explicit consent |
 
-No raw stack, response body or token crosses IPC. `NOT_FOUND` and `VALIDATION`
-remain the normal command errors for an unknown package or malformed request.
+No raw stack, response body, token or file path crosses IPC. `NOT_FOUND` and
+`VALIDATION` remain the normal command errors for an unknown package or
+malformed request.
 
 ## 9. Legal policy
 
@@ -290,22 +335,30 @@ availability and stream operations. A stream must have a license label and a
 public HTTPS media URL inside the declared media origins. The manifest validator
 rejects paid-service and DRM hosts even if they appear in `mediaOrigins`.
 
+Sideloading does not relax that boundary. The inspect step validates the same
+manifest, the file picker accepts one `.mqx`, and install needs explicit
+consent. The permission sheet states that the package is unsigned, names the
+hosts and legal kind, and explains that QuickJS has no filesystem, process,
+environment or ambient network.
+
 Rejected by design:
 
 - Paid-service playback, embeds or scraping.
 - DRM, Widevine, PlayReady or FairPlay.
 - Torrents, IPTV, `edl://` and arbitrary local paths.
 - Token access, credential sharing and tracking writes.
-- A public registry or remote code URL. This slice is built-in only.
+- A public registry or remote code URL. This build has local sideload only.
 
 The built-in sample returns Night of the Living Dead from the Internet Archive,
 the Sintel trailer from W3C media examples under CC BY 3.0, and Flower from MDN
-Web Docs under CC0 1.0. It makes no network request.
+Web Docs under CC0 1.0. It makes no network request. The committed
+`extensions/community-sample.mqx` is an unsigned community example with the
+Sintel trailer and Flower under `app.marquee.community-sample`; it is labelled
+Unsigned and goes through the same inspect, consent and host path.
 
 ## 10. Next slice
 
-The next slice adds a file picker, `.mqx` install and update, a permission sheet,
-trust computation for sideloaded packages, and a disable/remove flow. The
-manifest parser, zip safety checks, capability enforcement, storage encryption
-and result validation are already the primitives that slice will call. No
-registry, Plex or Tracker extension is in scope.
+Sideload install is complete for this build. The next extension work is a
+rollback generation for a failed update, a developer `local` trust path behind
+an explicit setting, and a signed curated registry with revocation in P1. No
+open registry, Plex extension or tracking capability is in scope.
