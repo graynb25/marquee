@@ -4,6 +4,7 @@
   import { catalogue } from "../data/catalogue.svelte";
   import { providerById, titleById } from "../data/demo";
   import { positionPercent } from "../format";
+  import { PLAYBACK_FILM_ID } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import { home } from "../state/home.svelte";
@@ -14,6 +15,7 @@
   import Hero from "./Hero.svelte";
   import InlineEmpty from "./InlineEmpty.svelte";
   import PosterCard from "./PosterCard.svelte";
+  import PublicDomainCard from "./PublicDomainCard.svelte";
   import Rail from "./Rail.svelte";
   import ResumeCard from "./ResumeCard.svelte";
   import ServiceStrip from "./ServiceStrip.svelte";
@@ -62,6 +64,8 @@
       .filter((title) => app.matchesSource(title, app.activeSource))
       .slice(0, 10),
   );
+
+  const publicDomainTitle = $derived(titleById(PLAYBACK_FILM_ID));
 
   const heroTitle = $derived.by(() => {
     if (app.activeSource === "all" && catalogue.demo) {
@@ -288,6 +292,15 @@
       {/each}
     {/if}
   </Rail>
+
+  {#if publicDomainTitle && app.activeSource === "all"}
+    <Rail
+      title="Public domain"
+      subtitle="Verified free to watch in Marquee · Internet Archive"
+    >
+      <PublicDomainCard title={publicDomainTitle} />
+    </Rail>
+  {/if}
 {/if}
 
 <AttributionFooter />

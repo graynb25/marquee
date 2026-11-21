@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     describeApiError,
+    playerSourceOpen,
     seasonDetail,
     type ApiEpisode,
     type CatalogueDetail,
@@ -24,6 +25,7 @@
     watchTileLabel,
     type WatchTile,
   } from "../offers";
+  import { isCataloguePlayableTitle, watchPath } from "../player/sources";
   import { app } from "../state/app.svelte";
   import { openOfferTarget } from "../state/offer-actions";
   import type { Episode } from "../types";
@@ -133,8 +135,11 @@
     return undefined;
   });
   const inList = $derived(app.isInMyList(detail.id));
+  const playable = $derived(isCataloguePlayableTitle(detail.id));
 
-  const watchGroups = $derived(groupWatchOffers(detail, app.region));
+  const watchGroups = $derived(
+    playable ? [] : groupWatchOffers(detail, app.region),
+  );
   const primaryTile = $derived(
     firstActionableTile(watchGroups, app.subscribed),
   );
@@ -204,7 +209,13 @@
   const externalLabel = $derived(
     detail.externalIds
       .filter((external) => external.primary || external.source === "imdb")
-      .map((external) => `${external.source.toUpperCase()} ${external.id}`)
+      .map((external) => {
+        const source =
+          external.source === "internetarchive"
+            ? "Internet Archive"
+            : external.source.toUpperCase();
+        return `${source} ${external.id}`;
+      })
       .join(" · "),
   );
   const trailer = $derived(
@@ -274,6 +285,23 @@
     scrollToSection("where-to-watch");
   }
 
+  async function openSourcePage(): Promise<void> {
+    try {
+      const result = await playerSourceOpen(detail.id);
+      app.showNotice({
+        tone: "info",
+        title: "Internet Archive",
+        body: `Your browser is opening ${result.displayHost}. The film plays in Marquee.`,
+      });
+    } catch (error) {
+      app.showNotice({
+        tone: "warning",
+        title: "The item page could not open",
+        body: describeApiError(error),
+      });
+    }
+  }
+
   function openTile(tile: WatchTile): void {
     if (tile.target) {
       void openOfferTarget(tile.target, detail.id);
@@ -341,10 +369,16 @@
           <p class="tagline">{detail.tagline}</p>
         {/if}
         <div class="meta">
-          <span class="num">TMDB {detail.score.toFixed(1)}</span>
+          {#if playable}
+            <span class="num">Internet Archive</span>
+          {:else}
+            <span class="num">TMDB {detail.score.toFixed(1)}</span>
+          {/if}
           <span class="sep" aria-hidden="true">·</span>
           <span class="num">{mediaMeta()}</span>
-          {#if detail.certification}
+          {#if playable}
+            <span class="pill">Public domain</span>
+          {:else if detail.certification}
             <span class="pill">{detail.certification}</span>
           {/if}
           {#if isSeries && detail.avgEpisodeMin}
@@ -358,17 +392,31 @@
         </div>
 
         <div class="actions">
-          <button
-            class="button-paper"
-            onclick={activatePrimary}
-            title={primaryTarget
-              ? `${primaryLabel} (opens in your browser)`
-              : "Jump to availability"}
-            aria-label={primaryAria}
-          >
-            <Icon name={primaryTarget ? "external" : "info"} size={17} />
-            <span>{primaryLabel}</span>
-          </button>
+          {#if playable}
+            <a
+              class="button-paper"
+              href={`#${watchPath(detail.id)}`}
+              title={filmProgress ? `Resume ${detail.title}` : `Play ${detail.title}`}
+              aria-label={filmProgress
+                ? `Resume ${detail.title} in Marquee`
+                : `Play ${detail.title} in Marquee`}
+            >
+              <Icon name="play" size={17} />
+              <span>{filmProgress ? "Resume" : "Play"}</span>
+            </a>
+          {:else}
+            <button
+              class="button-paper"
+              onclick={activatePrimary}
+              title={primaryTarget
+                ? `${primaryLabel} (opens in your browser)`
+                : "Jump to availability"}
+              aria-label={primaryAria}
+            >
+              <Icon name={primaryTarget ? "external" : "info"} size={17} />
+              <span>{primaryLabel}</span>
+            </button>
+          {/if}
           {#if nextEpisode}
             <button
               class="button-line next-shortcut"
@@ -610,13 +658,41 @@
         <section id="where-to-watch" class="watch" aria-labelledby="watch-title">
           <h2 class="sec" id="watch-title">Where to watch</h2>
           <p class="sec-sub">
-            {#if detail.demo}
+            {#if playable}
+              A built-in public-domain source, streamed by Marquee. No account or purchase.
+            {:else if detail.demo}
               Demo availability. Tiles open the JustWatch watch page; no account, price or quality is implied.
             {:else}
               Availability by JustWatch. Tiles open a provider page or watch page in your browser; Marquee never plays paid services.
             {/if}
           </p>
-          {#if watchGroups.length > 0}
+          {#if playable}
+            <div class="public-domain">
+              <div class="pd-head">
+                <span class="pd-mark">Public domain</span>
+                <span class="pd-source">Internet Archive</span>
+              </div>
+              <p>
+                The film is public domain in the United States under the Public
+                Domain Mark 1.0. Marquee streams it directly from the Internet
+                Archive item; nothing is rented or purchased.
+              </p>
+              <div class="pd-actions">
+                <a class="button-paper" href={`#${watchPath(detail.id)}`}>
+                  <Icon name="play" size={17} />
+                  <span>Play in Marquee</span>
+                </a>
+                <button class="button-line" onclick={() => void openSourcePage()}>
+                  <Icon name="external" size={15} />
+                  <span>Internet Archive item</span>
+                </button>
+              </div>
+              <p class="pd-note">
+                Source: archive.org/details/night-of-the-living-dead-1968_202508
+                · Public Domain Mark 1.0
+              </p>
+            </div>
+          {:else if watchGroups.length > 0}
             <div class="watch-groups">
               {#each watchGroups as group (group.key)}
                 <div class="watch-group">
@@ -685,10 +761,15 @@
             </span>
           </div>
           <div class="fact"><span>Genres</span><span>{detail.genres.join(" · ") || "Not listed"}</span></div>
-          <div class="fact">
-            <span>TMDB</span>
-            <span class="num">{detail.score.toFixed(1)} · {formatCount(detail.votes)} votes</span>
-          </div>
+          {#if playable}
+            <div class="fact"><span>Source</span><span>Internet Archive</span></div>
+            <div class="fact"><span>License</span><span>Public Domain Mark 1.0</span></div>
+          {:else}
+            <div class="fact">
+              <span>TMDB</span>
+              <span class="num">{detail.score.toFixed(1)} · {formatCount(detail.votes)} votes</span>
+            </div>
+          {/if}
           {#if externalLabel}
             <div class="fact"><span>External ids</span><span>{externalLabel}</span></div>
           {/if}
@@ -1170,6 +1251,60 @@
     border: 1px solid var(--line);
     border-radius: 12px;
     background: var(--panel);
+  }
+
+  .public-domain {
+    max-width: 640px;
+    padding: 18px 20px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-panel);
+    background:
+      radial-gradient(90% 120% at 8% 0%, rgb(245 165 36 / 0.09), transparent 62%),
+      var(--panel);
+  }
+
+  .pd-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .pd-mark {
+    padding: 3px 8px;
+    border: 1px solid rgb(232 196 122 / 0.42);
+    border-radius: 20px;
+    color: var(--champagne);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .pd-source {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .public-domain p {
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 14px;
+    line-height: 1.6;
+  }
+
+  .pd-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-top: 14px;
+  }
+
+  .public-domain .pd-note {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   .watch-groups {

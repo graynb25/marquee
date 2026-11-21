@@ -10,7 +10,8 @@
   <span class="tmdb-badge" aria-label="TMDB">TMDB</span>
   <p>
     This product uses the TMDB API but is not endorsed or certified by TMDB.
-    Availability data by JustWatch.
+    Availability data by JustWatch. Public-domain films stream from the
+    Internet Archive under their listed licenses.
   </p>
 </footer>
 

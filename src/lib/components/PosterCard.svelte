@@ -1,6 +1,7 @@
 <script lang="ts">
   import { posterUrl } from "../data/tmdb";
   import { kindLabel } from "../format";
+  import { isBuiltinPlayableTitle } from "../player/sources";
   import { app } from "../state/app.svelte";
   import type { Title } from "../types";
   import Artwork from "./Artwork.svelte";
@@ -26,7 +27,11 @@
         title={title.title}
         accent={title.accent}
       />
-      <span class="score num">TMDB {title.score.toFixed(1)}</span>
+      {#if isBuiltinPlayableTitle(title.id)}
+        <span class="score public-domain">Public domain</span>
+      {:else}
+        <span class="score num">TMDB {title.score.toFixed(1)}</span>
+      {/if}
       {#if progressPercent !== undefined && progressPercent > 0}
         <span class="bar" aria-hidden="true"><i style:width="{progressPercent}%"></i></span>
       {/if}
@@ -103,6 +108,14 @@
     font-size: 13px;
     font-weight: 600;
     letter-spacing: 0.01em;
+  }
+
+  .score.public-domain {
+    color: var(--champagne);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
   }
 
   .bar {
