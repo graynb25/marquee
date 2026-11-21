@@ -1,57 +1,133 @@
 <script lang="ts">
-  // Static scaffold for the foundation commit.
+  import { onMount } from "svelte";
+  import { titleById } from "./lib/data/demo";
+  import { router } from "./lib/router.svelte";
+  import { app } from "./lib/state/app.svelte";
+  import CommandPalette from "./lib/components/CommandPalette.svelte";
+  import ErrorState from "./lib/components/ErrorState.svelte";
+  import RouteView from "./lib/components/RouteView.svelte";
+  import Sidebar from "./lib/components/Sidebar.svelte";
+  import TitleBar from "./lib/components/TitleBar.svelte";
+
+  let mainEl: HTMLElement | undefined = $state();
+
+  const route = $derived(router.route);
+  const routeKey = $derived.by(() => {
+    switch (route.name) {
+      case "detail":
+        return `detail:${route.id}`;
+      case "search":
+        return `search:${route.query}`;
+      default:
+        return route.name;
+    }
+  });
+
+  const documentTitle = $derived.by(() => {
+    if (route.name === "detail") {
+      const title = titleById(route.id);
+      return title ? `${title.title} · Marquee` : "Not found · Marquee";
+    }
+    const labels: Record<string, string> = {
+      home: "Marquee",
+      movies: "Movies · Marquee",
+      shows: "Shows · Marquee",
+      anime: "Anime · Marquee",
+      "my-list": "My List · Marquee",
+      history: "History · Marquee",
+      settings: "Settings · Marquee",
+      help: "Help · Marquee",
+      search: "Search · Marquee",
+      "not-found": "Not found · Marquee",
+    };
+    return labels[route.name] ?? "Marquee";
+  });
+
+  $effect(() => {
+    routeKey;
+    mainEl?.scrollTo({ top: 0, behavior: "auto" });
+  });
+
+  $effect(() => {
+    document.title = documentTitle;
+  });
+
+  function isEditable(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName.toLowerCase();
+    return (
+      target.isContentEditable ||
+      tag === "input" ||
+      tag === "textarea" ||
+      tag === "select"
+    );
+  }
+
+  function onGlobalKeydown(event: KeyboardEvent): void {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      app.paletteOpen = !app.paletteOpen;
+      return;
+    }
+    if (event.key === "?" && !isEditable(event.target) && !app.paletteOpen) {
+      event.preventDefault();
+      router.navigate("/help");
+    }
+  }
+
+  onMount(() => {
+    const stopRouter = router.start();
+    window.addEventListener("keydown", onGlobalKeydown);
+    return () => {
+      stopRouter();
+      window.removeEventListener("keydown", onGlobalKeydown);
+    };
+  });
 </script>
 
-<div class="scaffold">
-  <p class="wordmark">Marquee</p>
-  <p class="eyebrow">Foundation build</p>
-  <h1>The shell is warming up.</h1>
-  <p class="copy">
-    The Tauri window, design tokens and local fonts are in place. The Ember
-    shell, Home and detail screens are wired in the next commits.
-  </p>
+<div class="app">
+  <button class="skip-link" onclick={() => mainEl?.focus()}>Skip to content</button>
+  <Sidebar />
+
+  <div class="maincol">
+    <TitleBar />
+    <main
+      id="main"
+      class="main-scroll"
+      tabindex="-1"
+      bind:this={mainEl}
+    >
+      <svelte:boundary>
+        {#key routeKey}
+          <RouteView />
+        {/key}
+
+        {#snippet failed(_error, reset)}
+          <ErrorState onReset={reset} />
+        {/snippet}
+      </svelte:boundary>
+    </main>
+  </div>
+
+  <CommandPalette />
+
+  <div class="sr-only" aria-live="polite" aria-atomic="true">
+    {app.announcement}
+  </div>
 </div>
 
 <style>
-  .scaffold {
+  .app {
     display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-height: 100vh;
-    padding: 64px;
-    background:
-      radial-gradient(720px 400px at 20% 20%, rgb(245 165 36 / 0.12), transparent 62%),
-      var(--bg);
+    height: 100vh;
+    overflow: hidden;
+    background: var(--bg);
   }
 
-  .wordmark {
-    margin-bottom: 48px;
-    color: var(--ink);
-    font-family: var(--font-display);
-    font-size: 24px;
-    font-weight: 600;
-  }
-
-  .eyebrow {
-    color: var(--ink-2);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.16em;
-  }
-
-  h1 {
-    max-width: 720px;
-    margin: 12px 0 10px;
-    font-family: var(--font-display);
-    font-size: 56px;
-    font-weight: 600;
-    line-height: 1.02;
-  }
-
-  .copy {
-    max-width: 520px;
-    color: var(--ink-2);
-    font-size: 15px;
-    line-height: 1.65;
+  .maincol {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    height: 100vh;
   }
 </style>

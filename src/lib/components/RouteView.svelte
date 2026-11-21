@@ -1,0 +1,41 @@
+<script lang="ts">
+  import { router } from "../router.svelte";
+  import BrowsePage from "./BrowsePage.svelte";
+  import Detail from "./Detail.svelte";
+  import HelpPage from "./HelpPage.svelte";
+  import HistoryPage from "./HistoryPage.svelte";
+  import Home from "./Home.svelte";
+  import MyListPage from "./MyListPage.svelte";
+  import NotFound from "./NotFound.svelte";
+  import SearchPage from "./SearchPage.svelte";
+  import SettingsPage from "./SettingsPage.svelte";
+
+  const route = $derived(router.route);
+</script>
+
+{#if route.name === "home"}
+  <Home />
+{:else if route.name === "movies"}
+  <BrowsePage scope="film" />
+{:else if route.name === "shows"}
+  <BrowsePage scope="series" />
+{:else if route.name === "anime"}
+  <BrowsePage scope="anime" />
+{:else if route.name === "my-list"}
+  <MyListPage />
+{:else if route.name === "history"}
+  <HistoryPage />
+{:else if route.name === "settings"}
+  <SettingsPage />
+{:else if route.name === "help"}
+  <HelpPage />
+{:else if route.name === "search"}
+  <SearchPage initialQuery={route.query} />
+{:else if route.name === "detail"}
+  <Detail id={route.id} />
+{:else}
+  <NotFound
+    message="That screen is not on the reel."
+    detail="The route does not exist in this demo build. Head back to Home or open search."
+  />
+{/if}
