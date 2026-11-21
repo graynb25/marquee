@@ -45,7 +45,7 @@ step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 182 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 183 passed, 1 ignored live TMDB smoke test
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
 - Extension host: manifest and zip safety, capability denial, ambient API
   absence, timeout, OOM, host allowlist, DPAPI storage round trip, storage

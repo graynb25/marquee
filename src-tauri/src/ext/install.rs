@@ -285,7 +285,7 @@ fn update_diff(row: &ExtensionRow, package: &ExtPackage) -> AppResult<ExtensionU
     let storage_kb_before = previous.permissions.storage_kb;
     let storage_kb_after = package.manifest.permissions.storage_kb;
     let permission_widened = !capabilities_added.is_empty()
-        || !hosts_added.is_empty()
+        || !origins_added.is_empty()
         || (!network_before && network_after)
         || storage_kb_after > storage_kb_before;
 
@@ -367,5 +367,46 @@ mod tests {
             expired.take(&token).expect_err("expired").code.as_str(),
             "EXT_PENDING_EXPIRED"
         );
+    }
+
+    #[test]
+    fn a_path_scoped_origin_change_widens_permissions() {
+        let mut previous = valid_manifest();
+        previous.permissions.media_origins = vec!["https://example.com/api/*".to_string()];
+        let row = ExtensionRow {
+            id: previous.id.clone(),
+            name: previous.name.clone(),
+            version: previous.version.clone(),
+            api_version: previous.api_version.clone(),
+            manifest_json: previous.to_json().expect("manifest json"),
+            code: b"old".to_vec(),
+            code_sha256: "old-hash".to_string(),
+            trust: "community".to_string(),
+            enabled: true,
+            storage_kb: previous.permissions.storage_kb,
+            installed_at: 1,
+            updated_at: 2,
+            last_error: None,
+            last_health_at: None,
+            last_health_ok: None,
+            last_health_message: None,
+        };
+        let mut next = valid_manifest();
+        next.permissions.media_origins = vec![
+            "https://example.com/api/*".to_string(),
+            "https://example.com/private/*".to_string(),
+        ];
+        let package = ExtPackage {
+            manifest: next,
+            code: "globalThis.marquee = {};".to_string(),
+            icon_present: false,
+        };
+        let diff = update_diff(&row, &package).expect("diff");
+        assert!(diff.hosts_added.is_empty());
+        assert_eq!(
+            diff.origins_added,
+            vec!["https://example.com/private/*".to_string()]
+        );
+        assert!(diff.permission_widened);
     }
 }

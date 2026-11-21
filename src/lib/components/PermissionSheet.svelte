@@ -227,6 +227,18 @@
                 <span>{update.hostsRemoved.join(", ")}</span>
               </li>
             {/if}
+            {#if update.originsAdded.length > 0}
+              <li class="widen">
+                <b>Added media origins</b>
+                <span>{update.originsAdded.join(", ")}</span>
+              </li>
+            {/if}
+            {#if update.originsRemoved.length > 0}
+              <li>
+                <b>Removed media origins</b>
+                <span>{update.originsRemoved.join(", ")}</span>
+              </li>
+            {/if}
             {#if update.networkBefore !== update.networkAfter}
               <li class:widen={update.networkAfter}>
                 <b>Network access</b>

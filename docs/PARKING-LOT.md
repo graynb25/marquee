@@ -173,7 +173,7 @@ transcoding are not. No sessions or dev servers are running.
   row and the permission sheet with Preview data. Install .mqx is disabled with
   a desktop-only note, and no install is claimed in the browser.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (182 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
+  `cargo test` (183 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
   and a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the
   player, Settings, Jellyfin and Extensions with 0 console errors. Captures:
   `extensions-install-1440x900.png` and
