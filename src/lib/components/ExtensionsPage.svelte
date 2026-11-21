@@ -3,12 +3,18 @@
   import {
     describeApiError,
     extensionHealth,
+    extensionInspect,
+    extensionInstall,
     extensionList,
     extensionLogs,
+    extensionRemove,
     extensionRun,
+    extensionToggle,
+    previewCommunityInspection,
     type ExtensionCatalogItem,
     type ExtensionHealth,
     type ExtensionInfo,
+    type ExtensionInspect,
     type ExtensionLogEntry,
     type ExtensionRunResult,
   } from "../api";
@@ -17,22 +23,34 @@
   import Artwork from "./Artwork.svelte";
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
+  import PermissionSheet from "./PermissionSheet.svelte";
 
   let extensions = $state<ExtensionInfo[]>([]);
   let loadState = $state<"loading" | "ready" | "error">("loading");
   let loadError = $state("");
   let healthBusy = $state<string | null>(null);
   let catalogBusy = $state<string | null>(null);
+  let toggleBusy = $state<string | null>(null);
+  let pendingRemoveId = $state<string | null>(null);
   let logsBusy = $state(false);
   let logsOpen = $state(false);
   let logs = $state<ExtensionLogEntry[]>([]);
   let logsError = $state("");
+  let logTargetId = $state<string | null>(null);
   let catalog = $state<ExtensionRunResult | null>(null);
   let message = $state("");
   let messageTone = $state<"info" | "success" | "error">("info");
+  let inspection = $state<ExtensionInspect | null>(null);
+  let sheetPreview = $state(false);
+  let inspectBusy = $state(false);
+  let installBusy = $state(false);
+  let installError = $state("");
   const desktop = $derived(isTauri());
-  const builtin = $derived(
-    extensions.find((extension) => extension.trust === "builtin") ?? extensions[0],
+  const logTarget = $derived(
+    extensions.find((extension) => extension.id === logTargetId) ?? extensions[0] ?? null,
+  );
+  const catalogExtension = $derived(
+    extensions.find((extension) => extension.id === catalog?.extensionId) ?? null,
   );
   const logCount = $derived(logs.length);
 
@@ -46,11 +64,125 @@
     try {
       extensions = await extensionList();
       const first = extensions[0];
+      logTargetId = first?.id ?? null;
       loadState = "ready";
       if (first) void loadLogs(first.id, false);
     } catch (error) {
       loadError = describeApiError(error);
       loadState = "error";
+    }
+  }
+
+  async function choosePackage(): Promise<void> {
+    if (!desktop || inspectBusy) return;
+    installError = "";
+    message = "";
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        title: "Choose a .mqx package",
+        filters: [{ name: "Marquee extension", extensions: ["mqx"] }],
+      });
+      if (typeof selected !== "string" || selected.length === 0) return;
+      inspectBusy = true;
+      inspection = await extensionInspect(selected);
+      sheetPreview = false;
+    } catch (error) {
+      installError = describeApiError(error);
+      message = installError;
+      messageTone = "error";
+    } finally {
+      inspectBusy = false;
+    }
+  }
+
+  function openPreviewSheet(): void {
+    inspection = previewCommunityInspection();
+    sheetPreview = true;
+    installError = "";
+  }
+
+  function closeSheet(): void {
+    if (installBusy) return;
+    inspection = null;
+    sheetPreview = false;
+    installError = "";
+  }
+
+  async function installPackage(): Promise<void> {
+    if (!inspection) return;
+    if (!desktop) {
+      installError =
+        "Install runs in the desktop app. This preview does not read a file or write the SQLite store.";
+      return;
+    }
+    const wasUpdate = inspection.existingId !== null;
+    const name = inspection.name;
+    installBusy = true;
+    installError = "";
+    try {
+      const installed = await extensionInstall(inspection.token, true);
+      extensions = await extensionList();
+      logTargetId = installed.id;
+      inspection = null;
+      sheetPreview = false;
+      message = wasUpdate
+        ? `Updated ${name} to v${installed.version}. Extension storage and logs were preserved.`
+        : `Installed ${name} v${installed.version}. It is enabled and runs in the QuickJS sandbox.`;
+      messageTone = "success";
+      await loadLogs(installed.id, false);
+    } catch (error) {
+      installError = describeApiError(error);
+    } finally {
+      installBusy = false;
+    }
+  }
+
+  async function toggleExtension(extension: ExtensionInfo): Promise<void> {
+    toggleBusy = extension.id;
+    message = "";
+    try {
+      const updated = await extensionToggle(extension.id, !extension.enabled);
+      extensions = extensions.map((entry) => (entry.id === updated.id ? updated : entry));
+      message = desktop
+        ? `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
+        : `Preview only: ${updated.name} ${updated.enabled ? "enabled" : "disabled"} on this page.`;
+      messageTone = "info";
+    } catch (error) {
+      message = describeApiError(error);
+      messageTone = "error";
+    } finally {
+      toggleBusy = null;
+    }
+  }
+
+  async function removeExtension(extension: ExtensionInfo): Promise<void> {
+    if (pendingRemoveId !== extension.id) {
+      pendingRemoveId = extension.id;
+      return;
+    }
+    message = "";
+    if (!desktop) {
+      extensions = extensions.filter((entry) => entry.id !== extension.id);
+      pendingRemoveId = null;
+      message = `Preview only: ${extension.name} was removed from this page. The sample row returns on reload.`;
+      messageTone = "info";
+      return;
+    }
+    try {
+      await extensionRemove(extension.id);
+      extensions = await extensionList();
+      pendingRemoveId = null;
+      logTargetId = extensions[0]?.id ?? null;
+      logs = [];
+      logsOpen = false;
+      message = `Removed ${extension.name}. Its storage and logs were deleted.`;
+      messageTone = "success";
+    } catch (error) {
+      message = describeApiError(error);
+      messageTone = "error";
     }
   }
 
@@ -60,13 +192,19 @@
     try {
       const health = await extensionHealth(extension.id);
       extensions = extensions.map((entry) =>
-        entry.id === extension.id ? { ...entry, lastHealth: health, lastError: health.ok ? null : health.message } : entry,
+        entry.id === extension.id
+          ? {
+              ...entry,
+              lastHealth: health,
+              lastError: health.ok ? null : health.message,
+            }
+          : entry,
       );
       message = health.ok
         ? `Health check passed in ${health.durationMs} ms. ${health.message}`
         : `Health check failed. ${health.message}`;
       messageTone = health.ok ? "success" : "error";
-      await loadLogs(extension.id, false);
+      if (logTargetId === extension.id) await loadLogs(extension.id, false);
     } catch (error) {
       message = describeApiError(error);
       messageTone = "error";
@@ -81,11 +219,12 @@
     try {
       const result = await extensionRun(extension.id, "catalog.list", {});
       catalog = result;
-      message = result.dropped > 0
-        ? `Catalog returned ${result.items.length} legal items and dropped ${result.dropped} bad rows. See the log.`
-        : `Catalog returned ${result.items.length} legal items. Every row passed boundary validation.`;
+      message =
+        result.dropped > 0
+          ? `${extension.name} returned ${result.items.length} legal items and dropped ${result.dropped} bad rows. See the log.`
+          : `${extension.name} returned ${result.items.length} legal items. Every row passed boundary validation.`;
       messageTone = "success";
-      await loadLogs(extension.id, false);
+      if (logTargetId === extension.id) await loadLogs(extension.id, false);
     } catch (error) {
       message = describeApiError(error);
       messageTone = "error";
@@ -94,9 +233,16 @@
     }
   }
 
-  async function toggleLogs(extensionId: string): Promise<void> {
+  async function openLogs(extension: ExtensionInfo): Promise<void> {
+    logTargetId = extension.id;
+    logsOpen = true;
+    await loadLogs(extension.id, true);
+  }
+
+  async function toggleLogs(): Promise<void> {
+    if (!logTarget) return;
     logsOpen = !logsOpen;
-    if (logsOpen) await loadLogs(extensionId, true);
+    if (logsOpen) await loadLogs(logTarget.id, true);
   }
 
   async function loadLogs(extensionId: string, announce: boolean): Promise<void> {
@@ -122,10 +268,14 @@
       case "verified":
         return "Verified";
       case "community":
-        return "Community";
+        return "Unsigned";
       default:
         return "Local";
     }
+  }
+
+  function sourceLabel(extension: ExtensionInfo): string {
+    return extension.source === "builtin" ? "Compiled in" : "Sideloaded .mqx";
   }
 
   function legalLabel(kind: string): string {
@@ -147,6 +297,10 @@
 
   function capabilityLabel(capability: string): string {
     return capability.charAt(0).toUpperCase() + capability.slice(1);
+  }
+
+  function hasCatalog(extension: ExtensionInfo): boolean {
+    return extension.capabilities.includes("catalog");
   }
 
   function itemYear(item: ExtensionCatalogItem): string {
@@ -210,7 +364,7 @@
       <DataNotice
         tone="info"
         title="Preview data"
-        body="This browser preview shows the bundled Public Domain extension and its sample results. The QuickJS host, SQLite package store and DPAPI storage run in the desktop app. No package file is read here."
+        body="This browser preview shows the built-in Public Domain package and an unsigned community sample. The file picker, permission consent, SQLite install and DPAPI storage run in the desktop app. No .mqx file is read here and no install happens in the browser."
       />
     </div>
   {/if}
@@ -265,6 +419,9 @@
                     <span class="enabled-badge" class:on={extension.enabled}>
                       {extension.enabled ? "Enabled" : "Disabled"}
                     </span>
+                    {#if !desktop && extension.trust !== "builtin"}
+                      <span class="preview-badge">Preview data</span>
+                    {/if}
                   </div>
                   <p class="extension-id">
                     <span>{extension.id}</span>
@@ -272,6 +429,8 @@
                     <span class="num">v{extension.version}</span>
                     <span class="dot" aria-hidden="true">·</span>
                     <span>API {extension.apiVersion}</span>
+                    <span class="dot" aria-hidden="true">·</span>
+                    <span>{sourceLabel(extension)}</span>
                   </p>
                   <p class="extension-description">{extension.description}</p>
                   <div class="chip-row">
@@ -320,6 +479,20 @@
 
               <div class="extension-actions">
                 <button
+                  class="toggle-button"
+                  type="button"
+                  role="switch"
+                  aria-checked={extension.enabled}
+                  aria-label={`${extension.enabled ? "Disable" : "Enable"} ${extension.name}`}
+                  onclick={() => void toggleExtension(extension)}
+                  disabled={toggleBusy !== null}
+                >
+                  <span class="toggle-track" class:on={extension.enabled} aria-hidden="true">
+                    <span class="toggle-thumb"></span>
+                  </span>
+                  <span>{extension.enabled ? "Enabled" : "Disabled"}</span>
+                </button>
+                <button
                   class="button-paper"
                   onclick={() => void checkHealth(extension)}
                   disabled={healthBusy !== null}
@@ -327,14 +500,40 @@
                   <Icon name="refresh" size={15} />
                   {healthBusy === extension.id ? "Checking..." : "Health check"}
                 </button>
-                <button
-                  class="button-line"
-                  onclick={() => void testCatalog(extension)}
-                  disabled={catalogBusy !== null || !extension.enabled}
-                >
-                  <Icon name="search" size={15} />
-                  {catalogBusy === extension.id ? "Testing..." : "Test catalog"}
+                {#if hasCatalog(extension)}
+                  <button
+                    class="button-line"
+                    onclick={() => void testCatalog(extension)}
+                    disabled={catalogBusy !== null || !extension.enabled}
+                  >
+                    <Icon name="search" size={15} />
+                    {catalogBusy === extension.id ? "Testing..." : "Test catalog"}
+                  </button>
+                {/if}
+                <button class="text-button" onclick={() => void openLogs(extension)}>
+                  <Icon name="chevron-right" size={14} />
+                  Logs
                 </button>
+                {#if extension.trust !== "builtin"}
+                  {#if pendingRemoveId === extension.id}
+                    <span class="confirm-note">Remove its storage and logs?</span>
+                    <button class="button-danger" onclick={() => void removeExtension(extension)}>
+                      <Icon name="trash" size={14} />
+                      Remove
+                    </button>
+                    <button class="text-button" onclick={() => (pendingRemoveId = null)}>
+                      Cancel
+                    </button>
+                  {:else}
+                    <button
+                      class="text-button danger"
+                      onclick={() => void removeExtension(extension)}
+                    >
+                      <Icon name="trash" size={14} />
+                      Remove
+                    </button>
+                  {/if}
+                {/if}
               </div>
             </article>
           {/each}
@@ -367,9 +566,9 @@
 
         {#if !catalog}
           <p class="panel-note">
-            No result yet. Choose Test catalog on the installed package. The
-            sample needs no network request and returns three verified legal
-            items.
+            No result yet. Choose Test catalog on an enabled package. The
+            built-in sample needs no network request and returns three verified
+            legal items.
           </p>
         {:else if catalog.items.length === 0}
           <p class="panel-note">
@@ -377,6 +576,11 @@
             reason each row was dropped.
           </p>
         {:else}
+          {#if catalogExtension}
+            <p class="catalog-source-line">
+              Result from <b>{catalogExtension.name}</b>, trust {trustLabel(catalogExtension.trust)}.
+            </p>
+          {/if}
           <div class="catalog-grid">
             {#each catalog.items as item (item.id)}
               <article class="catalog-card">
@@ -388,7 +592,7 @@
                     accent="#3a2b14"
                     showFallbackTitle={false}
                   />
-                  <span class="catalog-mark">{legalLabel(builtin?.legalKind ?? "unknown")}</span>
+                  <span class="catalog-mark">{legalLabel(catalogExtension?.legalKind ?? "unknown")}</span>
                 </div>
                 <div class="catalog-copy">
                   <span class="catalog-kind">{itemKind(item)}</span>
@@ -417,14 +621,17 @@
         <div class="panel-head">
           <div>
             <h2 id="logs-title">Logs</h2>
-            <p>A compact local ring, 500 lines maximum.</p>
+            <p>
+              {logTarget ? logTarget.name : "No package selected"}. A compact
+              local ring, 500 lines maximum.
+            </p>
           </div>
           <button
             class="text-button"
             aria-expanded={logsOpen}
             aria-controls="extension-logs"
-            onclick={() => builtin && void toggleLogs(builtin.id)}
-            disabled={!builtin}
+            onclick={() => void toggleLogs()}
+            disabled={!logTarget}
           >
             <Icon name="chevron-right" size={14} />
             <span>{logsOpen ? "Hide" : `Open${logCount > 0 ? ` (${logCount})` : ""}`}</span>
@@ -434,7 +641,11 @@
           <div class="log-panel" id="extension-logs">
             <div class="log-head">
               <span>Newest first</span>
-              <button class="text-button" onclick={() => builtin && void loadLogs(builtin.id, true)} disabled={logsBusy}>
+              <button
+                class="text-button"
+                onclick={() => logTarget && void loadLogs(logTarget.id, true)}
+                disabled={logsBusy || !logTarget}
+              >
                 {logsBusy ? "Refreshing..." : "Refresh"}
               </button>
             </div>
@@ -466,19 +677,39 @@
         <div class="panel-head">
           <div>
             <h2 id="install-title">Install a package</h2>
-            <p>Sideloaded <code>.mqx</code> files are the next slice.</p>
+            <p>One .mqx file, inspected before anything is stored.</p>
           </div>
-          <span class="next-badge">Next slice</span>
+          <span class="next-badge" class:ready={desktop}>{desktop ? "Local file" : "Desktop only"}</span>
         </div>
-        <button class="button-paper install-button" disabled>
+        <button
+          class="button-paper install-button"
+          onclick={() => void choosePackage()}
+          disabled={!desktop || inspectBusy}
+        >
           <Icon name="plus" size={15} />
-          Install .mqx
+          {inspectBusy ? "Inspecting..." : "Install .mqx"}
         </button>
-        <p class="panel-note">
-          The manifest and zip validation primitives are built and tested.
-          Nothing is installed from a file in this build. There is no file
-          picker, permission sheet or code path that accepts a package path.
-        </p>
+        {#if !desktop}
+          <p class="panel-note desktop-note">
+            The file picker and install are desktop only. This browser preview
+            cannot read a local file, and it never writes the SQLite package
+            store.
+          </p>
+          <button class="button-line preview-sheet-button" onclick={openPreviewSheet}>
+            <Icon name="info" size={15} />
+            Preview the permission sheet
+          </button>
+        {:else}
+          <p class="panel-note">
+            Rust reads the file in memory, enforces the 4 MB archive and 2 MB
+            code caps, validates the manifest and legal kind, and shows a
+            permission sheet. Install happens only after you consent. A built-in
+            id cannot be replaced.
+          </p>
+        {/if}
+        {#if installError}
+          <p class="key-message error" role="alert">{installError}</p>
+        {/if}
       </section>
 
       <section class="panel" aria-labelledby="limits-title">
@@ -513,6 +744,17 @@
     </aside>
   </div>
 </div>
+
+{#if inspection}
+  <PermissionSheet
+    {inspection}
+    preview={sheetPreview}
+    installing={installBusy}
+    error={installError}
+    onInstall={() => void installPackage()}
+    onClose={closeSheet}
+  />
+{/if}
 
 <style>
   .extensions-head {
@@ -631,6 +873,7 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     text-transform: uppercase;
+    white-space: nowrap;
   }
 
   .panel-note {
@@ -639,11 +882,19 @@
     line-height: 1.55;
   }
 
+  .desktop-note {
+    margin-top: 10px;
+  }
+
   .extension-card {
     padding: 16px;
     border: 1px solid var(--line-strong);
     border-radius: 12px;
     background: var(--bg-2);
+  }
+
+  .extension-card + .extension-card {
+    margin-top: 12px;
   }
 
   .extension-top {
@@ -702,6 +953,11 @@
     color: var(--champagne);
   }
 
+  .trust-badge:not(.builtin) {
+    border-color: rgb(214 161 90 / 0.5);
+    color: #d6a15a;
+  }
+
   .enabled-badge {
     color: var(--muted);
   }
@@ -732,6 +988,15 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 10px;
+  }
+
+  .chip {
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 500;
   }
 
   .chip.legal {
@@ -846,6 +1111,77 @@
     transform: none;
   }
 
+  .toggle-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 38px;
+    padding: 6px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .toggle-button:hover:not(:disabled) {
+    border-color: var(--ink-2);
+    color: var(--ink);
+  }
+
+  .toggle-track {
+    position: relative;
+    width: 30px;
+    height: 17px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    background: rgb(247 239 227 / 0.08);
+    transition: background 150ms ease;
+  }
+
+  .toggle-track.on {
+    border-color: rgb(183 214 168 / 0.65);
+    background: rgb(183 214 168 / 0.22);
+  }
+
+  .toggle-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--ink-2);
+    transition: transform 150ms ease, background 150ms ease;
+  }
+
+  .toggle-track.on .toggle-thumb {
+    background: #b7d6a8;
+    transform: translateX(13px);
+  }
+
+  .confirm-note {
+    color: #e7a08b;
+    font-size: 12px;
+  }
+
+  .button-danger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 6px 12px;
+    border: 1px solid rgb(231 160 139 / 0.45);
+    border-radius: 10px;
+    color: #e7a08b;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .button-danger:hover {
+    border-color: #e7a08b;
+  }
+
   .text-button {
     display: inline-flex;
     align-items: center;
@@ -857,6 +1193,10 @@
 
   .text-button:hover:not(:disabled) {
     color: var(--ink);
+  }
+
+  .text-button.danger {
+    color: #e7a08b;
   }
 
   .log-panel {
@@ -938,6 +1278,17 @@
 
   .log-error {
     color: #e7a08b;
+  }
+
+  .catalog-source-line {
+    margin-bottom: 9px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .catalog-source-line b {
+    color: var(--ink-2);
+    font-weight: 600;
   }
 
   .catalog-grid {
@@ -1041,18 +1392,29 @@
 
   .install-button {
     width: 100%;
+  }
+
+  .install-button:disabled {
     opacity: 0.5;
     cursor: default;
     transform: none;
   }
 
-  .install-button:disabled {
-    transform: none;
+  .preview-sheet-button {
+    width: 100%;
+    min-height: 38px;
+    margin-top: 10px;
+    border-radius: 10px;
+    font-size: 13px;
   }
 
   .next-badge {
-    color: #d6a15a;
-    border-color: rgb(214 161 90 / 0.4);
+    color: var(--muted);
+  }
+
+  .next-badge.ready {
+    color: #b7d6a8;
+    border-color: rgb(183 214 168 / 0.4);
   }
 
   .fact {

@@ -67,6 +67,10 @@ export type ApiErrorCode =
   | "EXT_INVALID"
   | "EXT_DISABLED"
   | "EXT_UNTRUSTED"
+  | "EXT_PENDING_EXPIRED"
+  | "EXT_ALREADY_BUILTIN"
+  | "EXT_PACKAGE_INVALID"
+  | "EXT_CONSENT_REQUIRED"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -679,6 +683,7 @@ export interface ExtensionInfo {
   apiVersion: string;
   kind: string;
   trust: ExtensionTrust;
+  source: "builtin" | "sideload";
   enabled: boolean;
   capabilities: ExtensionCapability[];
   legalKind: ExtensionLegalKind;
@@ -689,6 +694,50 @@ export interface ExtensionInfo {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+}
+
+export interface ExtensionUpdateDiff {
+  previousVersion: string;
+  nextVersion: string;
+  codeChanged: boolean;
+  nameChanged: boolean;
+  descriptionChanged: boolean;
+  capabilitiesAdded: string[];
+  capabilitiesRemoved: string[];
+  hostsAdded: string[];
+  hostsRemoved: string[];
+  originsAdded: string[];
+  originsRemoved: string[];
+  networkBefore: boolean;
+  networkAfter: boolean;
+  storageKbBefore: number;
+  storageKbAfter: number;
+  legalKindBefore: string;
+  legalKindAfter: string;
+  permissionWidened: boolean;
+}
+
+export interface ExtensionInspect {
+  token: string;
+  id: string;
+  name: string;
+  version: string;
+  apiVersion: string;
+  description: string;
+  capabilities: ExtensionCapability[];
+  legalKind: ExtensionLegalKind;
+  network: boolean;
+  networkHosts: string[];
+  mediaOrigins: string[];
+  storageKb: number;
+  codeBytes: number;
+  archiveBytes: number;
+  codeSha256: string;
+  iconPresent: boolean;
+  trust: ExtensionTrust;
+  existingId: string | null;
+  existingTrust: ExtensionTrust | null;
+  update: ExtensionUpdateDiff | null;
 }
 
 export interface ExtensionCatalogItem {
@@ -824,6 +873,35 @@ const PREVIEW_EXTENSION_ITEMS: ExtensionCatalogItem[] = [
   },
 ];
 
+const PREVIEW_COMMUNITY_ITEMS: ExtensionCatalogItem[] = [
+  {
+    id: "community-sample:sintel-trailer",
+    title: "Sintel trailer",
+    year: 2010,
+    kind: "clip",
+    overview:
+      "The trailer for the Blender Foundation's open movie, used as a CC BY playback sample.",
+    runtimeSec: 52,
+    artworkUrl: null,
+    licenseLabel: "CC BY 3.0 - Blender Foundation",
+    licenseUrl: "https://creativecommons.org/licenses/by/3.0/",
+    sourcePage: "https://media.w3.org/2010/05/sintel/",
+  },
+  {
+    id: "community-sample:flower",
+    title: "Flower",
+    year: 0,
+    kind: "clip",
+    overview:
+      "A short CC0 video from MDN Web Docs, kept as the smallest playback smoke source.",
+    runtimeSec: 30,
+    artworkUrl: null,
+    licenseLabel: "CC0 1.0 - MDN Web Docs",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+    sourcePage: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
+  },
+];
+
 const PREVIEW_STREAMS: Record<string, ExtensionStream> = {
   "public-domain:night-of-the-living-dead-1968": {
     id: "public-domain:night-of-the-living-dead-1968",
@@ -853,35 +931,99 @@ const PREVIEW_STREAMS: Record<string, ExtensionStream> = {
     sourcePage: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
     sourceName: "MDN Web Docs",
   },
+  "community-sample:sintel-trailer": {
+    id: "community-sample:sintel-trailer",
+    url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
+    kind: "mp4",
+    licenseLabel: "CC BY 3.0 - Blender Foundation",
+    licenseUrl: "https://creativecommons.org/licenses/by/3.0/",
+    sourcePage: "https://media.w3.org/2010/05/sintel/",
+    sourceName: "W3C media examples",
+  },
+  "community-sample:flower": {
+    id: "community-sample:flower",
+    url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+    kind: "mp4",
+    licenseLabel: "CC0 1.0 - MDN Web Docs",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+    sourcePage: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
+    sourceName: "MDN Web Docs",
+  },
 };
 
-let previewExtensionHealth: ExtensionHealth | null = null;
-let previewExtensionLogSeq = 2;
-let previewExtensionLogs: ExtensionLogEntry[] = [
-  {
-    id: 2,
-    level: "info",
-    message:
-      "Built-in sample registered: 4 capabilities, 3 catalog items, network false.",
-    createdAt: DEMO_NOW,
-  },
-  {
-    id: 1,
-    level: "info",
-    message:
-      "Manifest v1 accepted for app.marquee.public-domain from the compiled-in package.",
-    createdAt: DEMO_NOW - 2,
-  },
-];
+const PREVIEW_COMMUNITY_ID = "app.marquee.community-sample";
+const previewExtensionHealth: Record<string, ExtensionHealth | null> = {
+  [PREVIEW_EXTENSION_ID]: null,
+  [PREVIEW_COMMUNITY_ID]: null,
+};
+const previewExtensionEnabled: Record<string, boolean> = {
+  [PREVIEW_EXTENSION_ID]: true,
+  [PREVIEW_COMMUNITY_ID]: false,
+};
+let previewExtensionLogSeq = 3;
+const previewExtensionLogs: Record<string, ExtensionLogEntry[]> = {
+  [PREVIEW_EXTENSION_ID]: [
+    {
+      id: 2,
+      level: "info",
+      message:
+        "Built-in sample registered: 4 capabilities, 3 catalog items, network false.",
+      createdAt: DEMO_NOW,
+    },
+    {
+      id: 1,
+      level: "info",
+      message:
+        "Manifest v1 accepted for app.marquee.public-domain from the compiled-in package.",
+      createdAt: DEMO_NOW - 2,
+    },
+  ],
+  [PREVIEW_COMMUNITY_ID]: [
+    {
+      id: previewExtensionLogSeq++,
+      level: "info",
+      message:
+        "Preview row only. The community sample is not installed in the browser.",
+      createdAt: DEMO_NOW,
+    },
+  ],
+};
 
-function previewExtensionLog(level: ExtensionLogEntry["level"], message: string): void {
-  previewExtensionLogs = [
-    { id: ++previewExtensionLogSeq, level, message, createdAt: Math.floor(Date.now() / 1000) },
-    ...previewExtensionLogs,
+function previewExtensionLog(extensionId: string, level: ExtensionLogEntry["level"], message: string): void {
+  previewExtensionLogs[extensionId] = [
+    {
+      id: ++previewExtensionLogSeq,
+      level,
+      message,
+      createdAt: Math.floor(Date.now() / 1000),
+    },
+    ...(previewExtensionLogs[extensionId] ?? []),
   ].slice(0, 200);
 }
 
-function previewExtensionInfo(): ExtensionInfo {
+function previewExtensionInfo(extensionId: string): ExtensionInfo {
+  if (extensionId === PREVIEW_COMMUNITY_ID) {
+    return {
+      id: PREVIEW_COMMUNITY_ID,
+      name: "Community Sample",
+      version: "1.0.0",
+      apiVersion: "1.0",
+      kind: "provider",
+      trust: "community",
+      source: "sideload",
+      enabled: previewExtensionEnabled[PREVIEW_COMMUNITY_ID] ?? false,
+      capabilities: ["catalog", "metadata", "stream"],
+      legalKind: "creative-commons",
+      description:
+        "An unsigned community sample: the Sintel trailer and Flower clips, with their Creative Commons licenses shown.",
+      storageKb: 128,
+      installedAt: DEMO_NOW - 1_800,
+      updatedAt: DEMO_NOW - 1_800,
+      codeSha256: "9f3c5ad1b7e24c0a8d6f1e3b5c7a9d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c",
+      lastError: null,
+      lastHealth: previewExtensionHealth[PREVIEW_COMMUNITY_ID] ?? null,
+    };
+  }
   return {
     id: PREVIEW_EXTENSION_ID,
     name: "Public Domain",
@@ -889,7 +1031,8 @@ function previewExtensionInfo(): ExtensionInfo {
     apiVersion: "1.0",
     kind: "provider",
     trust: "builtin",
-    enabled: true,
+    source: "builtin",
+    enabled: previewExtensionEnabled[PREVIEW_EXTENSION_ID] ?? true,
     capabilities: ["catalog", "metadata", "availability", "stream"],
     legalKind: "public-domain",
     description:
@@ -899,16 +1042,21 @@ function previewExtensionInfo(): ExtensionInfo {
     updatedAt: DEMO_NOW - 3_600,
     codeSha256: "preview-built-in",
     lastError: null,
-    lastHealth: previewExtensionHealth,
+    lastHealth: previewExtensionHealth[PREVIEW_EXTENSION_ID] ?? null,
   };
 }
 
 function previewExtensionRun(
+  extensionId: string,
   op: ExtensionOp,
   args?: Record<string, unknown> | null,
 ): ExtensionRunResult {
+  const items =
+    extensionId === PREVIEW_COMMUNITY_ID
+      ? PREVIEW_COMMUNITY_ITEMS
+      : PREVIEW_EXTENSION_ITEMS;
   const result: ExtensionRunResult = {
-    extensionId: PREVIEW_EXTENSION_ID,
+    extensionId,
     op,
     items: [],
     availability: [],
@@ -921,47 +1069,78 @@ function previewExtensionRun(
   const id = String(args?.id ?? "");
   switch (op) {
     case "catalog.list":
-      result.items = PREVIEW_EXTENSION_ITEMS;
-      previewExtensionLog("info", `catalog.list returned ${result.items.length} legal items.`);
+      result.items = items;
+      previewExtensionLog(extensionId, "info", `catalog.list returned ${result.items.length} legal items.`);
       break;
     case "catalog.search":
       result.items = query
-        ? PREVIEW_EXTENSION_ITEMS.filter((item) =>
+        ? items.filter((item) =>
             [item.title, item.overview, item.licenseLabel]
               .join(" ")
               .toLowerCase()
               .includes(query),
           )
-        : PREVIEW_EXTENSION_ITEMS;
-      previewExtensionLog("info", `catalog.search("${query}") returned ${result.items.length} items.`);
+        : items;
+      previewExtensionLog(extensionId, "info", `catalog.search("${query}") returned ${result.items.length} items.`);
       break;
     case "metadata.get": {
-      const item = PREVIEW_EXTENSION_ITEMS.find((entry) => entry.id === id);
-      if (!item) throw previewExtensionError("That item is not in the Public Domain catalogue.");
+      const item = items.find((entry) => entry.id === id);
+      if (!item) throw previewExtensionError("That item is not in this sample catalogue.");
       result.metadata = item;
-      previewExtensionLog("info", `metadata.get resolved ${item.title}.`);
+      previewExtensionLog(extensionId, "info", `metadata.get resolved ${item.title}.`);
       break;
     }
     case "availability.list":
-      result.availability = PREVIEW_EXTENSION_ITEMS.map((item) => ({
+      result.availability = items.map((item) => ({
         id: item.id,
         regions: ["US", "GB", "CA"],
         monetization: "free" as const,
-        provider: previewExtensionInfo().name,
+        provider: previewExtensionInfo(extensionId).name,
       }));
-      previewExtensionLog("info", "availability.list returned free regions for 3 items.");
+      previewExtensionLog(extensionId, "info", `availability.list returned free regions for ${items.length} items.`);
       break;
     case "stream.resolve": {
       const stream = PREVIEW_STREAMS[id];
-      if (!stream) throw previewExtensionError("That item is not in the Public Domain catalogue.");
+      if (!stream || !items.some((item) => item.id === id)) {
+        throw previewExtensionError("That item is not in this sample catalogue.");
+      }
       result.stream = stream;
-      previewExtensionLog("info", `stream.resolve returned an allowlisted https mp4 for ${stream.id}.`);
+      previewExtensionLog(extensionId, "info", `stream.resolve returned an allowlisted https mp4 for ${stream.id}.`);
       break;
     }
     case "health.check":
       throw previewExtensionError("Use the Health check control for a health result.");
   }
   return result;
+}
+
+export function previewCommunityInspection(): ExtensionInspect {
+  return {
+    token: "preview-permission-sheet",
+    id: PREVIEW_COMMUNITY_ID,
+    name: "Community Sample",
+    version: "1.0.0",
+    apiVersion: "1.0",
+    description:
+      "An unsigned community sample: the Sintel trailer and Flower clips, with their Creative Commons licenses shown.",
+    capabilities: ["catalog", "metadata", "stream"],
+    legalKind: "creative-commons",
+    network: false,
+    networkHosts: ["media.w3.org", "interactive-examples.mdn.mozilla.net"],
+    mediaOrigins: [
+      "https://media.w3.org",
+      "https://interactive-examples.mdn.mozilla.net",
+    ],
+    storageKb: 128,
+    codeBytes: 2_436,
+    archiveBytes: 3_280,
+    codeSha256: "9f3c5ad1b7e24c0a8d6f1e3b5c7a9d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c",
+    iconPresent: true,
+    trust: "community",
+    existingId: null,
+    existingTrust: null,
+    update: null,
+  };
 }
 
 function previewExtensionError(message: string): ApiCallError {
@@ -1301,12 +1480,62 @@ export async function mediaServerBrowse(
 }
 
 export async function extensionList(): Promise<ExtensionInfo[]> {
-  if (!isTauri()) return [previewExtensionInfo()];
+  if (!isTauri()) {
+    return [previewExtensionInfo(PREVIEW_EXTENSION_ID), previewExtensionInfo(PREVIEW_COMMUNITY_ID)];
+  }
   return call<ExtensionInfo[]>("extension_list", {});
+}
+
+export async function extensionInspect(path: string): Promise<ExtensionInspect> {
+  if (!isTauri()) return previewCommunityInspection();
+  return call<ExtensionInspect>("extension_inspect", { path });
+}
+
+export async function extensionInstall(
+  token: string,
+  consent: boolean,
+): Promise<ExtensionInfo> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "Installing a .mqx file runs in the desktop app. This preview does not read files or write the SQLite store.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<ExtensionInfo>("extension_install", { token, consent });
+}
+
+export async function extensionRemove(extensionId: string): Promise<void> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_INVALID",
+      message: "Removing a package runs in the desktop app.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  await call<void>("extension_remove", { extensionId });
+}
+
+export async function extensionToggle(
+  extensionId: string,
+  enabled: boolean,
+): Promise<ExtensionInfo> {
+  if (!isTauri()) {
+    if (extensionId !== PREVIEW_EXTENSION_ID && extensionId !== PREVIEW_COMMUNITY_ID) {
+      throw previewExtensionError("That extension is not installed in this preview.");
+    }
+    previewExtensionEnabled[extensionId] = enabled;
+    return previewExtensionInfo(extensionId);
+  }
+  return call<ExtensionInfo>("extension_toggle", { extensionId, enabled });
 }
 
 export async function extensionHealth(extensionId: string): Promise<ExtensionHealth> {
   if (!isTauri()) {
+    if (extensionId !== PREVIEW_EXTENSION_ID && extensionId !== PREVIEW_COMMUNITY_ID) {
+      throw previewExtensionError("That extension is not installed in this preview.");
+    }
     const health: ExtensionHealth = {
       extensionId,
       ok: true,
@@ -1314,8 +1543,8 @@ export async function extensionHealth(extensionId: string): Promise<ExtensionHea
       durationMs: 14,
       message: "Bridge loaded. All declared operations are present.",
     };
-    previewExtensionHealth = health;
-    previewExtensionLog("info", "health.check passed in 14 ms.");
+    previewExtensionHealth[extensionId] = health;
+    previewExtensionLog(extensionId, "info", "health.check passed in 14 ms.");
     return health;
   }
   return call<ExtensionHealth>("extension_health", { extensionId });
@@ -1327,14 +1556,10 @@ export async function extensionRun(
   args?: Record<string, unknown> | null,
 ): Promise<ExtensionRunResult> {
   if (!isTauri()) {
-    if (extensionId !== PREVIEW_EXTENSION_ID) {
-      throw new ApiCallError({
-        code: "NOT_FOUND",
-        message: "That extension is not installed in this preview.",
-        diagnosticsId: "browser-preview",
-      });
+    if (extensionId !== PREVIEW_EXTENSION_ID && extensionId !== PREVIEW_COMMUNITY_ID) {
+      throw previewExtensionError("That extension is not installed in this preview.");
     }
-    return previewExtensionRun(op, args);
+    return previewExtensionRun(extensionId, op, args);
   }
   return call<ExtensionRunResult>("extension_run", {
     extensionId,
@@ -1348,14 +1573,10 @@ export async function extensionLogs(
   limit = 50,
 ): Promise<ExtensionLogEntry[]> {
   if (!isTauri()) {
-    if (extensionId !== PREVIEW_EXTENSION_ID) {
-      throw new ApiCallError({
-        code: "NOT_FOUND",
-        message: "That extension is not installed in this preview.",
-        diagnosticsId: "browser-preview",
-      });
+    if (extensionId !== PREVIEW_EXTENSION_ID && extensionId !== PREVIEW_COMMUNITY_ID) {
+      throw previewExtensionError("That extension is not installed in this preview.");
     }
-    return previewExtensionLogs.slice(0, limit);
+    return (previewExtensionLogs[extensionId] ?? []).slice(0, limit);
   }
   return call<ExtensionLogEntry[]>("extension_logs", { extensionId, limit });
 }
