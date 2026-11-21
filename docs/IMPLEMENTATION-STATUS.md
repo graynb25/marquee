@@ -2,20 +2,23 @@
 
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
 integration vertical slice, the offer handoff slice, the discovery and calendar
-slice, the built-in public-domain player, and the Jellyfin connection and
-library browsing slice on `master`. Home, Browse, Search, Calendar, Detail, My
-List, History, Jellyfin and Settings call the typed commands in
-`src/lib/api.ts`. Browse has real filters and paging, Continue has one card per
-title and Calendar groups TMDB air dates by local day. A user can add a
-Jellyfin server, authenticate, browse its libraries and items, and open a
-Jellyfin item detail with a disabled Play note. The access token stays in
-Windows Credential Manager and never enters a URL, SQLite, the page store or a
-log. The demo catalogue remains the fallback in the browser preview and
-whenever no TMDB key is stored. Paid offers open a validated browser link; no
-paid service is played or embedded in Marquee. The first in-app player streams
-Night of the Living Dead (1968) from the Internet Archive under its
-public-domain mark. HTML5 video handles MP4; libmpv remains the next
-advanced-format step.
+slice, the built-in public-domain player, and the Jellyfin connection, library
+browsing, playback, authenticated images and progress slice on `master`. Home,
+Browse, Search, Calendar, Detail, My List, History, Jellyfin and Settings call
+the typed commands in `src/lib/api.ts`. Browse has real filters and paging,
+Continue has one card per title and Calendar groups TMDB air dates by local
+day. A user can add a Jellyfin server, authenticate, browse its libraries and
+items, press Play or Resume, watch a browser-compatible direct-play stream in
+the existing full-window player, and see progress on the server. Jellyfin
+images, streams and subtitles use an in-process loopback proxy. The access token
+stays in Windows Credential Manager and never enters a URL, SQLite, the page
+store or a log. A file that needs transcoding shows a clear panel and an Open in
+Jellyfin button. The demo catalogue remains the fallback in the browser preview
+and whenever no TMDB key is stored. Paid offers open a validated browser link;
+no paid service is played or embedded in Marquee. The first in-app player
+streams Night of the Living Dead (1968) from the Internet Archive under its
+public-domain mark. HTML5 video handles direct-play MP4 and WebM; libmpv remains
+the next advanced-format step.
 
 ## Verified
 
@@ -24,7 +27,7 @@ advanced-format step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 92 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 106 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
   My List, History, Jellyfin and Settings render from the demo catalogue with
   0 console errors
@@ -34,8 +37,20 @@ advanced-format step.
   Setup needed from the same state
 - Browser preview: the Jellyfin library grid, shows library, Home From Jellyfin
   rail, Browse Jellyfin source filter and item detail render with 0 console
-  errors; the detail Play button is disabled and reads "Playback arrives with
-  the Jellyfin player"
+  errors; the detail Play button is enabled
+- Browser preview: the Jellyfin detail Play state, the
+  JELLYFIN_TRANSCODE_REQUIRED "This file needs transcoding" panel with Open in
+  Jellyfin, and the Jellyfin player branch with a labelled preview sample render
+  at 1440 by 900 with 0 console errors and capture
+  `jellyfin-play-1440x900.png`, `jellyfin-transcode-1440x900.png` and
+  `jellyfin-player-1440x900.png`
+- Proxy tests: token header injection, wrong path token, POST, foreign Host,
+  path escape, non-media path, Range forwarding with 206 headers, image
+  Content-Type and a cross-origin redirect rejection
+- Playback tests: direct-play selection for MP4/H.264/AAC and WebM/VP9/Opus,
+  HEVC/VP8/AC3/MKV rejection, the transcode error and web link, proxied stream,
+  poster and subtitle URLs, resume selection and the progress body for playing,
+  progress and stopped
 - Browser preview: the CC-BY sample plays and pauses, seeks with the keyboard
   and scrub, resumes at the saved position with the resume chip, mutes, enters
   and exits fullscreen, returns to the title with Escape, and shows explicit
@@ -94,6 +109,9 @@ Reference screenshots live in `docs/screenshots/`:
 - `jellyfin-setup-1440x900.png`
 - `jellyfin-detail-1440x900.png`
 - `jellyfin-detail-setup-1440x900.png`
+- `jellyfin-play-1440x900.png`
+- `jellyfin-transcode-1440x900.png`
+- `jellyfin-player-1440x900.png`
 - `home-jellyfin-rail-1440x900.png`
 - `browse-jellyfin-1440x900.png`
 - `settings-jellyfin-1440x900.png`
@@ -225,8 +243,8 @@ Reference screenshots live in `docs/screenshots/`:
 - Where to watch groups offers into Included, Free, Rent and Buy. Each tile is a
   button with the provider mark, offer type, price or quality only when the
   source supplies one, and an external-link mark. A provider without a usable
-  link is disabled with an honest note; Jellyfin and Plex say playback arrives
-  with the media server client.
+  link is disabled with an honest note. Jellyfin points to the item in your
+  library; Plex still says playback arrives with its client.
 - The primary action is "Continue on [provider] · [time] left" when progress
   exists, otherwise "Search on [provider]", "Open on [provider]" or
   "Open JustWatch". With no usable offer it says "Where to watch" and scrolls to
@@ -304,12 +322,36 @@ Reference screenshots live in `docs/screenshots/`:
   library state. Browse adds a Jellyfin service filter with a library grid and
   the same empty and error states. Both reuse PosterCard and the Ember tokens.
 - `/jellyfin/:serverId/:itemId` shows the Jellyfin poster, backdrop, overview,
-  facts and the series episode list by season. Play is disabled with the
-  visible note "Playback arrives with the Jellyfin player". No stream URL is
-  returned and no fake player is mounted.
+  facts and the series episode list by season. The header Play button is enabled
+  for a movie and for the next series episode, and reads Resume when the item
+  has partial progress. Every episode row has its own Play control.
+- `media_playback_plan` reads `PlaybackInfo` and accepts a direct-play source
+  when the container is MP4, M4V or WebM, the video is H.264 or VP9 and the
+  audio is AAC or Opus. It returns a loopback proxy stream, a proxied poster,
+  proxied WebVTT subtitle tracks, the play session id, item id, server id and
+  resume position. The stream URL is built from the chosen item and media source
+  and carries no Jellyfin token or `api_key`.
+- A source outside that matrix returns `JELLYFIN_TRANSCODE_REQUIRED` with a
+  readable message and a token-free Jellyfin web item link. The full-window
+  player shows "This file needs transcoding" and an Open in Jellyfin button.
+- The player branch uses the same Ember controls, keyboard map, buffering,
+  error, resume and ended states as the built-in player. It reports playing,
+  progress every 10 seconds, pause and stop to `Sessions/Playing`,
+  `Sessions/Playing/Progress` and `Sessions/Playing/Stopped`, and saves the same
+  position to `media_playback` before the network call.
+- The loopback proxy binds `127.0.0.1` on a random port with a random path
+  token, forwards only GET and HEAD to the stored server origin, injects
+  `X-Emby-Token`, preserves Range and 206 headers, caps concurrent requests and
+  body size, rejects a foreign Host, path escape and cross-origin redirect, and
+  stops on server removal and app exit.
+- Jellyfin poster, backdrop and episode still URLs returned by
+  `media_server_browse` are proxy URLs. A failed image keeps the designed
+  artwork fallback.
 - The browser preview keeps a sample Jellyfin server and library, plus Setup
-  needed and Empty library states from the Settings panel. Every Jellyfin screen
-  carries a Preview data notice.
+  needed and Empty library states from the Settings panel. A Jellyfin Play in
+  the preview opens a clearly labelled `Jellyfin preview sample` clip, and the
+  Interstellar sample shows the transcode panel. Every Jellyfin screen carries
+  a Preview data notice.
 
 ### Tracking
 
@@ -375,18 +417,27 @@ Reference screenshots live in `docs/screenshots/`:
   sample hosts and `img-src` to http and https artwork for Jellyfin posters and
   the existing TMDB and Internet Archive images.
 - Jellyfin client with `System/Info/Public`, `Users/AuthenticateByName`,
-  `Users/Me`, library views, item detail, children, search, 15 second request
-  timeout, 5 second connect timeout and image URL construction. API requests
-  use `X-Emby-Token`; no request or image URL carries a token. Typed mapping
-  covers movie, series, season, episode, view and folder, runtime ticks,
-  parent and series ids, season and episode numbers, and played percentage.
+  `Users/Me`, library views, item detail, children, search, `PlaybackInfo`,
+  playback reports and image URL construction. API requests use `X-Emby-Token`;
+  no request or image URL carries a token. Typed mapping covers movie, series,
+  season, episode, view and folder, runtime ticks, parent and series ids, season
+  and episode numbers, played percentage, playback position ticks and media
+  streams.
 - Jellyfin server and item store. Server ids and item ids are TEXT. Removing a
   server cascades to its items and deletes its keyring token. A 30 second
   in-memory page cache keeps library clicks fast without hiding a network
   failure as live data.
+- Loopback media proxy in `src-tauri/src/proxy.rs`: one session per server,
+  random path token, loopback bind, GET and HEAD only, exact-origin forwarding,
+  token header injection, same-origin redirect limit, request and body caps,
+  Range and 206 preservation, graceful shutdown and no token logging.
+- Jellyfin direct-play plan and transcode error in the Jellyfin service, with a
+  90 percent played flag and a local `media_playback` row for resume across
+  restarts.
 - Local mock Jellyfin HTTP server for offline tests: auth success and failure,
   public info, views, items, runtime mapping, cache hits, image URLs, private
-  host policy, and token redaction on requests and errors.
+  host policy, PlaybackInfo, raw image and MP4 bytes with Range replies, and
+  token redaction on requests and errors.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional
@@ -405,18 +456,16 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Image cache. Posters and provider logos load from the TMDB CDN under the
   current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
-- Jellyfin playback, stream URLs, the authenticated image proxy and live
-  progress writes. The Jellyfin browser slice returns metadata and image URLs
-  only, and the detail Play button stays disabled. Plex has no client yet.
-  Jellyfin/Plex provider tiles stay disabled until playback lands. No paid
-  service is played or embedded.
+- Jellyfin transcoding, HLS and subtitle burn-in. A file outside the direct-play
+  matrix opens in Jellyfin. Plex has no client yet and its provider tile stays
+  disabled. No paid service is played or embedded.
 - HLS playback and hls.js. The plan type and UI branch are typed, but no HLS
   source ships. MP4 is the first target.
 - Built-in subtitle tracks. The plan and player menu support them, but the
   public-domain film and both samples currently ship none.
-- Live `playback_state` resume is wired for a future live playable title. The
-  only playable title today is the built-in archive film, which uses the local
-  demo path and does not write live tables.
+- Live Jellyfin resume is wired through `media_playback` and reports to the
+  server. The built-in archive film still uses local storage and does not write
+  a synthetic live row.
 - Audio track selection, quality selection, autoplay next, skip intro and
   chapter thumbnails.
 - Exact provider title deep links. Marquee uses a verified provider search or
@@ -427,9 +476,9 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
-- Jellyfin image authentication. Poster and backdrop URLs are built without a
-  token, so a server that requires auth for images falls back to the designed
-  title artwork. The authenticated image proxy and cache are later.
+- The Rust disk image cache, WebP resize, blurhash and asset protocol. Jellyfin
+  images load through the proxy but are not cached on disk yet. A proxy failure
+  falls back to the designed title artwork.
 - Jellyfin series detail loads one page of up to 100 episodes for the item.
   Long series need season paging with the player slice.
 - Content ratings. `certification` is empty until release-date or content-rating
@@ -445,16 +494,15 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Verify the Jellyfin connection and library browsing against a real server,
-   including a LAN grant, auth failure, views, movies, series, episodes and the
-   item detail route. Capture the live states.
-2. Add Jellyfin playback: the stream plan, token-bearing request path through
-   the loopback proxy, resume and progress writes. Keep the disabled Play note
-   until the proxy is safe.
-3. Add the authenticated Jellyfin image path and the Rust image cache, then use
-   live posters, backdrops and episode stills end to end.
-4. Add the Plex client and the libmpv surface for advanced formats. Keep paid
+1. Verify connect, browse, Play, Resume, progress, proxied images and the
+   transcode panel against a real Jellyfin server, including a LAN grant, a
+   restart resume and a file that needs transcoding.
+2. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
+   resized, cached and available offline.
+3. Add the Plex client and the libmpv surface for advanced formats. Keep paid
    services on the handoff path.
+4. Add Jellyfin next-up and Continue integration from `media_playback`, then
+   season paging for long series.
 5. Add the extension host, Trakt and AniList sync, then stats, backup and the
    updater.
 

@@ -1,9 +1,9 @@
 # Parking lot
 
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
-built-in public-domain player, and Jellyfin connection and library browsing are
-on `master`. Jellyfin playback and Plex are not. No sessions or dev servers are
-running.
+built-in public-domain player, and Jellyfin connection, library browsing,
+direct-play playback, authenticated images and progress are on `master`. Plex
+and transcoding are not. No sessions or dev servers are running.
 
 ## Last verified state
 
@@ -55,8 +55,30 @@ running.
   state. Browse has a Jellyfin service filter with the same library grid. Both
   reuse PosterCard and the Ember tokens.
 - `/jellyfin/:serverId/:itemId` shows the Jellyfin poster, backdrop, overview,
-  facts and the series episode list. Play is disabled with "Playback arrives
-  with the Jellyfin player". No stream URL or fake player exists.
+  facts and the series episode list. Play and Resume are enabled for a movie and
+  for the next series episode, and every episode row has a Play control.
+- `media_playback_plan` prefers a direct-play source when the container is MP4,
+  M4V or WebM, the video is H.264 or VP9 and the audio is AAC or Opus. It builds
+  a loopback proxy stream URL, a proxied poster, proxied WebVTT subtitles, the
+  play session id, item id, server id and resume position. The Jellyfin token
+  and `api_key` never appear in the plan.
+- A file outside the direct-play matrix returns `JELLYFIN_TRANSCODE_REQUIRED`
+  with a token-free Jellyfin web link. The player shows "This file needs
+  transcoding" and an Open in Jellyfin button. No transcoded stream or fake
+  Play exists.
+- The loopback proxy binds `127.0.0.1` on a random port with a random path
+  token, forwards GET and HEAD to the stored origin only, injects
+  `X-Emby-Token`, preserves Range and 206, caps concurrency and body size,
+  rejects foreign hosts, path escapes and cross-origin redirects, and stops on
+  server removal and app exit.
+- `media_progress_set` saves position, duration and played state to
+  `media_playback`, then reports playing, progress and stopped to
+  `Sessions/Playing`, `Sessions/Playing/Progress` and
+  `Sessions/Playing/Stopped`. The player reports on start, every 10 seconds, on
+  pause, on stop, on end and when hidden. Resume survives a restart.
+- Jellyfin poster, backdrop and episode still URLs returned by
+  `media_server_browse` are proxy URLs. A failed image keeps the designed
+  artwork fallback.
 - The Jellyfin client covers `System/Info/Public`,
   `Users/AuthenticateByName`, `Users/Me`, views, item detail, children,
   search and image URLs. `X-Emby-Token` is the only token carrier; no request
@@ -84,15 +106,25 @@ running.
   `/#/watch/builtin%3Asintel-trailer`; the archive film loads at
   `/#/watch/builtin%3Anight-of-the-living-dead-1968`.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (92 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
-  a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the player
-  and Jellyfin with 0 console errors.
+  `cargo test` (106 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
+  and a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the
+  player and Jellyfin with 0 console errors.
+- Browser preview checked the Jellyfin Play enabled state, the
+  `JELLYFIN_TRANSCODE_REQUIRED` panel with Open in Jellyfin, and the player
+  branch with the labelled `Jellyfin preview sample`. Captures:
+  `jellyfin-play-1440x900.png`, `jellyfin-transcode-1440x900.png` and
+  `jellyfin-player-1440x900.png`.
+- Proxy and playback tests cover direct-play selection, HEVC/VP8/AC3/MKV
+  rejection, the transcode error and web link, token header injection, wrong
+  path token, foreign Host, path escape, non-media paths, Range forwarding with
+  206 headers, image Content-Type, cross-origin redirect rejection and the
+  playing, progress and stopped payloads. Every request log is checked for a
+  token in the URL.
 - Browser preview checked the Jellyfin setup panel, the private-network grant
   gating Connect, a preview Connect, the connected library, Shows, the empty
-  library, the item detail with a disabled Play note, the Home From Jellyfin
-  rail and the Browse Jellyfin filter. The setup and empty states and the
-  connected library each capture a 1440 by 900 screenshot under
-  `docs/screenshots/`.
+  library, the item detail with Play enabled, the Home From Jellyfin rail and
+  the Browse Jellyfin filter. The setup and empty states and the connected
+  library each capture a 1440 by 900 screenshot under `docs/screenshots/`.
 - Player checks: play and pause, Space and K, J and L, arrows, Shift arrows, M,
   F, Escape, scrub, resume after reload, unknown-plan error, blocked-media
   error, and the archive film frame at 2:05.
@@ -123,14 +155,14 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify the Jellyfin add, Test, Remove and library browse against a real
-   server: LAN grant, bad password, views, movies, series, episodes and the
-   item detail route.
-2. Add Jellyfin playback: the stream plan, the loopback proxy with the token in
-   a header, resume/progress writes and the player handoff. Keep the disabled
-   Play note until the proxy is safe.
-3. Add the authenticated Jellyfin image path and the Rust image cache, then use
-   live posters, backdrops and episode stills end to end.
+1. Verify connect, browse, Play, Resume, progress, proxied images and the
+   transcode panel against a real Jellyfin server: LAN grant, bad password,
+   views, movies, series, episodes, a restart resume and a file that needs
+   transcoding.
+2. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
+   resized, cached and available offline.
+3. Add Jellyfin next-up and Continue from `media_playback`, then season paging
+   for long series.
 4. Verify one live Browse filter set with paging, one live Continue row and one
    live Calendar week with a real TMDB key, including a region change.
 5. Add Plex and the libmpv surface, then the QuickJS extension host. Keep paid
@@ -146,17 +178,21 @@ otherwise.
   per request. Jellyfin and Plex calendar feeds are not wired.
 - Watched counts cover loaded seasons and known local marks, not every unloaded
   season.
-- No image cache, blurhash or asset protocol scope.
-- No Jellyfin playback, stream URL, loopback proxy, live Jellyfin progress
-  write, authenticated Jellyfin image proxy or Plex client. Jellyfin browsing
-  returns metadata and image URLs only. No libmpv, HLS source, hls.js or
-  extension host. The current player is HTML5 MP4 in the WebView.
+- No image cache, blurhash or asset protocol scope. See the Jellyfin image gap
+  below.
+- No Jellyfin transcoding, HLS, subtitle burn-in or Plex client. A file outside
+  the direct-play matrix opens in Jellyfin. No libmpv, hls.js or extension host.
+  The current player is HTML5 MP4 and WebM in the WebView.
+- No Rust disk image cache, WebP resize, blurhash or asset protocol. Jellyfin
+  images use the proxy but are fetched again on each view.
+- Jellyfin next-up and Continue do not read `media_playback` yet. Series detail
+  loads one page of up to 100 episodes.
 - No built-in subtitle tracks, audio track menu, quality menu, autoplay next,
   skip intro or chapter thumbnails.
 - The built-in archive film is not in the live SQLite library. Its progress is
-  local storage on this install; the live `playback_state` resume and
-  `progress_set` path is wired for the first playable live title but not yet
-  exercised end to end.
+  local storage on this install. Jellyfin resume uses `media_playback` and the
+  server, and its live progress path is wired but has not been exercised against
+  a real server in this environment.
 - No exact provider title deep links. The handoff uses verified provider search
   pages or the TMDB/JustWatch watch page; no affiliate parameters and no
   embedded remote pages.

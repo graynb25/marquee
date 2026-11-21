@@ -20,9 +20,10 @@ the demo payloads in `src/lib/data/demo.ts`.
   accepts a title id and opens only that source's verified item page.
 - A media server access token never crosses the bridge except inside a Rust
   request header. It is not returned by any command, not written to SQLite and
-  not put in an image URL or any other query string. Image URLs are built from
-  the stored server origin and are unauthenticated; the authenticated image
-  proxy is a later slice.
+  not put in an image URL or any other query string. Jellyfin images, streams
+  and subtitles travel through a loopback proxy with a separate random path
+  token. The Jellyfin token stays in Rust and is added as `X-Emby-Token` on the
+  upstream request.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -61,6 +62,9 @@ the demo payloads in `src/lib/data/demo.ts`.
 | `media_server_test` | `{ serverId: string }` | `MediaServerHealth` |
 | `media_server_remove` | `{ serverId: string }` | `void` |
 | `media_server_browse` | `{ input: MediaServerBrowseInput }` | `MediaItemPage` |
+| `media_playback_plan` | `{ serverId: string; itemId: string }` | `PlaybackPlan` |
+| `media_progress_set` | `{ input: MediaProgressInput }` | `MediaProgressResult` |
+| `media_playback_open` | `{ serverId: string; itemId: string }` | `PlaybackSourceLink` |
 
 `catalog_home` and `catalog_search` return `NO_TMDB_KEY` when no key is stored.
 The TypeScript wrapper turns that into the demo payload described in section 8.
@@ -408,11 +412,14 @@ so a later slice can browse offline. The parent item from a detail request is
 cached with its children. `hasNext` is derived from the server total.
 
 Poster and backdrop URLs use `/Items/{itemId}/Images/Primary` and
-`/Items/{itemId}/Images/Backdrop/0` with display-size and quality parameters
-only. The token travels in `X-Emby-Token` on API requests and is never a query
-parameter. The Tauri CSP allows `http` and `https` images so a LAN server can
-render artwork; the authenticated image proxy is still absent, so a server that
-requires auth for images falls back to the designed title artwork.
+`/Items/{itemId}/Images/Backdrop/0` with display-size and quality parameters.
+The client builds and stores the direct server URL, then `media_server_browse`
+returns a loopback proxy URL for every image after the page is persisted. The
+proxy URL has the form `http://127.0.0.1:<port>/<session-token>/Items/...` and
+contains no Jellyfin token. The proxy adds `X-Emby-Token` upstream. If the proxy
+cannot start, the direct URL is left in place and the designed artwork fallback
+still applies. The Tauri CSP allows `http://127.0.0.1:*` for media and `http`
+and `https` images.
 
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
@@ -507,9 +514,12 @@ shows a readable notice when the tab is blocked or the opener fails.
 
 ## 6. Playback
 
-`player_source` is the only path from a title id to a playable plan. It returns
-one of the compiled-in records in `src-tauri/src/player.rs`; the WebView cannot
-supply a URL, headers or a source id of its own.
+`player_source` is the only path from a built-in title id to a plan, and
+`media_playback_plan` is the only path from a Jellyfin item to a plan. The
+frontend wrapper routes a `jellyfin:<serverId>:<itemId>` id to the Jellyfin
+command and every other id to the compiled-in records in
+`src-tauri/src/player.rs`. The WebView cannot supply a URL, headers or a source
+id of its own.
 
 ```ts
 type PlaybackKind = "mp4" | "hls";
@@ -529,23 +539,106 @@ type PlaybackPlan = {
   titleId: string;
   title: string;
   year: number;
-  url: string;              // validated https media URL
+  url: string;              // validated https URL, or a loopback proxy URL for Jellyfin
   kind: PlaybackKind;
   durationSec: number;
-  poster: string;           // validated https image URL, or ""
+  poster: string;           // validated https image URL, a proxy URL, or ""
   subtitles: PlaybackSubtitle[];
   headers: PlaybackHeader[]; // empty for the current built-in sources
   licenseLabel: string;
   licenseUrl: string;
   sourcePage: string;
   sourceName: string;
+  playSessionId?: string;    // Jellyfin only
+  itemId?: string;           // Jellyfin only
+  serverId?: string;         // Jellyfin only
+  resumePositionSec?: number; // Jellyfin only
 };
 
 type PlaybackSourceLink = {
   url: string;
   displayHost: string;
 };
+
+type MediaProgressInput = {
+  serverId: string;
+  itemId: string;
+  event: "playing" | "progress" | "stopped";
+  positionSec: number;
+  durationSec: number;
+  paused?: boolean;
+  playSessionId?: string | null;
+  played?: boolean;
+  mediaSourceId?: string | null;
+};
+
+type MediaProgressResult = {
+  serverId: string;
+  itemId: string;
+  positionSec: number;
+  durationSec: number;
+  played: boolean;
+  reported: boolean;
+  message?: string;
+};
 ```
+
+### 6.1 Jellyfin direct play
+
+`media_playback_plan` loads the item and `Items/{itemId}/PlaybackInfo` with the
+stored keyring token. It accepts a media source only when the container is
+`mp4`, `m4v` or `webm`, the video codec is H.264 or VP9, and the audio codec is
+AAC or Opus (or absent). A compatible source returns a `PlaybackPlan` with:
+
+- `url`: `http://127.0.0.1:<port>/<session-token>/Videos/{itemId}/stream.<container>?static=true&mediaSourceId=<sourceId>`
+- `kind: "mp4"`, the source duration, title, year and proxied poster
+- subtitle tracks as proxied WebVTT URLs when Jellyfin supplies text streams
+- `serverId`, `itemId`, `playSessionId` and `resumePositionSec`
+
+The stream URL is built in Rust from the item id and media source id. It never
+copies a server `DirectStreamUrl` and never carries `api_key` or the Jellyfin
+token. Resume uses the newer of the local `media_playback` row and the item's
+`UserData.PlaybackPositionTicks`, ignoring a position at or past 95 percent.
+
+If no source is browser-compatible, the command returns
+`JELLYFIN_TRANSCODE_REQUIRED` with a readable message and `externalUrl` set to
+the item page on the Jellyfin web app, for example
+`http://host:8096/web/#/details?id=<itemId>`. The player shows "This file needs
+transcoding" and an "Open in Jellyfin" button. `media_playback_open` validates
+the stored server and opens that link in the default browser. No transcoded
+stream, HLS manifest or token is returned.
+
+### 6.2 Loopback proxy
+
+Each server gets one in-process HTTP server bound to `127.0.0.1` on a random
+port, with a random 32-byte path token. It forwards only `GET` and `HEAD` to the
+exact stored Jellyfin origin and only for `Items/`, `Videos/` and `Audio/`
+paths. It rejects another `Host`, encoded or literal `..`, other schemes or
+ports, media paths outside those prefixes, more than eight concurrent requests
+and responses over 32 MiB for images or 512 MiB for streams. The Jellyfin token
+is read in Rust and sent only as `X-Emby-Token`; the WebView cannot supply an
+auth header. Range, If-Range, status 206, Content-Type, Content-Length,
+Content-Range and Accept-Ranges are preserved. Up to three same-origin
+redirects are followed and any redirect outside the server origin is rejected.
+
+The proxy writes no token or full URL to a log. Sessions stop on server removal
+and on app exit.
+
+### 6.3 Jellyfin progress
+
+`media_progress_set` saves the position, duration and played flag to
+`media_playback` first, then reports to Jellyfin:
+
+| Event | Endpoint | Notes |
+|---|---|---|
+| `playing` | `POST Sessions/Playing` | ItemId, MediaSourceId, PlaySessionId, PositionTicks, IsPaused false |
+| `progress` | `POST Sessions/Playing/Progress` | Same body; `IsPaused` follows the pause state |
+| `stopped` | `POST Sessions/Playing/Stopped` | Final position; a 90 percent position records played locally |
+
+The player reports on start, every 10 seconds, on pause, on stop, on end and
+when the window is hidden. A failed report does not stop playback; the local row
+is already saved and the result has `reported: false`. Only a connected
+Jellyfin server can reach this command. No paid service reports progress.
 
 Built-in sources:
 
@@ -559,8 +652,9 @@ Validation rejects any plan that is not built in, is not `https`, carries
 userinfo, points at localhost or a private address, uses a non-default port,
 leaves the media host allowlist (`archive.org`, `media.w3.org`,
 `interactive-examples.mdn.mozilla.net`) or names a paid service. Failures return
-`PLAYBACK_REJECTED`. The CSP adds `media-src` for the same hosts and
-`img-src` for Internet Archive artwork; no remote page is rendered or embedded.
+`PLAYBACK_REJECTED`. The CSP adds `media-src` for the same hosts, a loopback
+`http://127.0.0.1:*` origin for Jellyfin, and `img-src` for Internet Archive and
+Jellyfin artwork; no remote page is rendered or embedded.
 
 Playback progress reuses `progress_set` and `history_list`. The player writes
 every 10 seconds while playing, on pause, on end and when the window is hidden.
@@ -570,9 +664,12 @@ title. The public-domain title is a built-in local record: when it is not in the
 live database, the player and the detail screen use local storage and never
 write a synthetic title, library row or playback row into live tables.
 
-The first implementation is HTML5 `<video>` in the WebView for MP4. HLS is typed
-but no HLS source ships yet; `hls.js` is not bundled. libmpv remains the next
-advanced-format step for MKV, HDR, richer subtitles and DASH, per D-10.
+The first implementation is HTML5 `<video>` in the WebView for direct-play MP4
+and WebM. HLS is typed but no HLS source ships yet; `hls.js` is not bundled.
+Jellyfin files outside the direct-play matrix return
+`JELLYFIN_TRANSCODE_REQUIRED` and open in Jellyfin rather than faking playback.
+libmpv remains the next advanced-format step for MKV, HDR, richer subtitles and
+DASH, per D-10.
 
 ## 7. Cache
 
@@ -629,6 +726,10 @@ Codes implemented by this slice:
 | `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
 | `OPENER_ERROR` | The default browser could not be opened |
 | `PLAYBACK_REJECTED` | The title has no built-in legal source, or the source URL failed the playback allowlist |
+| `MEDIA_PLAYBACK_REJECTED` | The Jellyfin item, event or media path is not valid |
+| `MEDIA_PLAYBACK_FAILED` | Jellyfin returned an incomplete item or media source |
+| `MEDIA_PLAYBACK_PROXY` | The loopback proxy could not start or is unavailable |
+| `JELLYFIN_TRANSCODE_REQUIRED` | No browser-compatible direct-play source; `externalUrl` points at the Jellyfin web item page |
 | `MEDIA_SERVER_UNREACHABLE` | The Jellyfin server could not be reached, timed out or returned a server error |
 | `MEDIA_SERVER_AUTH` | Jellyfin rejected the sign-in or the stored token is missing or belongs to another account |
 | `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid Jellyfin |
@@ -653,7 +754,10 @@ There are two demo paths:
    can switch between a sample library, an empty library and the setup state;
    every Jellyfin screen carries a Preview data notice. The player uses the same
    built-in source table in `src/lib/player/sources.ts`, so the CC-BY sample and
-   the archive film both play without a Tauri bridge.
+   the archive film both play without a Tauri bridge. A Jellyfin item in the
+   preview returns a labelled `Jellyfin preview sample` plan that plays the
+   CC-BY sample, and one sample item returns the transcode error so the
+   incompatible-file panel can be checked. No preview progress reaches a server.
 2. **Tauri without a key.** The Rust commands for `catalog_home`,
    `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
    `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
@@ -731,6 +835,9 @@ and no session-only silent fallback.
   `runtime_sec`, `parent_id`, `series_id`, `season_number`, `episode_number`,
   `played_percent` and `last_synced_at`, unique per `(server_id, item_id)`.
   Deleting a server cascades to its items. No stream URL is stored.
+- `media_playback` stores the last `position_sec`, `duration_sec`, `played`
+  flag, optional `play_session_id` and `updated_at` per `(server_id, item_id)`.
+  It holds no token and no stream URL, and a server delete cascades to it.
 
 ## 12. Tests
 
@@ -747,7 +854,13 @@ the plan and media error states.
 Jellyfin tests run against a local mock HTTP server on a loopback port. They
 cover sign-in success, sign-in failure, public info, views, item and episode
 mapping, runtime ticks, image URL construction, redirect rejection,
-private-host denial and grant, cache hits, and token redaction. Every request
+private-host denial and grant, cache hits, and token redaction. Playback tests
+cover direct-play selection for MP4/H.264/AAC and WebM/VP9/Opus, rejection of
+HEVC, VP8, AC3 and MKV, the transcode error with a token-free web link, proxied
+stream and subtitle URLs, and the progress body for playing, progress and
+stopped. Proxy tests cover a wrong path token, POST rejection, a foreign Host,
+path escapes, non-media paths, Range forwarding with 206 headers, image
+Content-Type, token header injection and a cross-origin redirect. Every request
 record is checked so no token or `api_key` appears in a path or query. No real
 server is needed.
 
