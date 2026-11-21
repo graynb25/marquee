@@ -57,3 +57,43 @@ export function kindLabel(kind: MediaKind): string {
 export function pluralize(value: number, singular: string, plural: string): string {
   return value === 1 ? singular : plural;
 }
+
+export function formatHistoryWhen(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Unknown time";
+  const date = new Date(seconds * 1000);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const dayDiff = Math.round(
+    (startOfToday.getTime() - startOfDate.getTime()) / 86_400_000,
+  );
+  const time = new Intl.DateTimeFormat("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+  if (dayDiff === 0) return `Today, ${time}`;
+  if (dayDiff === 1) return "Yesterday";
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+  }).format(date);
+}
+
+export function formatHistoryDetail(
+  episode: { season: number; number: number; name: string } | null,
+  completed: boolean,
+  positionSec: number,
+  durationSec: number,
+): string {
+  if (episode) {
+    const code = formatEpisodeCode(episode.season, episode.number);
+    return `${code} ${episode.name} ${completed ? "watched" : "paused"}`;
+  }
+  if (completed) return "Watched";
+  if (durationSec > 0) {
+    const position = Math.round(positionSec / 60);
+    const total = Math.round(durationSec / 60);
+    return `Paused at ${position} of ${total} min`;
+  }
+  return "Viewed";
+}

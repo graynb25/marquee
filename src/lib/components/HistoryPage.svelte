@@ -1,19 +1,70 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { titleById } from "../data/demo";
   import { thumbUrl } from "../data/tmdb";
+  import { formatHistoryDetail, formatHistoryWhen } from "../format";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import type { Title } from "../types";
   import Artwork from "./Artwork.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import PageEmpty from "./PageEmpty.svelte";
 
-  const entries = $derived(
-    app.history.flatMap((entry) => {
-      const title = titleById(entry.titleId);
-      return title ? [{ entry, title }] : [];
-    }),
+  interface HistoryRow {
+    id: string;
+    title: Title;
+    detail: string;
+    when: string;
+  }
+
+  let clearing = $state(false);
+
+  onMount(() => {
+    void app.refreshHistory();
+  });
+
+  const rows = $derived.by((): HistoryRow[] => {
+    if (app.demo) {
+      return app.history.flatMap((entry) => {
+        const title = titleById(entry.titleId);
+        return title
+          ? [
+              {
+                id: entry.id,
+                title,
+                detail: entry.detail,
+                when: entry.when,
+              },
+            ]
+          : [];
+      });
+    }
+    return app.historyEntries.flatMap((entry) => [
+      {
+        id: entry.id,
+        title: entry.title,
+        detail: formatHistoryDetail(
+          entry.episode,
+          entry.completed,
+          entry.positionSec,
+          entry.durationSec,
+        ),
+        when: formatHistoryWhen(entry.watchedAt),
+      },
+    ]);
+  });
+  const loading = $derived(
+    !app.demo && (app.historyState === "loading" || app.historyState === "idle"),
   );
+  const failed = $derived(!app.demo && app.historyState === "error");
+
+  async function clearHistory(): Promise<void> {
+    clearing = true;
+    await app.clearHistory();
+    clearing = false;
+  }
 </script>
 
 <div class="page">
@@ -21,49 +72,73 @@
     <div>
       <p class="eyebrow">Library</p>
       <h1 class="page-title">History</h1>
-      <p class="subtitle">Recent activity from the demo catalogue.</p>
+      <p class="subtitle">
+        {app.demo
+          ? "Recent activity from the demo catalogue."
+          : "Recent activity saved on this device."}
+      </p>
     </div>
-    {#if entries.length > 0}
-      <button class="button-line" onclick={() => app.clearHistory()}>
+    {#if rows.length > 0 && !loading}
+      <button class="button-line" onclick={() => void clearHistory()} disabled={clearing}>
         <Icon name="trash" size={15} />
-        Clear history
+        {clearing ? "Clearing..." : "Clear history"}
       </button>
     {/if}
   </header>
 
-  {#if entries.length === 0}
+  {#if failed}
+    <DataNotice
+      title="History could not load"
+      body={app.historyError}
+      actionLabel="Try again"
+      onAction={() => void app.refreshHistory(true)}
+    />
+  {/if}
+
+  {#if loading}
+    <p class="sr-only" role="status">Loading history</p>
+    <div class="history-skeleton" aria-hidden="true">
+      <span></span>
+      <span></span>
+      <span></span>
+    </div>
+  {:else if rows.length === 0 && !failed}
     <PageEmpty
       icon="clock"
       title="History is clear"
-      body="Resume or mark something watched and it will show up here. This demo keeps history in memory only."
+      body={app.demo
+        ? "Resume or mark something watched and it will show up here. This demo keeps history in memory only."
+        : "Resume or mark something watched and it will show up here. History stays on this device."}
       primaryLabel="Browse Home"
       onPrimary={() => router.navigate("/home")}
     />
-  {:else}
+  {:else if rows.length > 0}
     <div class="history-list">
-      {#each entries as { entry, title } (entry.id)}
-        <a class="history-row" href={`#/detail/${title.id}`}>
+      {#each rows as row (row.id)}
+        <a class="history-row" href={`#/detail/${encodeURIComponent(row.title.id)}`}>
           <span class="thumb">
             <Artwork
-              src={title.backdropPath ? thumbUrl(title.backdropPath) : ""}
+              src={row.title.backdropPath ? thumbUrl(row.title.backdropPath) : ""}
               alt=""
-              title={title.title}
-              accent={title.accent}
+              title={row.title.title}
+              accent={row.title.accent}
               objectPosition="center 38%"
             />
           </span>
           <span class="copy">
-            <span class="name">{title.title}</span>
-            <span class="detail">{entry.detail}</span>
+            <span class="name">{row.title.title}</span>
+            <span class="detail">{row.detail}</span>
           </span>
-          <span class="kind">{title.kind === "film" ? "Film" : title.kind === "series" ? "Series" : "Anime"}</span>
-          <span class="when num">{entry.when}</span>
+          <span class="kind">{row.title.kind === "film" ? "Film" : row.title.kind === "series" ? "Series" : "Anime"}</span>
+          <span class="when num">{row.when}</span>
           <span class="arrow"><Icon name="arrow-right" size={16} /></span>
         </a>
       {/each}
     </div>
     <p class="note">
-      History is manual in this demo. Jellyfin and Plex sync arrives with the source clients.
+      {app.demo
+        ? "History is manual in this demo. Jellyfin and Plex sync arrives with the source clients."
+        : "History is stored on this device. Jellyfin and Plex sync arrives with the source clients."}
     </p>
   {/if}
 
@@ -90,6 +165,7 @@
     flex-direction: column;
     gap: 2px;
     max-width: 980px;
+    margin-top: 16px;
   }
 
   .history-row {
@@ -170,6 +246,22 @@
     margin-top: 22px;
     color: var(--muted);
     font-size: 13px;
+  }
+
+  .history-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 980px;
+    margin-top: 16px;
+  }
+
+  .history-skeleton span {
+    display: block;
+    height: 86px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
   }
 
   @media (max-width: 1180px) {

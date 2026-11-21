@@ -1,17 +1,35 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { titleById } from "../data/demo";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import type { CatalogueTitle } from "../api";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import PageEmpty from "./PageEmpty.svelte";
   import PosterCard from "./PosterCard.svelte";
+  import SkeletonRail from "./SkeletonRail.svelte";
 
-  const items = $derived(
+  onMount(() => {
+    void app.refreshLibrary();
+  });
+
+  const demoItems = $derived(
     app.myList.flatMap((id) => {
       const title = titleById(id);
       return title ? [title] : [];
     }),
   );
+  const liveItems = $derived(
+    app.libraryEntries.flatMap((entry): CatalogueTitle[] =>
+      entry.title ? [entry.title] : [],
+    ),
+  );
+  const items = $derived(app.demo ? demoItems : liveItems);
+  const loading = $derived(
+    !app.demo && (app.libraryState === "loading" || app.libraryState === "idle"),
+  );
+  const failed = $derived(!app.demo && app.libraryState === "error");
 </script>
 
 <div class="page">
@@ -20,16 +38,31 @@
       <p class="eyebrow">Library</p>
       <h1 class="page-title">My List</h1>
       <p class="subtitle">
-        Saved for later. {items.length} {items.length === 1 ? "title" : "titles"} in this demo list.
+        Saved for later. {items.length} {items.length === 1 ? "title" : "titles"}
+        {app.demo ? "in this demo list." : "on this device."}
       </p>
     </div>
   </header>
 
-  {#if items.length === 0}
+  {#if failed}
+    <DataNotice
+      title="My List could not load"
+      body={app.libraryError}
+      actionLabel="Try again"
+      onAction={() => void app.refreshLibrary(true)}
+    />
+  {/if}
+
+  {#if loading}
+    <p class="sr-only" role="status">Loading My List</p>
+    <div class="skeleton-wrap"><SkeletonRail variant="poster" count={6} /></div>
+  {:else if items.length === 0 && !failed}
     <PageEmpty
       icon="bookmark"
       title="Your list is empty"
-      body="Add films or series from Home with the My List pill. The list and its order stay in memory for this demo."
+      body={app.demo
+        ? "Add films or series from Home with the My List pill. The list stays in memory for this demo."
+        : "Add films or series from Home or Search with the My List pill. The list is saved on this device."}
       primaryLabel="Browse Home"
       onPrimary={() => router.navigate("/home")}
       secondaryLabel="Open search"
@@ -37,7 +70,7 @@
         app.paletteOpen = true;
       }}
     />
-  {:else}
+  {:else if items.length > 0}
     <div class="shelf">
       {#each items as title (title.id)}
         <PosterCard {title} />
@@ -71,6 +104,11 @@
     flex-wrap: wrap;
     gap: 26px 16px;
     align-items: flex-start;
+    margin-top: 20px;
+  }
+
+  .skeleton-wrap {
+    margin-top: 20px;
   }
 
   .note {
