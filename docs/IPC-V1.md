@@ -1,0 +1,333 @@
+# Marquee IPC v1: data, catalog and settings
+
+Status: implemented in the vertical slice on `master`. This is the contract for
+the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. The UI still
+runs on `src/lib/data/demo.ts`; wiring components to these functions is the next
+step.
+
+## 1. Rules
+
+- Every command is async and returns `Result<T, AppError>`.
+- Field names are camelCase over IPC. Rust structs use snake_case internally.
+- External ids are TEXT on the boundary. Never parse a TMDB, IMDb, TVDB or
+  AniList id as a JSON number.
+- No raw paths, URLs, tokens or stack traces cross the bridge. The one URL that
+  is returned is the TMDB/JustWatch watch page stored as an offer fallback.
+- All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
+  query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
+- SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
+  `busy_timeout=5000`, `synchronous=NORMAL` and `temp_store=MEMORY`.
+
+## 2. Commands
+
+| Command | Arguments | Returns |
+|---|---|---|
+| `app_info` | none | `AppInfo` |
+| `bootstrap` | none | `Bootstrap` |
+| `settings_get` | none | `AppSettings` |
+| `settings_update` | `{ patch: SettingsPatch }` | `AppSettings` |
+| `tmdb_set_key` | `{ key: string }` | `TmdbKeyResult` |
+| `tmdb_test_key` | `{ key?: string \| null }` | `TmdbTestResult` |
+| `tmdb_clear_key` | none | `TmdbKeyResult` |
+| `catalog_home` | none | `HomePayload` |
+| `catalog_search` | `{ input: SearchInput }` | `SearchPage` |
+| `title_detail` | `{ input: { id: string } }` | `TitleDetail` |
+| `season_detail` | `{ input: { titleId: string; season: number } }` | `SeasonDetail` |
+| `providers_list` | none | `Provider[]` |
+| `library_list` | `{ input: LibraryListInput \| null }` | `LibraryEntry[]` |
+| `library_upsert` | `{ input: LibraryUpsertInput }` | `LibraryEntry` |
+| `library_remove` | `{ titleId: string }` | `void` |
+| `progress_set` | `{ input: ProgressSetInput }` | `ProgressSummary` |
+| `history_list` | `{ input: HistoryListInput \| null }` | `HistoryEntry[]` |
+| `history_clear` | none | `{ cleared: number }` |
+
+`catalog_home` and `catalog_search` return `NO_TMDB_KEY` when no key is stored.
+The TypeScript wrapper turns that into the demo payload described in section 8.
+
+## 3. Ids
+
+The frontend title id is a stable, prefixed TEXT id:
+
+```
+tmdb:movie:550
+tmdb:tv:1396
+episode:42
+title:42        internal fallback only
+```
+
+`title_detail` also accepts a bare TMDB id. Movie and TV ids can overlap, so a
+bare id is resolved through the local external id table and should be avoided
+when the kind is known. `progress_set` accepts `episodeId` as `episode:42` or
+`"42"`. `episodeId` omitted or `"0"` is the title-level row.
+
+## 4. Core types
+
+`TitleSummary` mirrors the current frontend `Title`, plus remote state:
+
+```ts
+type TitleSummary = {
+  id: string;                 // tmdb:movie:550
+  tmdbId: number;
+  kind: "film" | "series" | "anime";
+  title: string;
+  year: number;               // 0 when TMDB has no date
+  endYear?: number;
+  certification: string;      // empty until release dates are fetched
+  runtimeMin?: number;
+  seasonCount?: number;
+  episodeCount?: number;
+  avgEpisodeMin?: number;
+  status: string;
+  network: string;
+  creators: string[];
+  cast: string[];
+  genres: string[];
+  synopsis: string;
+  score: number;
+  votes: number;
+  posterPath: string;
+  backdropPath: string;
+  logoPath?: string;
+  accent: string;             // warm placeholder derived from the TMDB id
+  providers: string[];        // provider slugs, not display names
+  availability: { providerId: string; type: "stream" | "rent" | "buy" | "local" }[];
+  inLibrary: boolean;
+  progress?: ProgressSummary;
+};
+```
+
+`TitleDetail` is `TitleSummary` flattened plus:
+
+```ts
+type TitleDetail = TitleSummary & {
+  originalTitle: string | null;
+  tagline: string | null;
+  seasons: SeasonSummary[];   // summaries only; load episodes with season_detail
+  credits: Credit[];
+  videos: Video[];            // YouTube trailers, teasers and clips
+  externalIds: ExternalId[];  // tmdb, imdb, tvdb, wikidata
+  offers: Offer[];
+  recommendations: TitleSummary[];
+  library: LibraryEntry | null;
+  nextUp: NextUp | null;
+  stale: boolean;
+  lastCheckedAt: number | null;
+  demo: boolean;
+};
+```
+
+`ProgressSummary`:
+
+```ts
+type ProgressSummary = {
+  episodeId: string | null;
+  season: number | null;
+  episode: number | null;
+  positionSec: number;
+  durationSec: number;
+  percent: number;            // integer 0 to 100
+  updatedAt: number;
+};
+```
+
+`LibraryEntry` carries `titleId`, `status`, `rating`, `favorite`, `notes`,
+`addedAt`, `updatedAt`, `lastActivityAt`, optional `title` and optional
+`progress`. `library_list` fills `title`; the copy nested in `title_detail` does
+not repeat it.
+
+`HistoryEntry` carries `id`, `titleId`, `episodeId`, the title summary, an
+optional episode reference, `watchedAt`, `positionSec`, `durationSec`,
+`completed` and `origin`.
+
+`HomePayload`:
+
+```ts
+type HomePayload = {
+  sections: {
+    id: string;
+    title: string;            // "TMDB trending today", "TMDB top rated this week"
+    kind: "hero" | "continue" | "poster" | "wide" | "top10" | "service" | "list";
+    items: TitleSummary[];
+    stale: boolean;
+  }[];
+  region: string;
+  generatedAt: number;
+  stale: boolean;
+  demo: boolean;
+};
+```
+
+Current sections: `TMDB trending today`, `TMDB top rated this week`,
+`Popular movies`, `Popular series`. A section that cannot refresh without a
+cache row is omitted; the payload is marked stale if any section failed.
+
+`SearchPage` carries `query`, `page`, `totalPages`, `totalResults`, `items`,
+`localOnly`, `stale` and `demo`. Local title matches are merged first and remote
+TMDB results are appended by id. If the remote call fails and local matches
+exist, the local page is returned with `localOnly=true` and `stale=true`.
+
+`Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
+`language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
+`tmdbKeyKind`, `providers` and `sources`. `sources` contains `tmdbEnabled`,
+`subscribedProviders` and `localServers`.
+
+`AppSettings`:
+
+```ts
+type AppSettings = {
+  region: string;             // ISO 3166-1 alpha-2, default US
+  language: string;           // BCP-47, default en-US
+  theme: "dark";              // v1 rejects system and light
+  onboardingComplete: boolean;
+  subscribedProviders: string[];
+  localServers: string[];
+};
+```
+
+## 5. Providers and offers
+
+TMDB watch providers are normalized into five buckets: `flatrate`, `free`,
+`ads`, `rent`, `buy`. Unknown buckets are logged and ignored. The v1 offer does
+not invent a price, quality tag or per-service deep link. `price` and `quality`
+are `null`. `deepLink` is the TMDB/JustWatch watch page from the response, used
+as the fallback until a licensed feed or a verified registry entry exists.
+
+Each offer includes provider id (slug), TMDB provider id, name, `logoPath`,
+`displayPriority`, region, monetization, source, confidence, `observedAt` and
+`expiresAt`. The provider table is seeded with the 9 curated streaming services
+plus Jellyfin and Plex, and is extended when TMDB returns another provider.
+The current UI `ProviderId` union only covers curated services; `toCatalogueTitle`
+in `api.ts` filters unknown slugs out of the card fields while the full offers
+remain available.
+
+The provider logo field is a TMDB path, not a URL. The frontend builds the image
+URL with `providerLogoUrl` from `src/lib/data/tmdb.ts`.
+
+## 6. Cache
+
+`api_cache` stores the raw TMDB JSON keyed by path and query without any
+credential. TTLs:
+
+| Data | Fresh for | Stale fallback for |
+|---|---|---|
+| Trending and discover | 1 hour | 7 days |
+| Detail (credits, videos, external ids, recommendations, images) | 24 hours | 90 days |
+| Watch providers | 6 hours | 14 days |
+| Search | 10 minutes | 1 day |
+
+A fresh row is served without network. An expired row is revalidated with
+`If-None-Match` when an ETag exists; a `304` refreshes the timestamps. If the
+network fails, an expired row inside its stale window is returned with
+`stale=true`. A `429` returns `TMDB_429` with `retryAfterSec` and is never
+silently swallowed. Detail and providers are separate cache entries so a 24-hour
+detail row cannot hold availability beyond its 6-hour TTL.
+
+## 7. Errors
+
+Every failure is one envelope:
+
+```ts
+type AppError = {
+  code: AppErrorCode;
+  message: string;
+  diagnosticsId: string;      // mdiag_<hex>_<seq>
+  retryAfterSec?: number;
+};
+```
+
+Codes implemented by this slice:
+
+| Code | Meaning |
+|---|---|
+| `NETWORK_OFFLINE` | The request could not connect |
+| `NETWORK_TIMEOUT` | The 10 second request timeout expired |
+| `NETWORK_ERROR` | Another transport failure |
+| `TMDB_401` | TMDB rejected the key |
+| `TMDB_429` | Rate limited; read `retryAfterSec` |
+| `TMDB_ERROR` | Unexpected TMDB status or response shape |
+| `NO_TMDB_KEY` | No key is stored; demo fallback may be used |
+| `KEYRING_UNAVAILABLE` | Windows Credential Manager failed |
+| `DB_BUSY` | SQLite is locked |
+| `DB_CORRUPT` | SQLite could not be read |
+| `DB_ERROR` | Another local database failure |
+| `NOT_FOUND` | Missing title, season or row |
+| `VALIDATION` | Invalid input such as region, theme or progress |
+| `INTERNAL` | Local failure; correlation id is in the log |
+
+`message` is safe for the UI. Raw `reqwest` and `rusqlite` errors stay in Rust.
+`src/lib/api.ts` converts the envelope into `ApiCallError`, and unknown bridge
+failures become `INTERNAL` with `diagnosticsId: "ipc-unknown"`.
+
+## 8. Demo fallback
+
+There are two demo paths:
+
+1. **Browser preview.** `isTauri()` is false. `getAppInfo`, `bootstrap`, home,
+   search, detail, seasons, providers, library, history and settings return
+   values built from `src/lib/data/demo.ts`. Write commands are no-ops or return
+   the matching demo object. Setting or testing a key throws a clear validation
+   error because keys require the desktop process.
+2. **Tauri without a key.** The Rust commands for `catalog_home`,
+   `catalog_search`, `title_detail` and `season_detail` return `NO_TMDB_KEY`.
+   `src/lib/api.ts` catches exactly that code and returns the same demo payload
+   with `demo: true`. Local library, progress, history, settings and the seeded
+   provider list still work in Rust without a key.
+
+No fallback invents live data and no fallback hides the demo flag. A caller that
+needs to distinguish real and demo data reads `demo` from the payload or
+`demoMode` from `bootstrap`.
+
+## 9. TMDB key handling
+
+- Service: `app.marquee.desktop`. User: `tmdb`. Windows Credential Manager only.
+- v3 API keys are sent as the `api_key` query parameter. v4 read access tokens
+  are detected by a JWT-like `eyJ...` value with three dot-separated segments
+  and sent as `Authorization: Bearer`.
+- The key is read at startup, held in memory as a redacted `Credential`, and
+  never written to SQLite, the frontend store, diagnostics or logs.
+- `tmdb_set_key` validates the shape, writes the keyring and updates the live
+  client. If the keyring fails, the command returns `KEYRING_UNAVAILABLE` and
+  does not fall back to plaintext.
+- `tmdb_test_key` calls `/configuration` with the supplied or stored key and
+  never stores a supplied test key.
+- `tmdb_clear_key` deletes the keyring entry and clears the live client.
+- `app_info.demo` and `bootstrap.demoMode` are true whenever no usable key is
+  loaded.
+
+TMDB requests use `Marquee/<version>`, rustls, gzip and brotli, a 10 second
+request timeout, a 5 second connect timeout, JSON responses and a local
+40-burst / 20-per-second token bucket. The base URL is
+`https://api.themoviedb.org/3/`. `language` comes from settings. `region` is
+used for watch providers and stored offers. Attribution is required: TMDB and
+JustWatch notices stay in the Home/detail footers and Settings/About.
+
+## 10. Storage notes
+
+- `settings` stores one canonical JSON row under key `app`.
+- `external_ids` is the task's table name. It adds a `kind` column to the unique
+  key so TMDB movie and TV ids, which can overlap, never collide.
+- `title.external_ids.kind` is `movie` or `tv` for TMDB and empty for IMDb and
+  the other sources.
+- `seasons` and `episodes` are written from TV detail and lazy season fetches.
+  `title_detail` returns season summaries; `season_detail` loads episodes.
+- Completion defaults are 90 percent for movies and 80 percent for episodes, per
+  `PLAN.md` 2.2. Marking incomplete soft-deletes the latest matching history row.
+- `history_clear` soft-deletes all visible history rows and returns the count.
+- The migration runner records `schema_migrations`, mirrors the latest version in
+  `PRAGMA user_version` and `app_meta.schema_version`, and is idempotent.
+
+## 11. Tests
+
+Offline unit tests cover key type detection, credential redaction, TMDB URL and
+auth building, provider normalization from fixtures, cache keys, completion
+math and migration idempotence. No live key is needed.
+
+An ignored smoke test runs only when `TMDB_API_KEY` is set:
+
+```powershell
+cd src-tauri
+$env:TMDB_API_KEY = "..."
+cargo test tmdb_live_smoke -- --ignored
+```
+
+Do not commit the key.
