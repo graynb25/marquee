@@ -8,6 +8,7 @@
   import Home from "./Home.svelte";
   import MyListPage from "./MyListPage.svelte";
   import NotFound from "./NotFound.svelte";
+  import Player from "./Player.svelte";
   import SearchPage from "./SearchPage.svelte";
   import SettingsPage from "./SettingsPage.svelte";
 
@@ -36,6 +37,8 @@
   <SearchPage initialQuery={route.query} />
 {:else if route.name === "detail"}
   <Detail id={route.id} focusWatch={route.focus === "watch"} />
+{:else if route.name === "watch"}
+  <Player id={route.id} />
 {:else}
   <NotFound
     message="That screen is not on the reel."

@@ -22,6 +22,12 @@ import {
 } from "../api";
 import { catalogue } from "../data/catalogue.svelte";
 import { demoProfile, episodeKey, resumeSeeds } from "../data/demo";
+import {
+  clearPlaybackProgress,
+  savePlaybackProgress,
+  savedPlaybackEntries,
+} from "../player/progress";
+import { isBuiltinPlayableTitle } from "../player/sources";
 import type {
   Episode,
   HistoryEntry,
@@ -55,6 +61,13 @@ function progressFromSeeds(): Record<string, PlaybackProgress> {
     result[seed.titleId] = {
       positionMin: seed.positionMin,
       totalMin: seed.totalMin,
+    };
+  }
+  for (const saved of savedPlaybackEntries()) {
+    if (!isBuiltinPlayableTitle(saved.titleId) || saved.durationSec <= 0) continue;
+    result[saved.titleId] = {
+      positionMin: Math.round(saved.positionSec / 60),
+      totalMin: Math.round(saved.durationSec / 60),
     };
   }
   return result;
@@ -230,7 +243,7 @@ class AppStore {
       this.announce(`${title.title} added to My List`);
     }
 
-    if (this.demo) return;
+    if (this.demo || isBuiltinPlayableTitle(title.id)) return;
 
     try {
       if (wasInList) {
@@ -418,6 +431,18 @@ class AppStore {
     };
 
     if (this.demo) return;
+    if (isBuiltinPlayableTitle(titleId)) {
+      const durationSec = Math.round(boundedTotal * 60);
+      const positionSec = Math.round(boundedPosition * 60);
+      savePlaybackProgress({
+        titleId,
+        positionSec,
+        durationSec,
+        completed: durationSec > 0 && positionSec / durationSec >= 0.9,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+      return;
+    }
 
     void progressSet({
       titleId,
@@ -440,6 +465,23 @@ class AppStore {
     const total = title.runtimeMin ?? this.getProgress(title.id)?.totalMin ?? 0;
     this.setProgress(title.id, total, total);
     this.announce(`${title.title} marked watched`);
+  }
+
+  /** Keep the shelf in sync with the player without another IPC write. */
+  recordPlayerProgress(
+    titleId: string,
+    positionSec: number,
+    durationSec: number,
+  ): void {
+    if (durationSec <= 0) return;
+    const bounded = Math.min(durationSec, Math.max(0, positionSec));
+    this.progress = {
+      ...this.progress,
+      [titleId]: {
+        positionMin: Math.round(bounded / 60),
+        totalMin: Math.round(durationSec / 60),
+      },
+    };
   }
 
   isEpisodeWatched(titleId: string, season: number, number: number): boolean {
@@ -598,6 +640,7 @@ class AppStore {
   }
 
   resetDemo(): void {
+    clearPlaybackProgress();
     this.myList = [...demoProfile.myList];
     this.subscribed = [...demoProfile.subscribed];
     this.localConnected = [...demoProfile.localConnected];

@@ -9,6 +9,7 @@ import type {
   Title,
   UpNextSeed,
 } from "../types";
+import { filmStillUrl, PLAYBACK_FILM_ID } from "../player/sources";
 import { providerLogoUrl } from "./tmdb";
 
 export const providers: Provider[] = [
@@ -612,6 +613,29 @@ export const titles: Title[] = [
     accent: "#15803d",
     providers: ["crunchyroll"],
     availability: [{ providerId: "crunchyroll", type: "stream" }],
+  },
+  {
+    id: PLAYBACK_FILM_ID,
+    tmdbId: 0,
+    kind: "film",
+    title: "Night of the Living Dead",
+    year: 1968,
+    certification: "NR",
+    runtimeMin: 96,
+    status: "Released",
+    network: "Internet Archive",
+    creators: ["George A. Romero"],
+    cast: ["Duane Jones", "Judith O'Dea", "Karl Hardman", "Marilyn Eastman"],
+    genres: ["Horror", "Independent"],
+    synopsis:
+      "Strangers barricade themselves in a Pennsylvania farmhouse as the recently dead rise and close in. George A. Romero's debut feature became a landmark of independent horror and is in the public domain in the United States.",
+    score: 0,
+    votes: 0,
+    posterPath: filmStillUrl(),
+    backdropPath: filmStillUrl(),
+    accent: "#4a3a24",
+    providers: [],
+    availability: [],
   },
 ];
 

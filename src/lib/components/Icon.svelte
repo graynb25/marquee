@@ -70,6 +70,31 @@
     <path d="m20 20-3.6-3.6" />
   {:else if name === "play"}
     <path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" />
+  {:else if name === "pause"}
+    <rect x="7" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none" />
+    <rect x="13.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none" />
+  {:else if name === "rewind-10"}
+    <path d="M4 4v6h6" />
+    <path d="M4.5 10a8 8 0 1 1 1.2 6.5" />
+  {:else if name === "forward-10"}
+    <path d="M20 4v6h-6" />
+    <path d="M19.5 10a8 8 0 1 0-1.2 6.5" />
+  {:else if name === "volume"}
+    <path d="M4 9v6h4l5 4V5L8 9H4Z" />
+    <path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" />
+  {:else if name === "volume-muted"}
+    <path d="M4 9v6h4l5 4V5L8 9H4Z" />
+    <path d="m16 9 5 6M21 9l-5 6" />
+  {:else if name === "subtitles"}
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <path d="M7 10h3M12 10h5M7 14h5M14 14h3" />
+  {:else if name === "pip"}
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <rect x="12" y="11" width="7" height="6" rx="1" />
+  {:else if name === "fullscreen"}
+    <path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5" />
+  {:else if name === "fullscreen-exit"}
+    <path d="M3 8h5V3M21 8h-5V3M16 21v-5h5M8 21v-5H3" />
   {:else if name === "check"}
     <path d="m5 12.5 4.5 4.5L19 7" />
   {:else if name === "minus"}

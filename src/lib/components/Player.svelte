@@ -1,0 +1,1337 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import {
+    describeApiError,
+    playerSource,
+    progressSet,
+    titleDetail,
+    type PlaybackPlan,
+  } from "../api";
+  import { formatRuntime } from "../format";
+  import { isBuiltinPlayableTitle } from "../player/sources";
+  import {
+    readPlaybackProgress,
+    savePlaybackProgress,
+  } from "../player/progress";
+  import { router } from "../router.svelte";
+  import { app } from "../state/app.svelte";
+  import Icon from "./Icon.svelte";
+  import WindowControls from "./WindowControls.svelte";
+
+  let { id }: { id: string } = $props();
+
+  let status = $state<"loading" | "ready" | "error">("loading");
+  let plan = $state<PlaybackPlan | null>(null);
+  let planError = $state("");
+  let mediaError = $state("");
+
+  let rootEl = $state<HTMLDivElement>();
+  let videoEl = $state<HTMLVideoElement>();
+  let playing = $state(false);
+  let buffering = $state(true);
+  let ended = $state(false);
+  let current = $state(0);
+  let duration = $state(0);
+  let volume = $state(1);
+  let muted = $state(false);
+  let controlsVisible = $state(true);
+  let fullscreen = $state(false);
+  let pipSupported = $state(false);
+  let inPip = $state(false);
+  let subtitleMenuOpen = $state(false);
+  let subtitleLanguage = $state("off");
+  let resumeNote = $state("");
+
+  let cancelled = false;
+  let idleTimer: number | null = null;
+  let resumeTimer: number | null = null;
+  let pendingResumeSec: number | null = null;
+  let lastSaved = 0;
+  let hasStarted = false;
+  let autoPlayPending = true;
+
+  const progressPercent = $derived(
+    duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0,
+  );
+  const totalTime = $derived(duration > 0 ? duration : (plan?.durationSec ?? 0));
+  const hasSubtitles = $derived((plan?.subtitles.length ?? 0) > 0);
+  const volumeIcon = $derived(
+    muted || volume === 0 ? "volume-muted" : "volume",
+  );
+
+  function formatTime(value: number): string {
+    if (!Number.isFinite(value) || value < 0) value = 0;
+    const total = Math.floor(value);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    const pad = (part: number) => String(part).padStart(2, "0");
+    return hours > 0
+      ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+      : `${minutes}:${pad(seconds)}`;
+  }
+
+  function readStoredVolume(): void {
+    try {
+      const raw = localStorage.getItem("marquee.player.volume");
+      if (!raw) return;
+      const value = Number(raw);
+      if (Number.isFinite(value) && value >= 0 && value <= 1) {
+        volume = value;
+        muted = value === 0;
+      }
+    } catch {
+      // Volume keeps its defaults when storage is unavailable.
+    }
+  }
+
+  function storeVolume(): void {
+    try {
+      localStorage.setItem("marquee.player.volume", String(volume));
+    } catch {
+      // A blocked store only loses the preference.
+    }
+  }
+
+  async function loadPlan(): Promise<void> {
+    status = "loading";
+    planError = "";
+    mediaError = "";
+    try {
+      const fetched = await playerSource(id);
+      if (cancelled) return;
+      if (fetched.headers.length > 0) {
+        plan = fetched;
+        planError =
+          "This source needs request headers that the HTML5 player cannot send yet.";
+        status = "error";
+        return;
+      }
+      plan = fetched;
+      duration = fetched.durationSec;
+      await applyResume(fetched);
+      status = "ready";
+      await tick();
+      if (videoEl) {
+        videoEl.volume = volume;
+        videoEl.muted = muted;
+      }
+    } catch (caught) {
+      if (cancelled) return;
+      planError = describeApiError(caught);
+      status = "error";
+    }
+  }
+
+  async function applyResume(fetched: PlaybackPlan): Promise<void> {
+    const local = readPlaybackProgress(fetched.titleId);
+    let positionSec: number | null = null;
+    let completed = false;
+
+    if (local) {
+      positionSec = local.positionSec;
+      completed = local.completed;
+    } else if (!app.demo && !isBuiltinPlayableTitle(fetched.titleId)) {
+      // Live titles resume from playback_state through the title payload.
+      try {
+        const detail = await titleDetail({ id: fetched.titleId });
+        const summary = detail.progress ?? detail.library?.progress ?? null;
+        if (summary && summary.durationSec > 0) {
+          positionSec = summary.positionSec;
+          completed = summary.percent >= 90;
+        }
+      } catch {
+        // A missing resume point never blocks playback.
+      }
+    }
+
+    if (positionSec === null || positionSec < 5 || completed) return;
+    const expected = local?.durationSec ?? fetched.durationSec;
+    if (expected > 0 && positionSec >= expected * 0.95) return;
+    pendingResumeSec = positionSec;
+    resumeNote = `Resumed from ${formatTime(positionSec)}`;
+    if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+    resumeTimer = window.setTimeout(() => {
+      resumeNote = "";
+      resumeTimer = null;
+    }, 5000);
+  }
+
+  async function persist(completed = false): Promise<void> {
+    if (!plan || !videoEl) return;
+    const total =
+      Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : plan.durationSec;
+    if (total <= 0) return;
+    const position = Math.min(Math.max(0, videoEl.currentTime), total);
+    if (position < 1 && !completed) return;
+
+    const local = app.demo || isBuiltinPlayableTitle(plan.titleId);
+    if (local) {
+      savePlaybackProgress({
+        titleId: plan.titleId,
+        positionSec: position,
+        durationSec: total,
+        completed: completed || position / total >= 0.9,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+    }
+    app.recordPlayerProgress(plan.titleId, position, total);
+    lastSaved = position;
+
+    if (!local) {
+      try {
+        await progressSet({
+          titleId: plan.titleId,
+          positionSec: Math.round(position),
+          durationSec: Math.round(total),
+          completed: completed || position / total >= 0.9,
+        });
+      } catch (error) {
+        app.announce(`Could not save progress. ${describeApiError(error)}`);
+      }
+    }
+  }
+
+  async function attemptPlay(): Promise<void> {
+    if (!videoEl) return;
+    try {
+      await videoEl.play();
+    } catch {
+      playing = false;
+      showControls();
+    }
+  }
+
+  async function togglePlay(): Promise<void> {
+    if (!videoEl) return;
+    if (ended) {
+      ended = false;
+      videoEl.currentTime = 0;
+      current = 0;
+    }
+    if (videoEl.paused) {
+      await attemptPlay();
+    } else {
+      videoEl.pause();
+    }
+    wake();
+  }
+
+  function replay(): void {
+    if (!videoEl) return;
+    ended = false;
+    mediaError = "";
+    videoEl.currentTime = 0;
+    current = 0;
+    void attemptPlay();
+  }
+
+  function seekBy(delta: number): void {
+    if (!videoEl) return;
+    const total =
+      Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : (plan?.durationSec ?? 0);
+    if (total <= 0) return;
+    const next = Math.min(
+      Math.max(0, videoEl.currentTime + delta),
+      Math.max(0, total - 0.25),
+    );
+    videoEl.currentTime = next;
+    current = next;
+    if (next < total - 0.5) ended = false;
+    wake();
+  }
+
+  function onScrub(event: Event): void {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement) || !videoEl) return;
+    const next = Number(input.value);
+    if (!Number.isFinite(next)) return;
+    videoEl.currentTime = next;
+    current = next;
+    if (next < totalTime - 0.5) ended = false;
+  }
+
+  function onVolumeInput(event: Event): void {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement) || !videoEl) return;
+    const next = Math.min(1, Math.max(0, Number(input.value)));
+    videoEl.volume = next;
+    videoEl.muted = next === 0;
+    volume = next;
+    muted = next === 0;
+    storeVolume();
+  }
+
+  function toggleMute(): void {
+    if (!videoEl) return;
+    if (videoEl.muted || videoEl.volume === 0) {
+      videoEl.muted = false;
+      if (videoEl.volume === 0) videoEl.volume = 1;
+      volume = videoEl.volume;
+      muted = false;
+      storeVolume();
+    } else {
+      videoEl.muted = true;
+      muted = true;
+    }
+    wake();
+  }
+
+  async function toggleFullscreen(): Promise<void> {
+    if (!rootEl) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await rootEl.requestFullscreen();
+      }
+    } catch {
+      app.announce("Fullscreen is not available in this window.");
+    }
+    wake();
+  }
+
+  async function togglePip(): Promise<void> {
+    if (!videoEl || !pipSupported) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await videoEl.requestPictureInPicture();
+      }
+    } catch {
+      app.announce("Picture in picture is not available for this video.");
+    }
+    wake();
+  }
+
+  function setSubtitle(language: string): void {
+    subtitleLanguage = language;
+    subtitleMenuOpen = false;
+    if (!videoEl) return;
+    const tracks = videoEl.textTracks;
+    for (let index = 0; index < tracks.length; index += 1) {
+      const track = tracks[index];
+      if (!track) continue;
+      track.mode =
+        language !== "off" && track.language === language
+          ? "showing"
+          : "disabled";
+    }
+    wake();
+  }
+
+  function showControls(): void {
+    controlsVisible = true;
+    if (idleTimer !== null) {
+      window.clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleHide(): void {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    idleTimer = null;
+    if (!playing || subtitleMenuOpen || mediaError || ended) return;
+    idleTimer = window.setTimeout(() => {
+      if (playing && !subtitleMenuOpen) controlsVisible = false;
+      idleTimer = null;
+    }, 3000);
+  }
+
+  function wake(): void {
+    controlsVisible = true;
+    scheduleHide();
+  }
+
+  function onLoadedMetadata(): void {
+    if (!videoEl) return;
+    duration =
+      Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : (plan?.durationSec ?? 0);
+    if (pendingResumeSec !== null && duration > 0) {
+      const target = Math.min(pendingResumeSec, Math.max(0, duration - 1));
+      try {
+        videoEl.currentTime = target;
+        current = target;
+      } catch {
+        // Metadata can arrive without a seekable range; start from the top.
+      }
+      pendingResumeSec = null;
+    }
+    buffering = false;
+    if (autoPlayPending) {
+      autoPlayPending = false;
+      void attemptPlay();
+    }
+  }
+
+  function onTimeUpdate(): void {
+    if (!videoEl) return;
+    current = videoEl.currentTime;
+    if (playing && Math.abs(current - lastSaved) >= 10) {
+      void persist(false);
+    }
+  }
+
+  function onPlay(): void {
+    playing = true;
+    ended = false;
+    hasStarted = true;
+    buffering = false;
+    scheduleHide();
+  }
+
+  function onPause(): void {
+    playing = false;
+    showControls();
+    if (hasStarted && !ended) void persist(false);
+  }
+
+  function onEnded(): void {
+    playing = false;
+    ended = true;
+    buffering = false;
+    showControls();
+    void persist(true);
+  }
+
+  function onWaiting(): void {
+    buffering = true;
+  }
+
+  function onPlaying(): void {
+    buffering = false;
+    playing = true;
+    scheduleHide();
+  }
+
+  function onCanPlay(): void {
+    buffering = false;
+  }
+
+  function onVolumeChange(): void {
+    if (!videoEl) return;
+    volume = videoEl.volume;
+    muted = videoEl.muted || videoEl.volume === 0;
+  }
+
+  function onMediaError(): void {
+    buffering = false;
+    playing = false;
+    const code = videoEl?.error?.code;
+    mediaError =
+      code === 1
+        ? "Playback was interrupted."
+        : code === 2
+          ? "The video could not load. Check the connection and try again."
+          : code === 3
+            ? "This video could not be decoded. Advanced formats will use libmpv next."
+            : "This source is not supported by the HTML5 player yet.";
+    showControls();
+  }
+
+  function retryMedia(): void {
+    mediaError = "";
+    buffering = true;
+    if (videoEl) {
+      videoEl.load();
+      void attemptPlay();
+    } else {
+      autoPlayPending = true;
+      void loadPlan();
+    }
+    wake();
+  }
+
+  function goBack(): void {
+    if (plan && videoEl && videoEl.currentTime > 0) void persist(false);
+    router.back(`/detail/${encodeURIComponent(id)}`);
+  }
+
+  function onKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+
+    if (key === "escape") {
+      event.preventDefault();
+      if (subtitleMenuOpen) {
+        subtitleMenuOpen = false;
+        return;
+      }
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined);
+        return;
+      }
+      goBack();
+      return;
+    }
+
+    if (key === " " || key === "k") {
+      event.preventDefault();
+      void togglePlay();
+      return;
+    }
+    if (key === "j") {
+      event.preventDefault();
+      seekBy(-10);
+      return;
+    }
+    if (key === "l") {
+      event.preventDefault();
+      seekBy(10);
+      return;
+    }
+    if (key === "arrowleft" || key === "arrowright") {
+      event.preventDefault();
+      const step = event.shiftKey ? 60 : 10;
+      seekBy(key === "arrowleft" ? -step : step);
+      return;
+    }
+    if (key === "m") {
+      event.preventDefault();
+      toggleMute();
+      return;
+    }
+    if (key === "f") {
+      event.preventDefault();
+      void toggleFullscreen();
+    }
+  }
+
+  function onFullscreenChange(): void {
+    fullscreen = document.fullscreenElement === rootEl;
+    wake();
+  }
+
+  function onVisibilityChange(): void {
+    if (document.hidden && plan) void persist(false);
+  }
+
+  $effect(() => {
+    const video = videoEl;
+    if (!video) return;
+    const onEnter = () => {
+      inPip = true;
+    };
+    const onLeave = () => {
+      inPip = false;
+    };
+    video.addEventListener("enterpictureinpicture", onEnter);
+    video.addEventListener("leavepictureinpicture", onLeave);
+    return () => {
+      video.removeEventListener("enterpictureinpicture", onEnter);
+      video.removeEventListener("leavepictureinpicture", onLeave);
+    };
+  });
+
+  onMount(() => {
+    readStoredVolume();
+    pipSupported =
+      typeof document !== "undefined" &&
+      "pictureInPictureEnabled" in document &&
+      document.pictureInPictureEnabled;
+    void loadPlan();
+    window.addEventListener("keydown", onKeydown);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      if (plan && videoEl && videoEl.currentTime > 0) void persist(false);
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+      window.removeEventListener("keydown", onKeydown);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  });
+</script>
+
+<svelte:head>
+  <title>{plan ? `${plan.title} · Marquee` : "Player · Marquee"}</title>
+</svelte:head>
+
+<div
+  class="watch"
+  bind:this={rootEl}
+  role="region"
+  aria-label={plan ? `Player: ${plan.title}` : "Marquee player"}
+  onmousemove={wake}
+  onpointerdown={wake}
+  onfocusin={wake}
+>
+  {#if status === "loading"}
+    <div class="plan-loading" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <p>Opening the built-in source...</p>
+    </div>
+    <div class="top visible">
+      <button class="back" onclick={goBack} aria-label="Back">
+        <Icon name="arrow-left" size={18} />
+        <span>Back</span>
+      </button>
+      <div class="now">
+        <p class="eyebrow">Marquee player</p>
+      </div>
+      <WindowControls />
+    </div>
+  {:else if status === "error"}
+    <div class="plan-error" role="alert">
+      <span class="error-mark"><Icon name="alert" size={24} /></span>
+      <p class="eyebrow">Playback unavailable</p>
+      <h1>{plan?.title ?? "This title cannot play"}</h1>
+      <p class="error-copy">{planError}</p>
+      <p class="error-hint">
+        Marquee plays only verified built-in sources. Paid services stay on
+        the browser handoff.
+      </p>
+      <div class="error-actions">
+        <button class="button-paper" onclick={goBack}>
+          <Icon name="arrow-left" size={16} />
+          <span>Back to title</span>
+        </button>
+      </div>
+    </div>
+    <div class="top visible">
+      <button class="back" onclick={goBack} aria-label="Back">
+        <Icon name="arrow-left" size={18} />
+        <span>Back</span>
+      </button>
+      <WindowControls />
+    </div>
+  {:else if plan}
+    <!-- Caption tracks are added from the plan when the source supplies them. -->
+    <!-- svelte-ignore a11y_media_has_caption -->
+    <video
+      bind:this={videoEl}
+      class="video"
+      src={plan.url}
+      poster={plan.poster || undefined}
+      preload="metadata"
+      playsinline
+      onloadedmetadata={onLoadedMetadata}
+      ontimeupdate={onTimeUpdate}
+      onplay={onPlay}
+      onpause={onPause}
+      onended={onEnded}
+      onwaiting={onWaiting}
+      onplaying={onPlaying}
+      oncanplay={onCanPlay}
+      onvolumechange={onVolumeChange}
+      onerror={onMediaError}
+    >
+      {#each plan.subtitles as subtitle (subtitle.language)}
+        <track
+          kind="subtitles"
+          src={subtitle.url}
+          srclang={subtitle.language}
+          label={subtitle.label}
+        />
+      {/each}
+    </video>
+
+    <div class="vignette" aria-hidden="true"></div>
+
+    <header class="top" class:visible={controlsVisible}>
+      <button class="back" onclick={goBack} aria-label="Back">
+        <Icon name="arrow-left" size={18} />
+        <span>Back</span>
+      </button>
+      <div class="now">
+        <p class="eyebrow">
+          {plan.sourceName}
+          {#if plan.year}· {plan.year}{/if}
+          · {plan.kind === "hls" ? "HLS" : "MP4"}
+        </p>
+        <h1>{plan.title}</h1>
+        <p class="license">{plan.licenseLabel}</p>
+      </div>
+      <WindowControls />
+    </header>
+
+    {#if resumeNote}
+      <div class="resume-chip" role="status">{resumeNote}</div>
+    {/if}
+
+    {#if buffering && !mediaError}
+      <div class="buffer" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>Buffering</span>
+      </div>
+    {/if}
+
+    {#if mediaError}
+      <div class="media-error" role="alert">
+        <span class="error-mark"><Icon name="alert" size={22} /></span>
+        <h2>Playback stopped</h2>
+        <p>{mediaError}</p>
+        <div class="error-actions">
+          <button class="button-paper" onclick={retryMedia}>
+            <Icon name="refresh" size={16} />
+            <span>Try again</span>
+          </button>
+          <button class="button-glass" onclick={goBack}>Back</button>
+        </div>
+      </div>
+    {:else if ended}
+      <div class="ended" role="status">
+        <p class="eyebrow">Finished</p>
+        <h2>{plan.title}</h2>
+        <p class="ended-copy">
+          Saved as watched at 90 percent. {formatRuntime(Math.round(totalTime / 60))} played.
+        </p>
+        <div class="error-actions">
+          <button class="button-paper" onclick={replay}>
+            <Icon name="play" size={16} />
+            <span>Replay</span>
+          </button>
+          <button class="button-glass" onclick={goBack}>Back to title</button>
+        </div>
+      </div>
+    {:else if !playing}
+      <button
+        class="center-play"
+        onclick={() => void togglePlay()}
+        aria-label={`Play ${plan.title}`}
+        title="Play"
+      >
+        <Icon name="play" size={34} />
+      </button>
+    {/if}
+
+    <div class="controls" class:visible={controlsVisible}>
+      <div class="timeline">
+        <input
+          class="scrub"
+          type="range"
+          min="0"
+          max={totalTime > 0 ? totalTime : 0}
+          step="0.1"
+          value={current}
+          style:--progress="{progressPercent}%"
+          oninput={onScrub}
+          aria-label="Seek"
+          aria-valuetext={`${formatTime(current)} of ${formatTime(totalTime)}`}
+        />
+      </div>
+
+      <div class="control-row">
+        <button
+          class="control"
+          onclick={() => void togglePlay()}
+          aria-label={playing ? "Pause" : "Play"}
+          title={playing ? "Pause (Space or K)" : "Play (Space or K)"}
+        >
+          <Icon name={playing ? "pause" : "play"} size={20} />
+        </button>
+        <button
+          class="control"
+          onclick={() => seekBy(-10)}
+          aria-label="Back 10 seconds"
+          title="Back 10 seconds (J)"
+        >
+          <Icon name="rewind-10" size={20} />
+        </button>
+        <button
+          class="control"
+          onclick={() => seekBy(10)}
+          aria-label="Forward 10 seconds"
+          title="Forward 10 seconds (L)"
+        >
+          <Icon name="forward-10" size={20} />
+        </button>
+
+        <div class="volume">
+          <button
+            class="control"
+            onclick={toggleMute}
+            aria-label={muted || volume === 0 ? "Unmute" : "Mute"}
+            title="Mute (M)"
+          >
+            <Icon name={volumeIcon} size={20} />
+          </button>
+          <input
+            class="volume-slider"
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={muted ? 0 : volume}
+            style:--level={`${(muted ? 0 : volume) * 100}%`}
+            oninput={onVolumeInput}
+            aria-label="Volume"
+          />
+        </div>
+
+        <span class="time num" aria-live="off">
+          {formatTime(current)} / {formatTime(totalTime)}
+        </span>
+
+        <span class="spacer"></span>
+
+        {#if hasSubtitles}
+          <div class="cc-wrap">
+            <button
+              class="control"
+              aria-label="Subtitles"
+              title="Subtitles"
+              aria-expanded={subtitleMenuOpen}
+              onclick={() => {
+                subtitleMenuOpen = !subtitleMenuOpen;
+                wake();
+              }}
+            >
+              <Icon name="subtitles" size={20} />
+            </button>
+            {#if subtitleMenuOpen}
+              <div class="cc-menu" role="menu" aria-label="Subtitles">
+                <button
+                  class:active={subtitleLanguage === "off"}
+                  role="menuitemradio"
+                  aria-checked={subtitleLanguage === "off"}
+                  onclick={() => setSubtitle("off")}
+                >
+                  Off
+                </button>
+                {#each plan.subtitles as subtitle (subtitle.language)}
+                  <button
+                    class:active={subtitleLanguage === subtitle.language}
+                    role="menuitemradio"
+                    aria-checked={subtitleLanguage === subtitle.language}
+                    onclick={() => setSubtitle(subtitle.language)}
+                  >
+                    {subtitle.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <button
+          class="control"
+          onclick={() => void togglePip()}
+          disabled={!pipSupported}
+          aria-label={inPip ? "Exit picture in picture" : "Picture in picture"}
+          title={pipSupported
+            ? inPip
+              ? "Exit picture in picture"
+              : "Picture in picture"
+            : "Picture in picture is not available in this window"}
+        >
+          <Icon name="pip" size={20} />
+        </button>
+        <button
+          class="control"
+          onclick={() => void toggleFullscreen()}
+          aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+          title={fullscreen ? "Exit fullscreen (F)" : "Fullscreen (F)"}
+        >
+          <Icon name={fullscreen ? "fullscreen-exit" : "fullscreen"} size={20} />
+        </button>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .watch {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #050403;
+    color: var(--ink);
+  }
+
+  .video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    object-fit: contain;
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      linear-gradient(180deg, rgb(5 4 3 / 0.72) 0%, transparent 22%),
+      linear-gradient(0deg, rgb(5 4 3 / 0.82) 0%, transparent 28%);
+  }
+
+  .top {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 12;
+    display: flex;
+    align-items: flex-start;
+    gap: 18px;
+    padding: 16px 18px 24px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 200ms ease-out;
+  }
+
+  .top.visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .back {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    background: rgb(14 11 7 / 0.66);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    backdrop-filter: blur(18px);
+  }
+
+  .back:hover {
+    border-color: var(--line-bright);
+    background: rgb(30 23 16 / 0.8);
+  }
+
+  .now {
+    min-width: 0;
+    padding-top: 2px;
+  }
+
+  .now h1 {
+    overflow: hidden;
+    margin-top: 3px;
+    font-family: var(--font-display);
+    font-size: 23px;
+    font-weight: 600;
+    line-height: 1.1;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .now .eyebrow {
+    color: var(--champagne);
+  }
+
+  .license {
+    margin-top: 4px;
+    color: var(--ink-2);
+    font-size: 12px;
+  }
+
+  .top :global(.window-controls) {
+    margin-left: auto;
+  }
+
+  .controls {
+    position: absolute;
+    right: 24px;
+    bottom: 22px;
+    left: 24px;
+    z-index: 14;
+    padding: 10px 14px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-overlay);
+    background: rgb(14 11 7 / 0.74);
+    box-shadow: var(--shadow-panel);
+    backdrop-filter: blur(22px) saturate(1.1);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(10px);
+    transition:
+      opacity 200ms ease-out,
+      transform 200ms ease-out;
+  }
+
+  .controls.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+  }
+
+  .timeline {
+    padding: 3px 2px 7px;
+  }
+
+  .scrub,
+  .volume-slider {
+    width: 100%;
+    height: 18px;
+    margin: 0;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .scrub::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(
+      to right,
+      var(--ember) 0,
+      var(--ember) var(--progress),
+      rgb(247 239 227 / 0.22) var(--progress),
+      rgb(247 239 227 / 0.22) 100%
+    );
+  }
+
+  .scrub::-webkit-slider-thumb {
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    appearance: none;
+    border-radius: 50%;
+    background: var(--ember-2);
+    box-shadow: 0 0 0 3px rgb(245 165 36 / 0.24);
+  }
+
+  .scrub::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: rgb(247 239 227 / 0.22);
+  }
+
+  .scrub::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--ember);
+  }
+
+  .scrub::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--ember-2);
+  }
+
+  .control-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .control {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    color: var(--ink-2);
+    transition:
+      background-color 150ms ease-out,
+      color 150ms ease-out;
+  }
+
+  .control:hover:not(:disabled) {
+    background: rgb(247 239 227 / 0.1);
+    color: var(--ink);
+  }
+
+  .control:disabled {
+    opacity: 0.38;
+    cursor: default;
+  }
+
+  .volume {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 2px;
+  }
+
+  .volume-slider {
+    width: 84px;
+  }
+
+  .volume-slider::-webkit-slider-runnable-track {
+    height: 3px;
+    border-radius: 2px;
+    background: linear-gradient(
+      to right,
+      var(--ink-2) 0,
+      var(--ink-2) var(--level),
+      rgb(247 239 227 / 0.2) var(--level),
+      rgb(247 239 227 / 0.2) 100%
+    );
+  }
+
+  .volume-slider::-webkit-slider-thumb {
+    width: 9px;
+    height: 9px;
+    margin-top: -3px;
+    appearance: none;
+    border-radius: 50%;
+    background: var(--ink);
+  }
+
+  .volume-slider::-moz-range-track {
+    height: 3px;
+    border-radius: 2px;
+    background: rgb(247 239 227 / 0.2);
+  }
+
+  .volume-slider::-moz-range-progress {
+    height: 3px;
+    background: var(--ink-2);
+  }
+
+  .volume-slider::-moz-range-thumb {
+    width: 9px;
+    height: 9px;
+    border: 0;
+    background: var(--ink);
+  }
+
+  .time {
+    margin-left: 10px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .cc-wrap {
+    position: relative;
+  }
+
+  .cc-menu {
+    position: absolute;
+    right: 0;
+    bottom: 46px;
+    width: 184px;
+    overflow: hidden;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    background: rgb(20 16 11 / 0.96);
+    box-shadow: var(--shadow-panel);
+    backdrop-filter: blur(18px);
+  }
+
+  .cc-menu button {
+    display: block;
+    width: 100%;
+    padding: 10px 14px;
+    color: var(--ink-2);
+    font-size: 13px;
+    text-align: left;
+  }
+
+  .cc-menu button:hover,
+  .cc-menu button.active {
+    background: rgb(247 239 227 / 0.09);
+    color: var(--ink);
+  }
+
+  .center-play {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    z-index: 10;
+    display: grid;
+    place-items: center;
+    width: 84px;
+    height: 84px;
+    border: 1px solid var(--line-bright);
+    border-radius: 50%;
+    background: rgb(14 11 7 / 0.66);
+    color: var(--ink);
+    backdrop-filter: blur(18px);
+    transform: translate(-50%, -50%);
+    transition:
+      background-color 150ms ease-out,
+      transform 150ms ease-out;
+  }
+
+  .center-play:hover {
+    background: rgb(30 23 16 / 0.86);
+    transform: translate(-50%, -50%) scale(1.04);
+  }
+
+  .center-play :global(svg) {
+    margin-left: 4px;
+  }
+
+  .buffer {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: rgb(14 11 7 / 0.72);
+    color: var(--ink-2);
+    font-size: 13px;
+    backdrop-filter: blur(18px);
+    transform: translate(-50%, -50%);
+  }
+
+  .spinner {
+    display: inline-block;
+    width: 16px;
+    height: 16px;
+    border: 2px solid rgb(247 239 227 / 0.24);
+    border-top-color: var(--ember);
+    border-radius: 50%;
+    animation: spin 800ms linear infinite;
+  }
+
+  .plan-loading {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    color: var(--muted);
+    font-size: 13px;
+    transform: translate(-50%, -50%);
+  }
+
+  .resume-chip {
+    position: absolute;
+    bottom: 112px;
+    left: 30px;
+    z-index: 11;
+    padding: 8px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: rgb(14 11 7 / 0.72);
+    color: var(--ink-2);
+    font-size: 12px;
+    backdrop-filter: blur(16px);
+  }
+
+  .media-error,
+  .ended,
+  .plan-error {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    z-index: 13;
+    width: min(440px, calc(100vw - 48px));
+    padding: 26px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-panel);
+    background: rgb(20 16 11 / 0.92);
+    box-shadow: var(--shadow-panel);
+    backdrop-filter: blur(22px);
+    transform: translate(-50%, -50%);
+  }
+
+  .plan-error {
+    top: 46%;
+  }
+
+  .error-mark {
+    display: grid;
+    place-items: center;
+    width: 46px;
+    height: 46px;
+    margin-bottom: 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+    color: var(--ember);
+  }
+
+  .media-error h2,
+  .ended h2,
+  .plan-error h1 {
+    margin: 4px 0 8px;
+    font-family: var(--font-display);
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.12;
+  }
+
+  .media-error p,
+  .ended-copy,
+  .error-copy {
+    color: var(--ink-2);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  .error-hint {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 18px;
+  }
+
+  .error-actions :global(.button-paper),
+  .error-actions :global(.button-glass) {
+    min-height: 40px;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (max-width: 760px) {
+    .volume-slider {
+      display: none;
+    }
+
+    .now .license {
+      display: none;
+    }
+
+    .controls {
+      right: 12px;
+      bottom: 12px;
+      left: 12px;
+    }
+
+    .resume-chip {
+      bottom: 104px;
+      left: 16px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .controls,
+    .top,
+    .center-play {
+      transition: none;
+    }
+
+    .spinner {
+      animation-duration: 1600ms;
+    }
+  }
+</style>

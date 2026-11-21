@@ -18,6 +18,12 @@ import {
 import { genreLabel, kindForScope, type BrowseScope, type BrowseSort } from "./browse";
 import { providerLogoUrl } from "./data/tmdb";
 import { isTauri } from "./ipc";
+import {
+  builtinPlaybackPlan,
+  isBuiltinPlayableTitle,
+  isCataloguePlayableTitle,
+  PLAYBACK_FILM_ID,
+} from "./player/sources";
 import type { AppInfo as ShellAppInfo } from "./ipc";
 import type {
   Availability,
@@ -45,6 +51,7 @@ export type ApiErrorCode =
   | "OFFER_URL_REJECTED"
   | "OFFER_UNAVAILABLE"
   | "OPENER_ERROR"
+  | "PLAYBACK_REJECTED"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -393,6 +400,40 @@ export interface HistoryClearResult {
   cleared: number;
 }
 
+export type PlaybackKind = "mp4" | "hls";
+
+export interface PlaybackSubtitle {
+  language: string;
+  label: string;
+  url: string;
+}
+
+export interface PlaybackHeader {
+  name: string;
+  value: string;
+}
+
+export interface PlaybackPlan {
+  titleId: string;
+  title: string;
+  year: number;
+  url: string;
+  kind: PlaybackKind;
+  durationSec: number;
+  poster: string;
+  subtitles: PlaybackSubtitle[];
+  headers: PlaybackHeader[];
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+  sourceName: string;
+}
+
+export interface PlayerSourceOpenResult {
+  url: string;
+  displayHost: string;
+}
+
 export type OfferLinkKind = "search" | "watch-page";
 
 export interface OfferOpenInput {
@@ -597,6 +638,9 @@ export async function calendarRange(input: CalendarInput): Promise<CalendarPaylo
 }
 
 export async function titleDetail(input: TitleDetailInput): Promise<ApiTitleDetail> {
+  // The public-domain title is a built-in local record, not a TMDB title.
+  // It stays available beside a live catalogue without touching live tables.
+  if (isCataloguePlayableTitle(input.id)) return demoDetail(input.id);
   return withDemo(
     () => call<ApiTitleDetail>("title_detail", { input }),
     () => demoDetail(input.id),
@@ -631,7 +675,9 @@ export async function libraryRemove(titleId: string): Promise<void> {
 }
 
 export async function progressSet(input: ProgressSetInput): Promise<ProgressSummary> {
-  if (!isTauri()) return demoProgressSet(input);
+  if (!isTauri() || isBuiltinPlayableTitle(input.titleId)) {
+    return demoProgressSet(input);
+  }
   return call<ProgressSummary>("progress_set", { input });
 }
 
@@ -655,6 +701,49 @@ export async function offerOpen(input: OfferOpenInput): Promise<OfferOpenResult>
     });
   }
   return call<OfferOpenResult>("offer_open", { input });
+}
+
+export async function playerSource(titleId: string): Promise<PlaybackPlan> {
+  if (!isTauri()) {
+    const plan = builtinPlaybackPlan(titleId);
+    if (plan) return plan;
+    throw new ApiCallError({
+      code: "PLAYBACK_REJECTED",
+      message:
+        "That title has no verified, built-in source that Marquee may play.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<PlaybackPlan>("player_source", { titleId });
+}
+
+export async function playerSourceOpen(
+  titleId: string,
+): Promise<PlayerSourceOpenResult> {
+  if (!isTauri()) {
+    const plan = builtinPlaybackPlan(titleId);
+    if (!plan) {
+      throw new ApiCallError({
+        code: "PLAYBACK_REJECTED",
+        message:
+          "That title has no verified, built-in source that Marquee may play.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    const opened = window.open(plan.sourcePage, "_blank", "noopener,noreferrer");
+    if (!opened) {
+      throw new ApiCallError({
+        code: "OPENER_ERROR",
+        message: "The browser blocked the new tab. Allow pop-ups and try again.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    return {
+      url: plan.sourcePage,
+      displayHost: new URL(plan.sourcePage).hostname,
+    };
+  }
+  return call<PlayerSourceOpenResult>("player_source_open", { titleId });
 }
 
 export async function settingsGet(): Promise<AppSettings> {
@@ -1272,6 +1361,7 @@ function demoLibraryEntry(title: Title): ApiLibraryEntry {
 function demoDetail(id: string): ApiTitleDetail {
   const title = titleById(id) ?? titles[0];
   if (!title) throw new Error("The demo catalogue is empty.");
+  const builtin = title.id === PLAYBACK_FILM_ID;
 
   const seasonCount = title.seasonCount ?? (title.kind === "film" ? 0 : 1);
   const seasons: ApiSeasonSummary[] = Array.from({ length: seasonCount }, (_, index) => ({
@@ -1325,7 +1415,15 @@ function demoDetail(id: string): ApiTitleDetail {
     seasons,
     credits,
     videos: [],
-    externalIds: [{ source: "tmdb", id: String(title.tmdbId), primary: true }],
+    externalIds: builtin
+      ? [
+          {
+            source: "internetarchive",
+            id: "night-of-the-living-dead-1968_202508",
+            primary: true,
+          },
+        ]
+      : [{ source: "tmdb", id: String(title.tmdbId), primary: true }],
     offers,
     recommendations,
     library: demoProfile.myList.includes(title.id) ? demoLibraryEntry(title) : null,
@@ -1341,7 +1439,7 @@ function demoDetail(id: string): ApiTitleDetail {
       : null,
     stale: false,
     lastCheckedAt: null,
-    demo: true,
+    demo: !builtin,
   };
 }
 
