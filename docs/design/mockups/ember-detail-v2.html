@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1440">
+<title>Marquee — Ember Cinema v2 · Detail: Breaking Bad</title>
+<!--
+  STATIC MOCK. Series detail: real season/episode list, honest tracking,
+  Where-to-watch with availability types only (no prices, no quality tags).
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#0C0906; --panel:#171209; --raised:#1E1710;
+    --ink:#F7EFE3; --ink-2:#CBBFA9; --muted:#A39680;
+    --ember:#F5A524;
+    --line:rgba(247,239,227,.09); --line-2:rgba(247,239,227,.15);
+    --font-ui:'Inter',system-ui,'Segoe UI',sans-serif;
+    --font-display:'Fraunces',Georgia,serif;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{background:#000}
+  body{font-family:var(--font-ui);font-size:15px;background:var(--bg);color:var(--ink);
+    width:1440px;height:900px;margin:0 auto;overflow:hidden;-webkit-font-smoothing:antialiased}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  :focus{outline:none}
+  :focus-visible{outline:2px solid var(--ember);outline-offset:2px;border-radius:6px}
+  .num{font-variant-numeric:tabular-nums}
+  .app{display:flex;height:900px}
+  .sidebar{width:232px;flex:none;background:#100C07;border-right:1px solid var(--line);
+    padding:20px 14px;display:flex;flex-direction:column}
+  .brand{display:flex;align-items:center;gap:10px;padding:2px 10px 18px}
+  .brand-mark{width:30px;height:30px;border-radius:9px;background:var(--ink);color:#1A0E02;
+    display:grid;place-items:center;font-weight:700;font-size:13px}
+  .brand-name{font-family:var(--font-display);font-size:24px;color:var(--ink)}
+  .nav-label{font-size:11px;font-weight:700;letter-spacing:.14em;color:var(--muted);padding:12px 10px 6px}
+  .nav-item{display:flex;align-items:center;gap:12px;padding:9px 10px;border-radius:10px;
+    color:var(--ink-2);font-size:15px;font-weight:500;width:100%;text-align:left}
+  .nav-item:hover{background:rgba(247,239,227,.05)}
+  .nav-item.active{color:var(--ink);box-shadow:inset 2px 0 0 var(--ember);background:rgba(247,239,227,.05)}
+  .nav-item .count{margin-left:auto;font-size:13px;background:rgba(247,239,227,.10);
+    color:var(--ink-2);border-radius:20px;padding:1px 9px}
+  .maincol{flex:1;position:relative;min-width:0}
+  .titlebar{position:absolute;top:0;left:0;right:0;height:48px;z-index:40;
+    display:flex;align-items:center;gap:12px;padding:0 6px 0 24px;
+    background:linear-gradient(rgba(8,5,2,.55),transparent);
+    backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+    -webkit-app-region:drag;user-select:none}
+  .back{font-size:13px;color:var(--ink-2);-webkit-app-region:no-drag}
+  .back b{color:var(--ink);font-weight:600}
+  .search{margin-left:auto;flex:0 1 300px;display:flex;align-items:center;gap:10px;
+    background:rgba(12,9,6,.55);border:1px solid var(--line-2);border-radius:10px;
+    padding:7px 12px;color:var(--muted);font-size:13px;-webkit-app-region:no-drag}
+  .avatar{width:28px;height:28px;border-radius:50%;flex:none;
+    background:linear-gradient(135deg,#4A4033,#241C12);border:1px solid var(--line-2);
+    -webkit-app-region:no-drag}
+  .capbtn{width:46px;height:32px;display:grid;place-items:center;color:var(--ink-2);
+    border-radius:8px;font-size:15px;-webkit-app-region:no-drag}
+  .capbtn:hover{background:rgba(247,239,227,.10)}
+  .capbtn.close:hover{background:#C42B1C;color:#fff}
+  .main{height:900px;overflow-y:auto;background:var(--bg)}
+  .main::-webkit-scrollbar{width:10px}
+  .main::-webkit-scrollbar-thumb{background:#2C2417;border-radius:8px;border:2px solid var(--bg)}
+  .banner{position:relative;height:300px;overflow:hidden}
+  .banner img{width:100%;height:100%;object-fit:cover;object-position:center 30%}
+  .banner::after{content:"";position:absolute;inset:0;background:
+    linear-gradient(0deg,var(--bg) 2%,rgba(12,9,6,.55) 45%,rgba(12,9,6,.18) 100%)}
+  .detail{padding:0 24px 0;margin-top:-118px;position:relative;z-index:2}
+  .top{display:flex;gap:26px;align-items:flex-end}
+  .poster{width:196px;flex:none;aspect-ratio:2/3;border-radius:10px;overflow:hidden;
+    border:1px solid var(--line-2);background:linear-gradient(160deg,#3A2B14,#1E1710)}
+  .poster img{width:100%;height:100%;object-fit:cover}
+  .tblock{flex:1;padding-bottom:4px}
+  .eyebrow{font-size:11px;font-weight:700;letter-spacing:.16em;color:var(--ink-2)}
+  .tblock h1{font-family:var(--font-display);font-size:56px;font-weight:600;line-height:1.02;margin:8px 0}
+  .meta{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--ink-2)}
+  .meta .pill{border:1px solid var(--line-2);border-radius:6px;padding:1px 7px;font-size:11px}
+  .actions{display:flex;gap:12px;margin-top:16px;align-items:center}
+  .btn-play{display:inline-flex;align-items:center;gap:9px;border-radius:12px;
+    padding:12px 26px;font-size:15px;font-weight:600;background:var(--ink);color:#0C0906}
+  .btn-play:hover{transform:translateY(-2px);transition:transform 150ms ease-out}
+  .iconbtn{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;font-size:19px;
+    color:var(--ink);background:rgba(12,9,6,.45);border:1px solid var(--line-2);
+    backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+  .cols{display:flex;gap:28px;margin-top:26px;align-items:flex-start}
+  .left{flex:1;min-width:0}
+  .sec{font-family:var(--font-display);font-size:24px;font-weight:600;margin:26px 0 4px}
+  .sec-sub{font-size:13px;color:var(--muted);margin-bottom:14px}
+  .syn{font-size:15px;line-height:1.65;color:var(--ink-2);max-width:640px}
+  .credits{display:flex;gap:28px;margin-top:14px;font-size:13px;color:var(--muted)}
+  .credits b{display:block;color:var(--ink-2);font-weight:600;margin-bottom:2px;font-size:13px}
+  /* progress / tracking */
+  .prog{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-top:18px}
+  .prog .row1{display:flex;align-items:baseline;gap:12px}
+  .prog h3{font-size:15px}
+  .prog .frac{margin-left:auto;font-size:13px;color:var(--muted)}
+  .prog .bar{height:3px;border-radius:3px;background:rgba(247,239,227,.14);margin:12px 0 4px}
+  .prog .bar i{display:block;height:100%;width:94%;border-radius:3px;background:var(--ember)}
+  .prog .row2{display:flex;gap:10px;margin-top:12px;align-items:center}
+  .btn-line{border-radius:10px;padding:9px 16px;font-size:13px;font-weight:600;
+    border:1px solid var(--line-2);color:var(--ink)}
+  .btn-line:hover{border-color:var(--ink-2)}
+  .rate{margin-left:auto;display:flex;gap:4px;font-size:15px;color:var(--muted)}
+  .rate b{color:var(--ink)}
+  /* episodes */
+  .seasons{display:flex;gap:8px;margin-bottom:6px}
+  .seasons button{font-size:13px;font-weight:600;color:var(--muted);
+    border:1px solid var(--line);border-radius:8px;padding:6px 14px}
+  .seasons button[aria-pressed="true"]{color:var(--ink);border-color:var(--ink-2)}
+  .ep{display:flex;gap:14px;align-items:center;width:100%;text-align:left;
+    padding:10px;border-radius:10px;border:1px solid transparent}
+  .ep:hover{background:rgba(247,239,227,.045);border-color:var(--line)}
+  .ep.next{background:rgba(247,239,227,.045);border-color:var(--line-2)}
+  .ep .th{position:relative;width:150px;flex:none;aspect-ratio:16/9;border-radius:10px;
+    overflow:hidden;background:linear-gradient(135deg,#3A2B14,#1E1710)}
+  .ep .th img{width:100%;height:100%;object-fit:cover}
+  .ep .th b{position:absolute;left:6px;bottom:5px;font-size:11px;background:rgba(8,5,2,.78);
+    padding:2px 7px;border-radius:6px;letter-spacing:.06em}
+  .ep h4{font-size:15px;font-weight:600}
+  .ep .dt{font-size:13px;color:var(--muted);margin-top:3px}
+  .ep .st{font-size:13px;margin-top:4px;color:var(--ink-2)}
+  .ep .dur{margin-left:auto;font-size:13px;color:var(--muted);flex:none}
+  /* where to watch */
+  .wrow{display:flex;gap:10px}
+  .wtile{width:120px}
+  .wtile .box{height:64px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+    background:var(--panel);border:1px solid var(--line)}
+  .wtile.hero-t .box{border-color:var(--ink-2)}
+  .wtile img{max-height:24px;max-width:84px;object-fit:contain}
+  .wtile span{display:block;font-size:13px;color:var(--muted);margin-top:6px}
+  .wtile span b{color:var(--ink-2)}
+  /* right rail */
+  .right{width:300px;flex:none}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:16px 18px;margin-bottom:16px}
+  .panel h3{font-size:11px;font-weight:700;letter-spacing:.14em;color:var(--muted);margin-bottom:10px}
+  .fact{display:flex;justify-content:space-between;font-size:13px;padding:7px 0;border-bottom:1px solid var(--line)}
+  .fact:last-child{border:0}
+  .fact span:first-child{color:var(--muted)}
+  .more{display:flex;gap:12px}
+  .more a{flex:none;width:96px;text-decoration:none}
+  .more .a{aspect-ratio:2/3;border-radius:10px;background:linear-gradient(160deg,#3A2B14,#1E1710);overflow:hidden}
+  .more img{width:100%;height:100%;object-fit:cover}
+  .more span{font-size:13px;color:var(--ink-2);display:block;margin-top:6px}
+  .foot{margin:26px 24px 0 0;border-top:1px solid var(--line);padding:18px 0 28px 24px;
+    display:flex;gap:14px;align-items:center;font-size:13px;color:var(--muted)}
+  .tmdb-badge{font-weight:700;letter-spacing:.12em;font-size:11px;color:var(--ink);
+    border:1px solid var(--line-2);border-radius:6px;padding:4px 8px;flex:none}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" aria-label="Primary">
+    <div class="brand"><div class="brand-mark">▶</div><div class="brand-name">Marquee</div></div>
+    <div class="nav-label">Browse</div>
+    <button class="nav-item">⌂&nbsp;&nbsp;Home</button>
+    <button class="nav-item">▤&nbsp;&nbsp;Movies</button>
+    <button class="nav-item active" aria-current="page">▦&nbsp;&nbsp;Shows</button>
+    <button class="nav-item">✦&nbsp;&nbsp;Anime</button>
+    <div class="nav-label">Library</div>
+    <button class="nav-item">🔖&nbsp;&nbsp;My List <span class="count num">48</span></button>
+    <button class="nav-item">🕘&nbsp;&nbsp;History</button>
+  </aside>
+
+  <div class="maincol">
+    <div class="titlebar" data-tauri-drag-region>
+      <button class="back" data-tauri-drag-region="false">‹&nbsp; Back&nbsp;&nbsp;<b>Breaking Bad</b></button>
+      <div class="search" role="search">⌕&nbsp; Search…</div>
+      <div class="avatar" aria-label="Profile"></div>
+      <button class="capbtn" aria-label="Minimize" data-tauri-drag-region="false">—</button><button class="capbtn" aria-label="Maximize" data-tauri-drag-region="false">▢</button><button class="capbtn close" aria-label="Close" data-tauri-drag-region="false">✕</button>
+    </div>
+
+    <main class="main">
+      <div class="banner"><img src="https://image.tmdb.org/t/p/w1280/tsRy63Mu5cu8etL1X7ZLyf7UP1M.jpg" alt="" onerror="this.remove()"></div>
+      <div class="detail">
+        <div class="top">
+          <div class="poster"><img src="https://image.tmdb.org/t/p/w500/ggFHVNu6YYI5L9pCfOacjizRGt.jpg" alt="Breaking Bad poster" onerror="this.remove()"></div>
+          <div class="tblock">
+            <div class="eyebrow">AMC · 2008–2013 · CRIME DRAMA</div>
+            <h1>Breaking Bad</h1>
+            <div class="meta"><span class="num">TMDB 8.9</span><span class="num">5 seasons · 62 episodes</span><span class="pill">TV-MA</span><span class="num">47m / ep</span></div>
+            <div class="actions">
+              <button class="btn-play">▶&nbsp; Next · <span class="num">S5 E15 Granite State</span></button>
+              <button class="iconbtn" aria-label="Save to My List" aria-pressed="true" title="In My List">🔖</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cols">
+          <div class="left">
+            <h2 class="sec">Story</h2>
+            <p class="syn">A high-school chemistry teacher diagnosed with inoperable lung cancer turns to manufacturing and selling methamphetamine in order to secure his family's future.</p>
+            <div class="credits"><div><b>Creator</b>Vince Gilligan</div><div><b>Starring</b>Bryan Cranston, Aaron Paul, Anna Gunn</div><div><b>Network</b>AMC</div></div>
+
+            <div class="prog" aria-label="Your progress">
+              <div class="row1"><h3>Your progress</h3><span class="frac num">58 of 62 watched</span></div>
+              <div class="bar" role="img" aria-label="58 of 62 episodes watched"><i></i></div>
+              <div class="row2">
+                <button class="btn-line">✓ Mark S5 E15 watched</button>
+                <button class="btn-line">Mark season 5 watched</button>
+                <span class="rate" aria-label="Your rating: 9 out of 10">Your rating&nbsp;<b class="num">★ 9</b>&nbsp;/ 10</span>
+              </div>
+            </div>
+
+            <h2 class="sec">Episodes</h2>
+            <p class="sec-sub">Season 5 · watched state syncs from Jellyfin / Plex, or set manually</p>
+            <div class="seasons" role="group" aria-label="Season">
+              <button aria-pressed="false">S1</button><button aria-pressed="false">S2</button><button aria-pressed="false">S3</button><button aria-pressed="false">S4</button><button aria-pressed="true">S5</button>
+            </div>
+            <button class="ep"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/tsRy63Mu5cu8etL1X7ZLyf7UP1M.jpg" alt="" onerror="this.remove()"><b class="num">E11</b></span><span><h4>Confessions</h4><p class="dt num">Aug 25, 2013 · 43m</p><p class="st">✓ Watched</p></span><span class="dur num">✓</span></button>
+            <button class="ep"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/tbhdm8UJAb4ViCTsulYFL3lvPby.jpg" alt="" onerror="this.remove()"><b class="num">E12</b></span><span><h4>Rabid Dog</h4><p class="dt num">Sep 1, 2013 · 47m</p><p class="st">✓ Watched</p></span><span class="dur num">✓</span></button>
+            <button class="ep"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/ilRyazdMJwN05exqhwK4tMKBYZs.jpg" alt="" onerror="this.remove()"><b class="num">E13</b></span><span><h4>Tohajiilee</h4><p class="dt num">Sep 8, 2013 · 47m</p><p class="st">✓ Watched</p></span><span class="dur num">✓</span></button>
+            <button class="ep"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/h8gHn0OzBoaefsYseUByqsmEDMY.jpg" alt="" onerror="this.remove()"><b class="num">E14</b></span><span><h4>Ozymandias</h4><p class="dt num">Sep 15, 2013 · 47m</p><p class="st">✓ Watched · <span class="num">15 min left</span> rewatch in progress</p></span><span class="dur num">✓</span></button>
+            <button class="ep next"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/tsRy63Mu5cu8etL1X7ZLyf7UP1M.jpg" alt="" onerror="this.remove()"><b>▶ UP NEXT</b></span><span><h4>Granite State</h4><p class="dt num">Sep 22, 2013 · 53m</p><p class="st">● In My List · unwatched</p></span><span class="dur num">53m</span></button>
+            <button class="ep"><span class="th"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/rAiYTfKGqDCRIIQo664sY9XZIvQ.jpg" alt="" onerror="this.remove()"><b class="num">E16</b></span><span><h4>Felina</h4><p class="dt num">Sep 29, 2013 · 55m</p><p class="st">● In My List · unwatched</p></span><span class="dur num">55m</span></button>
+
+            <h2 class="sec">Where to watch</h2>
+            <p class="sec-sub">Availability by JustWatch · types only, no prices or quality tags</p>
+            <div class="wrow">
+              <div class="wtile hero-t"><div class="box"><img src="https://image.tmdb.org/t/p/w500/wwemzKWzjKYJFfCeiB57q3r4Bcm.png" alt="Netflix"></div><span><b>Stream</b> · subscribed</span></div>
+              <div class="wtile"><div class="box"><img src="https://image.tmdb.org/t/p/w500/pqUTCleNUiTLAVlelGxUgWn1ELh.png" alt="Hulu"></div><span><b>Stream</b></span></div>
+              <div class="wtile"><div class="box"><img src="https://image.tmdb.org/t/p/w500/ifhbNuuVnlwYy5oXA5VIb2YR8AZ.png" alt="Prime Video"></div><span><b>Buy</b> · per episode</span></div>
+              <div class="wtile"><div class="box"><img src="https://image.tmdb.org/t/p/w500/4KAy34EHvRM25Ih8wb82AuGU7zJ.png" alt="Apple TV+"></div><span><b>Buy</b> · per season</span></div>
+            </div>
+          </div>
+
+          <div class="right">
+            <div class="panel"><h3>DETAILS</h3>
+              <div class="fact"><span>Status</span><span>Ended</span></div>
+              <div class="fact"><span>Seasons</span><span class="num">5 · 62 episodes</span></div>
+              <div class="fact"><span>Genres</span><span>Crime · Drama</span></div>
+              <div class="fact"><span>TMDB</span><span class="num">8.9 · 12.4k votes</span></div>
+              <div class="fact"><span>Tracking</span><span>My List · History ✓</span></div>
+            </div>
+            <div class="panel"><h3>MORE LIKE THIS</h3>
+              <div class="more">
+                <a href="#"><span class="a"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/q6y0Go1tsGEsmtFi9DPzxM0o5P.jpg" alt="The Shawshank Redemption"></span><span>Shawshank</span></a>
+                <a href="#"><span class="a"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/pB8BM7pdSp6B6Ih7QZ4DrQ3PmP.jpg" alt="Fight Club"></span><span>Fight Club</span></a>
+                <a href="#"><span class="a"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg" alt="The Matrix"></span><span>The Matrix</span></a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="foot"><span class="tmdb-badge">TMDB</span><span>This product uses the TMDB API but is not endorsed or certified by TMDB. Availability data by JustWatch.</span></div>
+      </div>
+    </main>
+  </div>
+</div>
+<script>
+  window.addEventListener('blur',()=>document.body.classList.add('paused'));
+  window.addEventListener('focus',()=>document.body.classList.remove('paused'));
+  document.addEventListener('visibilitychange',()=>document.body.classList.toggle('paused',document.hidden));
+</script>
+</body>
+</html>

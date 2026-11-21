@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1440">
+<title>Marquee — Ember Cinema · Home</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#0C0906; --bg-2:#14100B; --panel:#171209; --raised:#1E1710;
+    --ink:#F7EFE3; --ink-2:#CBBFA9; --muted:#8A7D68;
+    --ember:#F5A524; --ember-2:#FFD08A; --ember-deep:#B45309;
+    --champagne:#E8C47A;
+    --line:rgba(247,239,227,.09); --line-2:rgba(247,239,227,.14);
+    --glass:rgba(24,18,11,.55);
+    --r-sm:12px; --r-md:16px; --r-lg:20px; --r-xl:24px;
+    --font-ui:'Inter',system-ui,'Segoe UI',sans-serif;
+    --font-display:'Fraunces',Georgia,'Times New Roman',serif;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{background:#000}
+  body{font-family:var(--font-ui);background:var(--bg);color:var(--ink);
+    width:1440px;height:900px;margin:0 auto;overflow:hidden;font-size:14px;
+    -webkit-font-smoothing:antialiased;position:relative}
+  body::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:200;opacity:.5;mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E")}
+  /* ---------- window chrome ---------- */
+  .titlebar{height:44px;display:flex;align-items:center;gap:16px;padding:0 8px 0 20px;
+    background:rgba(12,9,6,.82);backdrop-filter:blur(16px);border-bottom:1px solid var(--line);
+    position:relative;z-index:50;user-select:none}
+  .traffic{display:flex;gap:8px;align-items:center}
+  .traffic i{width:11px;height:11px;border-radius:50%;background:#3A332A;display:block}
+  .search{margin-left:8px;flex:0 1 380px;display:flex;align-items:center;gap:10px;background:rgba(247,239,227,.06);
+    border:1px solid var(--line);border-radius:10px;padding:7px 12px;color:var(--muted);font-size:13px}
+  .search kbd{margin-left:auto;font-family:inherit;font-size:11px;background:rgba(247,239,227,.08);
+    border:1px solid var(--line-2);border-radius:6px;padding:1px 7px;color:var(--ink-2)}
+  .win-actions{margin-left:auto;display:flex;align-items:center;gap:4px}
+  .avatar{width:28px;height:28px;border-radius:50%;margin-right:8px;
+    background:conic-gradient(from 40deg,#F5A524,#B45309,#7C2D12,#F5A524);
+    border:1px solid rgba(255,208,138,.5)}
+  .win-btn{width:46px;height:32px;display:grid;place-items:center;color:var(--ink-2);border-radius:8px;font-size:13px}
+  .win-btn:hover{background:rgba(247,239,227,.08)}
+  .win-btn.close:hover{background:#C42B1C;color:#fff}
+  /* ---------- layout ---------- */
+  .app{display:flex;height:856px}
+  .sidebar{width:232px;flex:none;background:linear-gradient(180deg,#100C07,#0C0906);
+    border-right:1px solid var(--line);padding:20px 14px;display:flex;flex-direction:column;gap:4px}
+  .brand{display:flex;align-items:center;gap:10px;padding:2px 10px 18px}
+  .brand-mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#FFD08A,#F5A524 45%,#7C2D12);
+    display:grid;place-items:center;color:#1A0E02;font-weight:700;box-shadow:0 0 22px rgba(245,165,36,.45)}
+  .brand-name{font-family:var(--font-display);font-size:21px;letter-spacing:.02em}
+  .brand-name em{font-style:normal;color:var(--ember-2)}
+  .nav-label{font-size:10.5px;font-weight:700;letter-spacing:.14em;color:var(--muted);padding:12px 10px 6px}
+  .nav-item{display:flex;align-items:center;gap:12px;padding:9px 10px;border-radius:var(--r-sm);
+    color:var(--ink-2);font-size:13.5px;font-weight:500;cursor:default}
+  .nav-item svg{flex:none;opacity:.85}
+  .nav-item.active{background:linear-gradient(90deg,rgba(245,165,36,.18),rgba(245,165,36,.05));
+    color:var(--ink);box-shadow:inset 2px 0 0 var(--ember)}
+  .nav-item:hover{background:rgba(247,239,227,.05)}
+  .nav-item .count{margin-left:auto;font-size:11px;background:rgba(245,165,36,.16);color:var(--ember-2);
+    border-radius:20px;padding:1px 8px;font-weight:600}
+  .side-card{margin-top:auto;background:var(--glass);border:1px solid var(--line);border-radius:var(--r-md);
+    padding:14px;backdrop-filter:blur(12px)}
+  .side-card h4{font-size:12.5px;margin-bottom:4px}
+  .side-card p{font-size:11.5px;color:var(--muted);line-height:1.5;margin-bottom:10px}
+  .side-card button{width:100%;border:0;border-radius:10px;padding:8px;font:600 12.5px var(--font-ui);
+    background:linear-gradient(180deg,#FFC65C,#F5A524);color:#241102;cursor:pointer}
+  .side-foot{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;padding:12px 10px 0}
+  /* ---------- main ---------- */
+  .main{flex:1;overflow-y:auto;overflow-x:hidden;position:relative;background:
+    radial-gradient(900px 400px at 70% -80px,rgba(245,165,36,.10),transparent 60%),
+    radial-gradient(700px 500px at 110% 30%,rgba(180,83,9,.08),transparent 60%),var(--bg)}
+  .main::-webkit-scrollbar{width:10px}
+  .main::-webkit-scrollbar-thumb{background:#2C2417;border-radius:8px;border:2px solid var(--bg)}
+  /* ---------- hero ---------- */
+  .hero{position:relative;height:452px;margin:20px 24px 0;border-radius:var(--r-xl);overflow:hidden;
+    border:1px solid rgba(255,208,138,.18);box-shadow:0 30px 80px -20px rgba(0,0,0,.8),0 0 60px -30px rgba(245,165,36,.35)}
+  .hero img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .hero .scrim{position:absolute;inset:0;background:
+    linear-gradient(90deg,rgba(8,5,2,.92) 0%,rgba(8,5,2,.72) 34%,rgba(8,5,2,.15) 62%,rgba(8,5,2,.05) 100%),
+    linear-gradient(0deg,rgba(8,5,2,.9) 0%,transparent 38%)}
+  .hero .ember-wash{position:absolute;inset:0;background:radial-gradient(600px 300px at 18% 80%,rgba(245,165,36,.16),transparent 65%);pointer-events:none}
+  .hero-body{position:absolute;left:40px;bottom:38px;right:120px}
+  .eyebrow{display:flex;align-items:center;gap:10px;font-size:11.5px;font-weight:700;letter-spacing:.16em;color:var(--ember-2)}
+  .eyebrow .live{display:inline-flex;align-items:center;gap:6px;background:rgba(245,165,36,.14);
+    border:1px solid rgba(255,208,138,.35);padding:3px 10px;border-radius:20px;letter-spacing:.12em}
+  .eyebrow .live::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ember);
+    box-shadow:0 0 10px var(--ember)}
+  .hero h1{font-family:var(--font-display);font-weight:600;font-size:56px;line-height:1.02;letter-spacing:.01em;margin:12px 0 10px}
+  .hero h1 span{font-style:italic;color:var(--ember-2)}
+  .meta{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--ink-2);margin-bottom:10px}
+  .meta .score{color:var(--ember-2);font-weight:700}
+  .meta .pill{border:1px solid var(--line-2);border-radius:6px;padding:1px 7px;font-size:11px;color:var(--ink-2)}
+  .syn{max-width:520px;font-size:13.5px;line-height:1.6;color:#E4D9C6;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-bottom:18px}
+  .actions{display:flex;gap:12px;align-items:center}
+  .btn{display:inline-flex;align-items:center;gap:9px;border-radius:14px;padding:12px 26px;font:600 14px var(--font-ui);cursor:pointer;border:0}
+  .btn-play{background:linear-gradient(180deg,#FFC65C,#F5A524 60%,#E8930C);color:#241102;
+    box-shadow:0 8px 28px -6px rgba(245,165,36,.6),inset 0 1px 0 rgba(255,255,255,.5)}
+  .btn-play:hover{transform:translateY(-2px);transition:transform 150ms ease-out}
+  .btn-ghost{background:rgba(247,239,227,.08);color:var(--ink);border:1px solid var(--line-2);backdrop-filter:blur(8px)}
+  .btn-ghost:hover{background:rgba(247,239,227,.13)}
+  .hero-nav{position:absolute;right:24px;bottom:34px;display:flex;gap:8px}
+  .hero-nav button{width:38px;height:38px;border-radius:50%;border:1px solid var(--line-2);
+    background:rgba(12,9,6,.5);color:var(--ink);font-size:16px;cursor:pointer;backdrop-filter:blur(8px)}
+  .hero-nav button:hover{border-color:var(--ember);color:var(--ember-2)}
+  .hero-dots{position:absolute;left:40px;bottom:-1px;top:0;display:none}
+  .hero-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(247,239,227,.12)}
+  .hero-progress i{display:block;width:32%;height:100%;background:linear-gradient(90deg,var(--ember-deep),var(--ember),var(--ember-2))}
+  /* ---------- rails ---------- */
+  .rail{padding:26px 0 0 24px}
+  .rail-head{display:flex;align-items:baseline;gap:12px;padding-right:24px;margin-bottom:14px}
+  .rail-head h2{font-family:var(--font-display);font-size:21px;font-weight:600;letter-spacing:.01em}
+  .rail-head h2 small{font-family:var(--font-ui);font-size:12px;color:var(--muted);font-weight:500;margin-left:8px}
+  .rail-head a{margin-left:auto;font-size:12.5px;color:var(--ember-2);font-weight:600;text-decoration:none}
+  .rail-head .chev{display:flex;gap:6px}
+  .rail-head .chev button{width:30px;height:30px;border-radius:50%;border:1px solid var(--line-2);
+    background:transparent;color:var(--ink-2);cursor:pointer;font-size:14px;line-height:1}
+  .rail-head .chev button:hover{border-color:var(--ember);color:var(--ember-2);
+    box-shadow:0 0 14px rgba(245,165,36,.35)}
+  /* service tiles */
+  .services{display:flex;gap:14px;overflow:hidden;padding:2px 24px 6px 0}
+  .svc{flex:1;min-width:150px;height:86px;border-radius:18px;display:flex;align-items:center;justify-content:center;
+    background:linear-gradient(180deg,rgba(247,239,227,.10),rgba(247,239,227,.03));
+    border:1px solid rgba(247,239,227,.12);backdrop-filter:blur(14px);
+    box-shadow:0 6px 24px -8px rgba(0,0,0,.7),inset 0 1px 0 rgba(255,255,255,.09);
+    cursor:pointer;transition:transform 160ms ease-out,box-shadow 160ms ease-out;position:relative;overflow:hidden}
+  .svc::after{content:"";position:absolute;inset:0;background:radial-gradient(120px 60px at 50% 120%,rgba(245,165,36,.22),transparent 70%);opacity:0;transition:opacity 200ms}
+  .svc:hover{transform:translateY(-3px);box-shadow:0 12px 30px -8px rgba(0,0,0,.8),0 0 24px -6px rgba(245,165,36,.5);border-color:rgba(255,208,138,.4)}
+  .svc:hover::after{opacity:1}
+  .svc img{max-height:30px;max-width:104px;object-fit:contain;filter:drop-shadow(0 2px 6px rgba(0,0,0,.6))}
+  /* continue watching */
+  .cards{display:flex;gap:16px;overflow:hidden;padding:2px 24px 4px 0}
+  .cw{flex:none;width:296px;border-radius:var(--r-md);overflow:hidden;background:var(--panel);
+    border:1px solid var(--line);cursor:pointer;transition:transform 160ms ease-out,box-shadow 160ms ease-out}
+  .cw:hover{transform:translateY(-4px) scale(1.015);box-shadow:0 16px 40px -12px rgba(0,0,0,.8),0 0 0 1px rgba(255,208,138,.35),0 0 28px -8px rgba(245,165,36,.45)}
+  .cw .thumb{position:relative;aspect-ratio:16/9;background:#241B0E;overflow:hidden}
+  .cw .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+  .cw .thumb::after{content:"";position:absolute;inset:0;background:linear-gradient(0deg,rgba(8,5,2,.55),transparent 45%)}
+  .cw .remain{position:absolute;left:10px;bottom:8px;z-index:2;font-size:11px;font-weight:600;
+    background:rgba(8,5,2,.72);padding:3px 9px;border-radius:7px;backdrop-filter:blur(6px)}
+  .cw .prov{position:absolute;top:8px;left:8px;z-index:2;height:24px;padding:0 8px;border-radius:7px;
+    background:rgba(8,5,2,.72);backdrop-filter:blur(6px);display:flex;align-items:center}
+  .cw .prov img{max-height:13px;max-width:56px;object-fit:contain}
+  .cw .play{position:absolute;inset:0;z-index:2;display:grid;place-items:center;opacity:0;transition:opacity 160ms}
+  .cw:hover .play{opacity:1}
+  .cw .play span{width:52px;height:52px;border-radius:50%;background:rgba(245,165,36,.94);color:#241102;
+    display:grid;place-items:center;font-size:18px;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+  .cw .bar{height:3px;background:rgba(247,239,227,.12)}
+  .cw .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--ember-deep),var(--ember-2))}
+  .cw .cap{padding:10px 12px 12px}
+  .cw .cap h3{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cw .cap p{font-size:11.5px;color:var(--muted);margin-top:3px}
+  /* trending posters */
+  .poster{flex:none;width:148px;cursor:pointer}
+  .poster .art{position:relative;aspect-ratio:2/3;border-radius:var(--r-md);overflow:hidden;background:#241B0E;
+    border:1px solid var(--line);transition:transform 160ms ease-out,box-shadow 160ms ease-out}
+  .poster:hover .art{transform:translateY(-4px) scale(1.03);box-shadow:0 16px 36px -10px rgba(0,0,0,.85),0 0 0 1px rgba(255,208,138,.4),0 0 26px -6px rgba(245,165,36,.5)}
+  .poster .art img{width:100%;height:100%;object-fit:cover;display:block}
+  .poster .score{position:absolute;top:8px;right:8px;font-size:11px;font-weight:700;background:rgba(8,5,2,.75);
+    padding:3px 8px;border-radius:8px;color:var(--ember-2);backdrop-filter:blur(6px)}
+  .poster h3{font-size:12.5px;font-weight:600;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .poster p{font-size:11px;color:var(--muted);margin-top:2px}
+  /* top 10 */
+  .top10{display:flex;gap:6px;overflow:hidden;padding:2px 24px 8px 0}
+  .t10{flex:none;width:208px;display:flex;align-items:flex-end;cursor:pointer}
+  .t10 .num{font-family:var(--font-display);font-size:96px;font-weight:600;line-height:.8;letter-spacing:-.04em;
+    color:transparent;-webkit-text-stroke:1.5px rgba(232,196,122,.55);margin-right:-14px;z-index:0;flex:none}
+  .t10:hover .num{-webkit-text-stroke:1.5px var(--ember);text-shadow:0 0 30px rgba(245,165,36,.4)}
+  .t10 .art{position:relative;width:112px;aspect-ratio:2/3;border-radius:12px;overflow:hidden;z-index:1;
+    border:1px solid var(--line-2);background:#241B0E;flex:none}
+  .t10 .art img{width:100%;height:100%;object-fit:cover}
+  .t10 h3{font-size:11.5px;font-weight:600;margin:8px 0 0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .foot{padding:22px 24px 30px;color:var(--muted);font-size:11.5px;display:flex;gap:8px;align-items:center}
+  .foot i{width:3px;height:3px;border-radius:50%;background:var(--muted);display:inline-block}
+</style>
+</head>
+<body>
+  <div class="titlebar">
+    <div class="traffic"><i></i><i></i><i></i></div>
+    <div class="search">⌕&nbsp; Search movies, shows, anime… <kbd>Ctrl K</kbd></div>
+    <div class="win-actions">
+      <div class="avatar"></div>
+      <div class="win-btn">—</div><div class="win-btn">▢</div><div class="win-btn close">✕</div>
+    </div>
+  </div>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">▶</div><div class="brand-name">Mar<em>quee</em></div></div>
+      <div class="nav-label">BROWSE</div>
+      <div class="nav-item active"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5 12 3l9 7.5V21H3z"/></svg>Home</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/></svg>Movies</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 21h8"/></svg>Shows</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3c3 4 6 6 6 11a6 6 0 0 1-12 0c0-5 3-7 6-11z"/></svg>Anime</div>
+      <div class="nav-label">LIBRARY</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4h12v16l-6-4-6 4z"/></svg>My List <span class="count">48</span></div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>History</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 21h16"/></svg>Downloads</div>
+      <div class="nav-label">SOURCES</div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>Jellyfin <span class="count">●</span></div>
+      <div class="nav-item"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>Plex</div>
+      <div class="side-card">
+        <h4>Weekend premiere night</h4>
+        <p>3 new episodes from your list drop Friday. Build a queue.</p>
+        <button>Open my queue</button>
+      </div>
+      <div class="side-foot">⚙&nbsp; Settings&nbsp;&nbsp;·&nbsp;&nbsp;? Help</div>
+    </aside>
+
+    <main class="main">
+      <!-- HERO -->
+      <section class="hero">
+        <img class="bg" src="https://image.tmdb.org/t/p/original/xOMo8BRK7PfcJv9JCnx7s5hj0PX.jpg" alt="Dune: Part Two backdrop" onerror="this.style.display='none'">
+        <div class="scrim"></div><div class="ember-wash"></div>
+        <div class="hero-body">
+          <div class="eyebrow"><span class="live">#1 TRENDING</span> CINEMA · SCI-FI EPIC</div>
+          <h1>Dune: <span>Part Two</span></h1>
+          <div class="meta"><span class="score">★ 8.4</span><span>2024</span><span class="pill">PG-13</span><span>2h 46m</span><span>Max · Netflix</span></div>
+          <p class="syn">Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family. Facing a choice between the love of his life and the fate of the known universe, he endeavors to prevent a terrible future only he can foresee.</p>
+          <div class="actions">
+            <button class="btn btn-play">▶&nbsp; Watch Now</button>
+            <button class="btn btn-ghost">＋&nbsp; My List</button>
+            <button class="btn btn-ghost">ⓘ&nbsp; Details</button>
+          </div>
+        </div>
+        <div class="hero-nav"><button>‹</button><button>›</button></div>
+        <div class="hero-progress"><i></i></div>
+      </section>
+
+      <!-- SERVICES -->
+      <section class="rail">
+        <div class="rail-head"><h2>Services <small>9 connected</small></h2><div class="chev"><button>‹</button><button>›</button></div></div>
+        <div class="services">
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/wwemzKWzjKYJFfCeiB57q3r4Bcm.png" alt="Netflix"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/ifhbNuuVnlwYy5oXA5VIb2YR8AZ.png" alt="Prime Video"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/1edZOYAfoyZyZ3rklNSiUpXX30Q.png" alt="Disney+"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/nmU0UMDJB3dRRQSTUqawzF2Od1a.png" alt="HBO Max"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/pqUTCleNUiTLAVlelGxUgWn1ELh.png" alt="Hulu"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/fi83B1oztoS47xxcemFdPMhIzK.png" alt="Paramount+"></div>
+          <div class="svc"><img src="https://image.tmdb.org/t/p/w500/4KAy34EHvRM25Ih8wb82AuGU7zJ.png" alt="Apple TV+"></div>
+        </div>
+      </section>
+
+      <!-- CONTINUE WATCHING -->
+      <section class="rail">
+        <div class="rail-head"><h2>Continue Watching <small>pick up where you left off</small></h2><a href="#">See all →</a><div class="chev"><button>‹</button><button>›</button></div></div>
+        <div class="cards">
+          <div class="cw">
+            <div class="thumb"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/tsRy63Mu5cu8etL1X7ZLyf7UP1M.jpg" alt="Breaking Bad" onerror="this.style.display='none'"><div class="prov"><img src="https://image.tmdb.org/t/p/w500/wwemzKWzjKYJFfCeiB57q3r4Bcm.png" alt="Netflix"></div><div class="remain">22 min left</div><div class="play"><span>▶</span></div></div>
+            <div class="bar"><i style="width:68%"></i></div>
+            <div class="cap"><h3>Breaking Bad</h3><p>S5 E14 · Ozymandias</p></div>
+          </div>
+          <div class="cw">
+            <div class="thumb"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/tbhdm8UJAb4ViCTsulYFL3lvPby.jpg" alt="Mad Max: Fury Road" onerror="this.style.display='none'"><div class="prov"><img src="https://image.tmdb.org/t/p/w500/nmU0UMDJB3dRRQSTUqawzF2Od1a.png" alt="Max"></div><div class="remain">41 min left</div><div class="play"><span>▶</span></div></div>
+            <div class="bar"><i style="width:44%"></i></div>
+            <div class="cap"><h3>Mad Max: Fury Road</h3><p>Movie · 1h 12m in</p></div>
+          </div>
+          <div class="cw">
+            <div class="thumb"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/h8gHn0OzBoaefsYseUByqsmEDMY.jpg" alt="John Wick 4" onerror="this.style.display='none'"><div class="prov"><img src="https://image.tmdb.org/t/p/w500/fi83B1oztoS47xxcemFdPMhIzK.png" alt="Paramount+"></div><div class="remain">1h 05m left</div><div class="play"><span>▶</span></div></div>
+            <div class="bar"><i style="width:31%"></i></div>
+            <div class="cap"><h3>John Wick: Chapter 4</h3><p>Movie · 58m in</p></div>
+          </div>
+          <div class="cw">
+            <div class="thumb"><img loading="lazy" src="https://image.tmdb.org/t/p/w780/ilRyazdMJwN05exqhwK4tMKBYZs.jpg" alt="Blade Runner 2049" onerror="this.style.display='none'"><div class="prov"><img src="https://image.tmdb.org/t/p/w500/pqUTCleNUiTLAVlelGxUgWn1ELh.png" alt="Hulu"></div><div class="remain">1h 48m left</div><div class="play"><span>▶</span></div></div>
+            <div class="bar"><i style="width:18%"></i></div>
+            <div class="cap"><h3>Blade Runner 2049</h3><p>Movie · 29m in</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TRENDING -->
+      <section class="rail">
+        <div class="rail-head"><h2>Trending Now <small>updated hourly</small></h2><a href="#">See all →</a><div class="chev"><button>‹</button><button>›</button></div></div>
+        <div class="cards">
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg" alt="Dune: Part Two"><span class="score">★ 8.4</span></div><h3>Dune: Part Two</h3><p>2024 · Sci-Fi</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/8Gxv8gSFCU0XGDykEGv7zR1n2ua.jpg" alt="Oppenheimer"><span class="score">★ 8.1</span></div><h3>Oppenheimer</h3><p>2023 · Drama</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/ggFHVNu6YYI5L9pCfOacjizRGt.jpg" alt="Breaking Bad"><span class="score">★ 8.9</span></div><h3>Breaking Bad</h3><p>2008 · Crime</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg" alt="Interstellar"><span class="score">★ 8.5</span></div><h3>Interstellar</h3><p>2014 · Sci-Fi</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/39wmItIWsg5sZMyRUHLkWBcuVCM.jpg" alt="Spirited Away"><span class="score">★ 8.5</span></div><h3>Spirited Away</h3><p>2001 · Anime</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/udDclJoHjfjb8Ekgsd4FDteOkCU.jpg" alt="Joker"><span class="score">★ 8.1</span></div><h3>Joker</h3><p>2019 · Crime</p></div>
+          <div class="poster"><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/vZloFAK7NmvMGKE7VkF5UHaz0I.jpg" alt="John Wick 4"><span class="score">★ 7.7</span></div><h3>John Wick: Ch. 4</h3><p>2023 · Action</p></div>
+        </div>
+      </section>
+
+      <!-- TOP 10 -->
+      <section class="rail">
+        <div class="rail-head"><h2>Top 10 Tonight <small>across your services</small></h2><div class="chev"><button>‹</button><button>›</button></div></div>
+        <div class="top10">
+          <div class="t10"><div class="num">1</div><div><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg" alt="Dune 2"></div><h3>Dune: Part Two</h3></div></div>
+          <div class="t10"><div class="num">2</div><div><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/qJ2tW6WMUDux911r6m7haRef0WH.jpg" alt="Dark Knight"></div><h3>The Dark Knight</h3></div></div>
+          <div class="t10"><div class="num">3</div><div><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/ggFHVNu6YYI5L9pCfOacjizRGt.jpg" alt="Breaking Bad"></div><h3>Breaking Bad</h3></div></div>
+          <div class="t10"><div class="num">4</div><div><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/d5NXSklXo0qyIYkgV94XAgMIckC.jpg" alt="Dune"></div><h3>Dune</h3></div></div>
+          <div class="t10"><div class="num">5</div><div><div class="art"><img loading="lazy" src="https://image.tmdb.org/t/p/w342/gajva2L0rPYkEWjzgFlBXCAVBE5.jpg" alt="BR2049"></div><h3>Blade Runner 2049</h3></div></div>
+        </div>
+      </section>
+
+      <div class="foot"><span>Metadata by TMDB</span><i></i><span>No content is hosted in Marquee</span><i></i><span>v0.1 design mock · Ember Cinema</span></div>
+    </main>
+  </div>
+</body>
+</html>
