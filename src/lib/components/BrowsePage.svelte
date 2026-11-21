@@ -1,9 +1,23 @@
-<script lang="ts">
-  import { onMount } from "svelte";
-  import { catalogue } from "../data/catalogue.svelte";
+﻿<script lang="ts">
+  import {
+    catalogBrowse,
+    describeApiError,
+    isOfflineError,
+    toCatalogueTitle,
+    type BrowsePage as BrowsePayload,
+    type CatalogueTitle,
+  } from "../api";
+  import {
+    BROWSE_REGIONS,
+    BROWSE_SORTS,
+    browseYears,
+    genresFor,
+    type BrowseSort,
+  } from "../browse";
   import { providerById } from "../data/demo";
-  import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import { browsePool } from "../state/browse.svelte";
+  import type { ProviderId } from "../types";
   import AttributionFooter from "./AttributionFooter.svelte";
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -17,9 +31,26 @@
     scope: "film" | "series" | "anime";
   } = $props();
 
-  onMount(() => {
-    void catalogue.load();
-  });
+  const browseScope = $derived(scope === "film" ? "movie" : scope);
+
+  let items = $state<CatalogueTitle[]>([]);
+  let status = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let loadingMore = $state(false);
+  let error = $state("");
+  let offline = $state(false);
+  let stale = $state(false);
+  let demo = $state(true);
+  let page = $state(1);
+  let totalPages = $state(1);
+  let totalResults = $state(0);
+  let hasNext = $state(false);
+  let source = $state("");
+  let region = $state(app.region);
+  let genre = $state<number | "all">("all");
+  let year = $state<number | "all">("all");
+  let sort = $state<BrowseSort>("popular");
+  let seq = 0;
+  let lastKey = "";
 
   const config = $derived.by(() => {
     switch (scope) {
@@ -30,6 +61,7 @@
           subtitle: "Films across the services you already use.",
           noun: "film",
           plural: "films",
+          icon: "film" as const,
         };
       case "series":
         return {
@@ -38,30 +70,154 @@
           subtitle: "Series, seasons and the next episode.",
           noun: "series",
           plural: "series",
+          icon: "tv" as const,
         };
       case "anime":
         return {
           label: "Anime",
           eyebrow: "Browse",
-          subtitle: "Animation from Japan and beyond.",
+          subtitle: "Animation from Japan, through TMDB. AniList mapping comes later.",
           noun: "anime title",
           plural: "anime titles",
+          icon: "sparkles" as const,
         };
     }
   });
 
+  const genreOptions = $derived(genresFor(browseScope));
+  const years = $derived(browseYears());
+  const localSource = $derived(
+    app.activeSource === "jellyfin" || app.activeSource === "plex",
+  );
+  const requestService = $derived(
+    app.activeSource === "all" || localSource ? null : app.activeSource,
+  );
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
-  const ready = $derived(
-    catalogue.status === "ready" || catalogue.titles.length > 0,
+  const filterKey = $derived(
+    [
+      browseScope,
+      app.region,
+      app.activeSource,
+      genre,
+      year,
+      sort,
+    ].join("|"),
   );
-  const failed = $derived(catalogue.status === "error");
-  const items = $derived(
-    catalogue.titles
-      .filter((title) => title.kind === scope)
-      .filter((title) => app.matchesSource(title, app.activeSource)),
-  );
+
+  $effect(() => {
+    const key = filterKey;
+    if (key === lastKey) return;
+    lastKey = key;
+    void loadFirst();
+  });
+
+  async function loadFirst(): Promise<void> {
+    const run = ++seq;
+    status = "loading";
+    error = "";
+    offline = false;
+    loadingMore = false;
+    try {
+      const payload = await catalogBrowse({
+        kind: browseScope,
+        region: app.region,
+        service: requestService,
+        genre: genre === "all" ? null : genre,
+        year: year === "all" ? null : year,
+        sort,
+        page: 1,
+        perPage: 20,
+      });
+      if (run !== seq) return;
+      apply(payload, false);
+    } catch (cause) {
+      if (run !== seq) return;
+      fail(cause);
+    }
+  }
+
+  async function loadMore(): Promise<void> {
+    if (!hasNext || status === "loading" || loadingMore) return;
+    const run = seq;
+    loadingMore = true;
+    try {
+      const payload = await catalogBrowse({
+        kind: browseScope,
+        region: app.region,
+        service: requestService,
+        genre: genre === "all" ? null : genre,
+        year: year === "all" ? null : year,
+        sort,
+        page: page + 1,
+        perPage: 20,
+      });
+      if (run !== seq) return;
+      apply(payload, true);
+    } catch (cause) {
+      if (run !== seq) return;
+      fail(cause);
+    } finally {
+      if (run === seq) loadingMore = false;
+    }
+  }
+
+  function apply(payload: BrowsePayload, append: boolean): void {
+    const mapped = payload.items.map(toCatalogueTitle);
+    const seen = new Set(append ? items.map((item) => item.id) : []);
+    const nextItems = append
+      ? [...items, ...mapped.filter((item) => !seen.has(item.id))]
+      : mapped;
+    items = nextItems;
+    page = payload.page;
+    totalPages = payload.totalPages;
+    totalResults = payload.totalResults;
+    hasNext = payload.hasNext;
+    source = payload.source;
+    region = payload.region;
+    stale = payload.stale;
+    demo = payload.demo;
+    error = "";
+    offline = false;
+    status = "ready";
+    browsePool.remember(mapped);
+  }
+
+  function fail(cause: unknown): void {
+    error = describeApiError(cause);
+    offline = isOfflineError(cause);
+    status = items.length > 0 ? "ready" : "error";
+    loadingMore = false;
+  }
+
+  function retry(): void {
+    void loadFirst();
+  }
+
+  function setService(value: string): void {
+    app.setSourceFilter(value === "all" ? "all" : (value as ProviderId));
+  }
+
+  function setRegion(value: string): void {
+    void app.setRegion(value);
+  }
+
+  function resetFilters(): void {
+    genre = "all";
+    year = "all";
+    sort = "popular";
+    if (app.activeSource !== "all") {
+      app.setSourceFilter("all");
+    }
+  }
+
+  function resetAll(): void {
+    resetFilters();
+    if (app.region !== "US") {
+      void app.setRegion("US");
+    }
+  }
 </script>
 
 <div class="page">
@@ -70,60 +226,185 @@
     <h1 class="page-title">{config.label}</h1>
     <p class="subtitle">{config.subtitle}</p>
     <div class="head-meta">
-      {#if ready}
-        <span class="num">{items.length} {config.plural}</span>
+      {#if status === "ready" || items.length > 0}
+        <span class="num">
+          {totalResults} {totalResults === 1 ? config.noun : config.plural}
+        </span>
       {/if}
-      {#if sourceName}
+      {#if source}
         <span class="dot" aria-hidden="true">·</span>
-        <span>Filtering by <b>{sourceName}</b></span>
-        <button class="clear" onclick={() => app.setSourceFilter("all")}>Clear</button>
+        <span>Source: <b>{source}</b></span>
       {/if}
+      <span class="dot" aria-hidden="true">·</span>
+      <span>Region: <b>{region}</b></span>
     </div>
   </header>
 
-  <div class="scaffold-note">
-    <Icon name="info" size={17} />
-    <p>
-      {catalogue.demo
-        ? "Catalogue browsing is scaffolded. Paging, sorting and full TMDB discovery come next."
-        : "Browsing covers the titles loaded on Home. Paging, sorting and full TMDB discovery come next."}
-    </p>
-  </div>
+  <section class="filters" aria-label={`${config.label} filters`}>
+    <label class="field">
+      <span>Service</span>
+      <select
+        value={app.activeSource === "all" || localSource ? "all" : app.activeSource}
+        onchange={(event) => setService(event.currentTarget.value)}
+      >
+        <option value="all">All services</option>
+        {#each app.subscribed as id}
+          <option value={id}>{providerById(id).name}</option>
+        {/each}
+        {#if app.activeSource !== "all" && !app.subscribed.includes(app.activeSource) && !localSource}
+          <option value={app.activeSource}>{providerById(app.activeSource).name}</option>
+        {/if}
+      </select>
+    </label>
 
-  {#if failed}
+    <label class="field">
+      <span>Genre</span>
+      <select
+        value={genre}
+        onchange={(event) => {
+          const value = event.currentTarget.value;
+          genre = value === "all" ? "all" : Number(value);
+        }}
+      >
+        <option value="all">Any genre</option>
+        {#each genreOptions as option}
+          <option value={option.id}>{option.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Year</span>
+      <select
+        value={year}
+        onchange={(event) => {
+          const value = event.currentTarget.value;
+          year = value === "all" ? "all" : Number(value);
+        }}
+      >
+        <option value="all">Any year</option>
+        {#each years as option}
+          <option value={option}>{option}</option>
+        {/each}
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Sort</span>
+      <select
+        value={sort}
+        onchange={(event) => {
+          sort = event.currentTarget.value as BrowseSort;
+        }}
+      >
+        {#each BROWSE_SORTS as option}
+          <option value={option.id}>{option.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    <label class="field region">
+      <span>Region</span>
+      <select value={app.region} onchange={(event) => setRegion(event.currentTarget.value)}>
+        {#each BROWSE_REGIONS as option}
+          <option value={option.id}>{option.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    <button class="reset" onclick={resetFilters}>
+      <Icon name="refresh" size={14} />
+      <span>Reset filters</span>
+    </button>
+  </section>
+
+  {#if localSource && sourceName}
+    <div class="status-row">
+      <span class="status-badge">Local source</span>
+      <span>
+        {sourceName} is active. TMDB discovery only filters streaming services, so this
+        page shows all services until the server client lands.
+      </span>
+    </div>
+  {/if}
+
+  {#if demo}
     <div class="notice-wrap">
       <DataNotice
-        title={catalogue.offline ? "You are offline" : "The catalogue could not load"}
-        body={catalogue.error}
-        actionLabel="Try again"
-        onAction={() => void catalogue.load(true)}
+        title="Demo catalogue"
+        body="Filters run over the sample titles. Add a TMDB key in Settings for live discovery and real service filters."
+        tone="info"
       />
     </div>
   {/if}
 
-  {#if !ready && !failed}
-    <p class="sr-only" role="status">Loading the demo catalogue</p>
-    <div class="skeleton-wrap"><SkeletonRail variant="poster" count={7} /></div>
+  {#if stale}
+    <div class="status-row">
+      <span class="status-badge">Stale cache</span>
+      <span>These results came from the local TMDB cache.</span>
+      <button class="status-retry" onclick={retry}>Refresh</button>
+    </div>
+  {/if}
+
+  {#if error && items.length > 0}
+    <div class="notice-wrap">
+      <DataNotice
+        title={offline ? "You are offline" : "More results could not load"}
+        body={`${error} Showing the results already loaded.`}
+        actionLabel="Try again"
+        onAction={retry}
+        tone="warning"
+      />
+    </div>
+  {/if}
+
+  {#if status === "loading" && items.length === 0}
+    <p class="sr-only" role="status">Loading {config.plural}</p>
+    <div class="skeleton-wrap"><SkeletonRail variant="poster" count={10} /></div>
+  {:else if status === "error" && items.length === 0}
+    <DataNotice
+      title={offline ? "You are offline" : "The catalogue could not load"}
+      body={`${error} Check your connection or change the region and filters.`}
+      actionLabel="Try again"
+      onAction={retry}
+      secondaryLabel={app.liveData ? "Use demo catalogue" : undefined}
+      onSecondary={app.liveData ? () => app.useDemoCatalogue() : undefined}
+    />
   {:else if items.length === 0}
     <PageEmpty
-      icon={scope === "film" ? "film" : scope === "series" ? "tv" : "sparkles"}
-      title={sourceName ? `No ${config.noun} on ${sourceName}` : `No ${config.noun} yet`}
-      body={sourceName
-        ? "This shelf has nothing for that source. Clear the filter to see the whole catalogue."
-        : catalogue.demo
-          ? "The demo catalogue has no titles in this section."
-          : "The loaded catalogue has no titles in this section yet."}
-      primaryLabel={sourceName ? "Clear filter" : "Go Home"}
-      onPrimary={() => {
-        if (sourceName) app.setSourceFilter("all");
-        else router.navigate("/home");
-      }}
+      icon={config.icon}
+      title={
+        sourceName
+          ? `No ${config.noun} on ${sourceName}`
+          : `No ${config.noun} with these filters`
+      }
+      body={
+        sourceName
+          ? "TMDB has nothing for this service and filter set in this region. Clear the filters to widen the search."
+          : "Try another genre, year or sort. The region matters too: availability differs by country."
+      }
+      primaryLabel="Reset filters"
+      onPrimary={resetFilters}
+      secondaryLabel="Reset region too"
+      onSecondary={resetAll}
     />
   {:else}
-    <div class="shelf">
+    <div class="shelf" aria-live="polite">
       {#each items as title (title.id)}
         <PosterCard {title} />
       {/each}
+    </div>
+
+    <div class="pager">
+      <span class="num">Page {page} of {totalPages}</span>
+      {#if hasNext}
+        <button class="button-line" onclick={() => void loadMore()} disabled={loadingMore}>
+          {loadingMore ? "Loading..." : "Load more"}
+          <Icon name="chevron-right" size={15} />
+        </button>
+      {:else}
+        <span class="end">End of the shelf.</span>
+      {/if}
     </div>
   {/if}
 
@@ -132,7 +413,7 @@
 
 <style>
   .browse-head {
-    margin-bottom: 22px;
+    margin-bottom: 20px;
   }
 
   .subtitle {
@@ -160,35 +441,101 @@
     color: var(--muted);
   }
 
-  .clear {
-    padding: 2px 7px;
-    border: 1px solid var(--line-strong);
-    border-radius: 5px;
-    color: var(--ink-2);
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-panel);
+    background: var(--panel);
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 132px;
+  }
+
+  .field.region {
+    min-width: 150px;
+  }
+
+  .field span {
+    color: var(--muted);
     font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+
+  select {
+    height: 36px;
+    padding: 0 30px 0 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    background: var(--raised);
+    color: var(--ink);
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  select:hover,
+  select:focus-visible {
+    border-color: var(--ink-2);
+  }
+
+  .reset {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 36px;
+    margin-left: auto;
+    padding: 0 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    color: var(--ink-2);
+    font-size: 13px;
     font-weight: 600;
   }
 
-  .clear:hover {
+  .reset:hover {
     border-color: var(--ink-2);
     color: var(--ink);
   }
 
-  .scaffold-note {
+  .status-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 9px;
-    padding: 10px 13px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--panel);
+    gap: 8px 10px;
+    margin-top: 16px;
     color: var(--muted);
     font-size: 13px;
   }
 
-  .scaffold-note :global(svg) {
-    flex: none;
+  .status-badge {
+    padding: 2px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
     color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+
+  .status-retry {
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .notice-wrap {
+    margin-top: 16px;
   }
 
   .shelf {
@@ -203,8 +550,22 @@
     margin-top: 24px;
   }
 
-  .notice-wrap {
-    margin-top: 16px;
+  .pager {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-top: 28px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .pager .button-line {
+    margin-left: auto;
+  }
+
+  .end {
+    margin-left: auto;
+    color: var(--muted);
   }
 
   @media (max-width: 1180px) {

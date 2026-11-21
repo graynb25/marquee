@@ -58,6 +58,67 @@ export function pluralize(value: number, singular: string, plural: string): stri
   return value === 1 ? singular : plural;
 }
 
+export function dateFromIso(value: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day, 12, 0, 0, 0);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+export function localDateKey(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function formatAirDate(value: string): string {
+  const date = dateFromIso(value);
+  if (!date) return value;
+  return new Intl.DateTimeFormat("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  }).format(date);
+}
+
+export function formatAirDateLong(value: string): string {
+  const date = dateFromIso(value);
+  if (!date) return value;
+  return new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  }).format(date);
+}
+
+export function dayDifference(value: string, now = new Date()): number | null {
+  const date = dateFromIso(value);
+  if (!date) return null;
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
+  return Math.round((date.getTime() - today.getTime()) / 86_400_000);
+}
+
+export function countdownLabel(value: string, now = new Date()): string {
+  const days = dayDifference(value, now);
+  if (days === null) return "Date unknown";
+  if (days === 0) return "Today";
+  if (days === 1) return "Tomorrow";
+  if (days > 1) return `in ${days} days`;
+  if (days === -1) return "Yesterday";
+  return `aired ${Math.abs(days)} days ago`;
+}
+
 export function formatHistoryWhen(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "Unknown time";
   const date = new Date(seconds * 1000);

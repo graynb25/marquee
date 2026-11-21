@@ -25,6 +25,15 @@
     void home.load();
   });
 
+  let catalogueEpoch = app.catalogueEpoch;
+  $effect(() => {
+    const epoch = app.catalogueEpoch;
+    if (epoch !== catalogueEpoch) {
+      catalogueEpoch = epoch;
+      void home.load();
+    }
+  });
+
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
@@ -147,6 +156,25 @@
   {/if}
 
   <ServiceStrip />
+
+  {#if app.demo}
+    <div class="status-row">
+      <span class="status-badge">Demo catalogue</span>
+      <span>Artwork and progress are sample data. Add a TMDB key in Settings for live discovery.</span>
+    </div>
+  {/if}
+
+  {#if home.continueError && !app.demo}
+    <div class="notice-wrap">
+      <DataNotice
+        title={home.continueOffline ? "Continue list is offline" : "Continue list could not load"}
+        body={home.continueError}
+        actionLabel="Try again"
+        onAction={retry}
+        tone="warning"
+      />
+    </div>
+  {/if}
 
   {#if catalogue.status === "error"}
     <div class="notice-wrap">

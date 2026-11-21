@@ -5,6 +5,7 @@
   import { router } from "../router.svelte";
   import { flattenResults, searchLocal, type SearchHit } from "../search";
   import { app } from "../state/app.svelte";
+  import { browsePool } from "../state/browse.svelte";
   import Icon from "./Icon.svelte";
 
   let inputEl: HTMLInputElement | undefined = $state();
@@ -13,13 +14,19 @@
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
 
-  const pool = $derived(
-    catalogue.titles.length > 0
-      ? catalogue.titles
-      : app.demo
-        ? demoTitles
-        : [],
-  );
+  const pool = $derived.by(() => {
+    const base =
+      catalogue.titles.length > 0
+        ? catalogue.titles
+        : app.demo
+          ? demoTitles
+          : [];
+    const seen = new Set(base.map((title) => title.id));
+    return [
+      ...base,
+      ...browsePool.titles.filter((title) => !seen.has(title.id)),
+    ];
+  });
   const results = $derived(searchLocal(query, pool));
   const flat = $derived(flattenResults(results));
 

@@ -15,6 +15,7 @@ import {
   trendingIds,
   upNextSeeds,
 } from "./data/demo";
+import { genreLabel, kindForScope, type BrowseScope, type BrowseSort } from "./browse";
 import { providerLogoUrl } from "./data/tmdb";
 import { isTauri } from "./ipc";
 import type { AppInfo as ShellAppInfo } from "./ipc";
@@ -277,6 +278,81 @@ export interface SearchInput {
   kind?: MediaKind;
 }
 
+export interface BrowseInput {
+  kind: BrowseScope;
+  region?: string;
+  language?: string;
+  service?: string | null;
+  genre?: number | null;
+  year?: number | null;
+  sort?: BrowseSort;
+  page?: number;
+  perPage?: number;
+}
+
+export interface BrowsePage {
+  items: ApiTitleSummary[];
+  page: number;
+  totalPages: number;
+  totalResults: number;
+  hasNext: boolean;
+  perPage: number;
+  kind: BrowseScope;
+  region: string;
+  source: string;
+  stale: boolean;
+  demo: boolean;
+}
+
+export interface ContinueListInput {
+  includeCompleted?: boolean;
+  limit?: number;
+}
+
+export interface ApiContinueEntry {
+  title: ApiTitleSummary;
+  progress: ProgressSummary | null;
+  nextEpisode: ApiNextUp | null;
+  totalEpisodes: number;
+  lastSource: string;
+  updatedAt: number;
+}
+
+export interface CalendarInput {
+  from?: string;
+  to?: string;
+  days?: number;
+  timezoneOffsetMinutes?: number;
+  region?: string;
+}
+
+export interface ApiCalendarEntry {
+  id: string;
+  title: ApiTitleSummary;
+  season: number;
+  episode: number;
+  name: string;
+  overview: string;
+  stillPath: string | null;
+  airDate: string;
+  airsAt: number;
+  kind: "next" | "last";
+  beyondWindow: boolean;
+}
+
+export interface CalendarPayload {
+  entries: ApiCalendarEntry[];
+  windowStart: number;
+  windowEnd: number;
+  fromDate: string;
+  toDate: string;
+  region: string;
+  timezoneOffset: number;
+  source: string;
+  stale: boolean;
+  demo: boolean;
+}
+
 export interface TitleDetailInput {
   id: string;
 }
@@ -415,6 +491,14 @@ export interface CatalogueHistoryEntry extends Omit<ApiHistoryEntry, "title"> {
   title: CatalogueTitle;
 }
 
+export interface CatalogueContinueEntry extends Omit<ApiContinueEntry, "title"> {
+  title: CatalogueTitle;
+}
+
+export interface CatalogueCalendarEntry extends Omit<ApiCalendarEntry, "title"> {
+  title: CatalogueTitle;
+}
+
 const DEMO_NOW = Math.floor(Date.now() / 1000);
 
 let demoCatalogueOverride = false;
@@ -485,6 +569,30 @@ export async function catalogSearch(input: SearchInput): Promise<SearchPage> {
   return withDemo(
     () => call<SearchPage>("catalog_search", { input }),
     () => demoSearch(input),
+  );
+}
+
+export async function catalogBrowse(input: BrowseInput): Promise<BrowsePage> {
+  return withDemo(
+    () => call<BrowsePage>("catalog_browse", { input }),
+    () => demoBrowse(input),
+  );
+}
+
+export async function continueList(
+  input?: ContinueListInput,
+  demo = false,
+): Promise<ApiContinueEntry[]> {
+  if (demo || demoCatalogueOverride || !isTauri()) {
+    return demoContinueList(input);
+  }
+  return call<ApiContinueEntry[]>("continue_list", { input: input ?? null });
+}
+
+export async function calendarRange(input: CalendarInput): Promise<CalendarPayload> {
+  return withDemo(
+    () => call<CalendarPayload>("calendar", { input }),
+    () => demoCalendar(input),
   );
 }
 
@@ -633,6 +741,24 @@ export function toCatalogueLibraryEntry(entry: ApiLibraryEntry): CatalogueLibrar
 }
 
 export function toCatalogueHistoryEntry(entry: ApiHistoryEntry): CatalogueHistoryEntry {
+  return {
+    ...entry,
+    title: toCatalogueTitle(entry.title),
+  };
+}
+
+export function toCatalogueContinueEntry(
+  entry: ApiContinueEntry,
+): CatalogueContinueEntry {
+  return {
+    ...entry,
+    title: toCatalogueTitle(entry.title),
+  };
+}
+
+export function toCatalogueCalendarEntry(
+  entry: ApiCalendarEntry,
+): CatalogueCalendarEntry {
   return {
     ...entry,
     title: toCatalogueTitle(entry.title),
@@ -891,6 +1017,194 @@ function demoSearch(input: SearchInput): SearchPage {
     totalResults: matches.length,
     items: matches.map(demoSummary),
     localOnly: true,
+    stale: false,
+    demo: true,
+  };
+}
+
+function demoBrowse(input: BrowseInput): BrowsePage {
+  const kind = kindForScope(input.kind);
+  const label = input.genre ? genreLabel(input.kind, input.genre) : undefined;
+  let items = titles.filter((title) => {
+    if (title.kind !== kind) return false;
+    if (input.service && isProviderId(input.service) && !title.providers.includes(input.service)) {
+      return false;
+    }
+    if (input.year && title.year !== input.year) return false;
+    if (label) {
+      const wanted = label.toLowerCase();
+      if (!title.genres.some((genre) => genre.toLowerCase() === wanted)) return false;
+    }
+    return true;
+  });
+
+  switch (input.sort ?? "popular") {
+    case "rating":
+      items = [...items].sort((left, right) => right.score - left.score);
+      break;
+    case "recent":
+      items = [...items].sort((left, right) => right.year - left.year);
+      break;
+    case "title":
+      items = [...items].sort((left, right) => left.title.localeCompare(right.title));
+      break;
+    default:
+      items = [...items].sort(
+        (left, right) => right.votes - left.votes || right.score - left.score,
+      );
+  }
+
+  const perPage = Math.min(20, Math.max(6, input.perPage ?? 20));
+  const page = Math.min(500, Math.max(1, input.page ?? 1));
+  const totalPages = Math.max(1, Math.ceil(items.length / perPage));
+  const start = (page - 1) * perPage;
+  return {
+    items: items.slice(start, start + perPage).map(demoSummary),
+    page,
+    totalPages,
+    totalResults: items.length,
+    hasNext: page < totalPages,
+    perPage,
+    kind: input.kind,
+    region: input.region ?? "US",
+    source: input.kind === "anime" ? "Demo anime" : "Demo catalogue",
+    stale: false,
+    demo: true,
+  };
+}
+
+function demoContinueNext(
+  titleId: string,
+): ApiNextUp | null {
+  const seed = upNextSeeds.find((item) => item.titleId === titleId);
+  if (!seed) return null;
+  return {
+    episodeId: seed.id,
+    season: seed.season,
+    episode: seed.number,
+    name: seed.episodeTitle,
+    stillPath: seed.stillPath,
+    airDate: null,
+  };
+}
+
+function demoContinueList(input?: ContinueListInput): ApiContinueEntry[] {
+  const includeCompleted = input?.includeCompleted ?? false;
+  const limit = Math.min(20, Math.max(1, input?.limit ?? 20));
+  const entries = new Map<string, ApiContinueEntry>();
+  let order = 0;
+
+  for (const seed of resumeSeeds) {
+    const title = titleById(seed.titleId);
+    const progress = demoProgress(seed.titleId);
+    if (!title || !progress) continue;
+    const nextEpisode = demoContinueNext(seed.titleId);
+    const completed =
+      progress.durationSec > 0 &&
+      progress.percent >= (title.kind === "film" ? 90 : 80);
+    if (!includeCompleted && completed && !nextEpisode) continue;
+    entries.set(title.id, {
+      title: demoSummary(title),
+      progress,
+      nextEpisode,
+      totalEpisodes: title.episodeCount ?? 0,
+      lastSource: "manual",
+      updatedAt: DEMO_NOW - order++ * 3600,
+    });
+  }
+
+  for (const seed of upNextSeeds) {
+    if (entries.has(seed.titleId)) continue;
+    const title = titleById(seed.titleId);
+    if (!title) continue;
+    entries.set(title.id, {
+      title: demoSummary(title),
+      progress: null,
+      nextEpisode: demoContinueNext(seed.titleId),
+      totalEpisodes: title.episodeCount ?? 0,
+      lastSource: "demo",
+      updatedAt: DEMO_NOW - order++ * 3600,
+    });
+  }
+
+  return [...entries.values()]
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, limit);
+}
+
+function demoDay(daysAhead: number): { airDate: string; airsAt: number } {
+  const date = new Date();
+  date.setHours(12, 0, 0, 0);
+  date.setDate(date.getDate() + daysAhead);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return {
+    airDate: `${year}-${month}-${day}`,
+    airsAt: Math.floor(Date.UTC(year, date.getMonth(), date.getDate()) / 1000),
+  };
+}
+
+function demoCalendar(input: CalendarInput): CalendarPayload {
+  const scheduled: {
+    titleId: string;
+    season: number;
+    episode: number;
+    name: string;
+    daysAhead: number;
+    kind: "next" | "last";
+  }[] = [
+    { titleId: "arcane", season: 2, episode: 3, name: "Episode 3", daysAhead: 0, kind: "last" },
+    { titleId: "severance", season: 2, episode: 4, name: "Woe's Hollow", daysAhead: 1, kind: "next" },
+    { titleId: "the-bear", season: 4, episode: 1, name: "Groundhogs", daysAhead: 2, kind: "next" },
+    { titleId: "frieren", season: 1, episode: 28, name: "Episode 28", daysAhead: 3, kind: "last" },
+    { titleId: "andor", season: 2, episode: 3, name: "Harvest", daysAhead: 4, kind: "next" },
+    { titleId: "arcane", season: 2, episode: 4, name: "Paint the Town Blue", daysAhead: 6, kind: "next" },
+    { titleId: "frieren", season: 1, episode: 29, name: "Episode 29", daysAhead: 8, kind: "next" },
+    { titleId: "breaking-bad", season: 5, episode: 15, name: "Granite State", daysAhead: 10, kind: "next" },
+  ];
+
+  const days = Math.min(31, Math.max(1, input.days ?? 7));
+  const fromDate = input.from ?? demoDay(0).airDate;
+  const toDate = input.to ?? demoDay(days - 1).airDate;
+  const entries: ApiCalendarEntry[] = [];
+
+  for (const item of scheduled) {
+    const title = titleById(item.titleId);
+    if (!title) continue;
+    const day = demoDay(item.daysAhead);
+    const beyondWindow = day.airDate > toDate;
+    entries.push({
+      id: `demo:${item.titleId}:${item.kind}:${item.season}:${item.episode}:${day.airDate}`,
+      title: demoSummary(title),
+      season: item.season,
+      episode: item.episode,
+      name: item.name,
+      overview: "",
+      stillPath: title.backdropPath,
+      airDate: day.airDate,
+      airsAt: day.airsAt,
+      kind: item.kind,
+      beyondWindow,
+    });
+  }
+
+  entries.sort(
+    (left, right) =>
+      Number(left.beyondWindow) - Number(right.beyondWindow) ||
+      left.airsAt - right.airsAt ||
+      left.title.title.localeCompare(right.title.title),
+  );
+
+  return {
+    entries,
+    windowStart: demoDay(0).airsAt,
+    windowEnd: demoDay(days).airsAt,
+    fromDate,
+    toDate,
+    region: input.region ?? "US",
+    timezoneOffset: input.timezoneOffsetMinutes ?? 0,
+    source: "Demo calendar",
     stale: false,
     demo: true,
   };
