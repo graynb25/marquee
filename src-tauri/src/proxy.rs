@@ -14,7 +14,9 @@ use reqwest::Url;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{AppError, AppResult};
-use crate::jellyfin::client::TOKEN_HEADER;
+use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
+use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
+use crate::plex::client::{plex_image_path_allowed, TOKEN_HEADER as PLEX_TOKEN_HEADER};
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -34,11 +36,44 @@ const FORWARDED_HEADERS: &[&str] = &[
     "content-disposition",
 ];
 
-const ALLOWED_PREFIXES: &[&str] = &["Items/", "Videos/", "Audio/"];
+const JELLYFIN_PREFIXES: &[&str] = &["Items/", "Videos/", "Audio/"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyAuth {
+    Jellyfin,
+    Plex,
+}
+
+impl ProxyAuth {
+    pub fn from_kind(kind: &str) -> AppResult<Self> {
+        match kind {
+            "jellyfin" => Ok(Self::Jellyfin),
+            "plex" => Ok(Self::Plex),
+            _ => Err(AppError::media_playback_proxy(
+                "That media server kind has no proxy.",
+            )),
+        }
+    }
+
+    fn token_header(self) -> &'static str {
+        match self {
+            Self::Jellyfin => JELLYFIN_TOKEN_HEADER,
+            Self::Plex => PLEX_TOKEN_HEADER,
+        }
+    }
+
+    fn path_allowed(self, path: &str) -> bool {
+        match self {
+            Self::Jellyfin => jellyfin_path_allowed(path),
+            Self::Plex => plex_image_path_allowed(path),
+        }
+    }
+}
 
 struct ProxyState {
     token: String,
     path_token: String,
+    auth: ProxyAuth,
     base: Url,
     port: u16,
     client: reqwest::Client,
@@ -58,6 +93,7 @@ impl std::fmt::Debug for ProxyState {
 struct ProxySession {
     server_id: String,
     token: String,
+    auth: ProxyAuth,
     base_url: Url,
     public_base: String,
     shutdown: Option<oneshot::Sender<()>>,
@@ -76,7 +112,12 @@ impl std::fmt::Debug for ProxySession {
 }
 
 impl ProxySession {
-    async fn start(base_url: Url, token: String, client: reqwest::Client) -> AppResult<Self> {
+    async fn start(
+        base_url: Url,
+        token: String,
+        auth: ProxyAuth,
+        client: reqwest::Client,
+    ) -> AppResult<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| {
@@ -89,6 +130,7 @@ impl ProxySession {
         let state = Arc::new(ProxyState {
             token,
             path_token: path_token.clone(),
+            auth,
             base: base_url.clone(),
             port: address.port(),
             client,
@@ -109,6 +151,7 @@ impl ProxySession {
         Ok(Self {
             server_id: String::new(),
             token: String::new(),
+            auth,
             public_base: format!("http://127.0.0.1:{}/{path_token}", address.port()),
             base_url,
             shutdown: Some(shutdown),
@@ -134,7 +177,7 @@ impl Drop for ProxySession {
     }
 }
 
-/// One loopback proxy per Jellyfin server. Each proxy has a random path token
+/// One loopback proxy per media server. Each proxy has a random path token
 /// in its base URL, binds 127.0.0.1 on an ephemeral port and forwards only GET
 /// and HEAD media paths to that server's exact origin.
 pub struct ProxyManager {
@@ -165,24 +208,32 @@ impl ProxyManager {
 
     /// Return this server's proxy base, starting a session if needed. The base
     /// is safe to hand to the WebView: it carries only the one-time proxy token,
-    /// never the Jellyfin access token.
-    pub async fn ensure(&self, server_id: &str, base_url: &str, token: &str) -> AppResult<String> {
+    /// never the media server access token.
+    pub async fn ensure(
+        &self,
+        server_id: &str,
+        base_url: &str,
+        token: &str,
+        kind: &str,
+    ) -> AppResult<String> {
+        let auth = ProxyAuth::from_kind(kind)?;
         {
             let sessions = self
                 .sessions
                 .lock()
                 .map_err(|_| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
             if let Some(session) = sessions.get(server_id) {
-                if session.token == token {
+                if session.token == token && session.auth == auth {
                     return Ok(session.public_base().to_string());
                 }
             }
         }
 
-        let base = Url::parse(base_url)
-            .map_err(|_| AppError::media_playback_proxy("The Jellyfin address is not valid."))?;
+        let base = Url::parse(base_url).map_err(|_| {
+            AppError::media_playback_proxy("The media server address is not valid.")
+        })?;
         let mut session =
-            ProxySession::start(base.clone(), token.to_string(), self.client.clone()).await?;
+            ProxySession::start(base.clone(), token.to_string(), auth, self.client.clone()).await?;
         session.server_id = server_id.to_string();
         session.token = token.to_string();
         let public_base = session.public_base().to_string();
@@ -192,7 +243,7 @@ impl ProxyManager {
             .lock()
             .map_err(|_| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
         if let Some(existing) = sessions.get(server_id) {
-            if existing.token == token {
+            if existing.token == token && existing.auth == auth {
                 return Ok(existing.public_base().to_string());
             }
         }
@@ -228,13 +279,13 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     let Some(rest) = request_path(request.uri().path(), &state) else {
         return plain(StatusCode::NOT_FOUND, "No proxy session matches this path.");
     };
-    if !path_allowed(rest) {
+    if !state.auth.path_allowed(rest) {
         return plain(StatusCode::BAD_REQUEST, "That path is not a media path.");
     }
     let Some(mut upstream) = build_upstream(&state.base, rest, request.uri().query()) else {
         return plain(
             StatusCode::BAD_REQUEST,
-            "That path leaves the Jellyfin origin.",
+            "That path leaves the media server origin.",
         );
     };
 
@@ -254,25 +305,27 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
                 return plain(
                     StatusCode::BAD_GATEWAY,
-                    "The Jellyfin redirect had no target.",
+                    "The media server redirect had no target.",
                 );
             };
             let Ok(location) = location.to_str() else {
                 return plain(
                     StatusCode::BAD_GATEWAY,
-                    "The Jellyfin redirect was invalid.",
+                    "The media server redirect was invalid.",
                 );
             };
             let Ok(next) = upstream.join(location) else {
                 return plain(
                     StatusCode::BAD_GATEWAY,
-                    "The Jellyfin redirect was invalid.",
+                    "The media server redirect was invalid.",
                 );
             };
-            if !same_origin(&state.base, &next) || !relative_path_allowed(&state.base, &next) {
+            if !same_origin(&state.base, &next)
+                || !relative_path_allowed(&state.base, &next, state.auth)
+            {
                 return plain(
                     StatusCode::BAD_GATEWAY,
-                    "The Jellyfin redirect left the server origin.",
+                    "The media server redirect left the server origin.",
                 );
             }
             upstream = next;
@@ -284,7 +337,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
     plain(
         StatusCode::BAD_GATEWAY,
-        "Jellyfin redirected too many times.",
+        "The media server redirected too many times.",
     )
 }
 
@@ -323,7 +376,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn path_allowed(path: &str) -> bool {
+fn jellyfin_path_allowed(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if path.contains('\\')
         || lower.contains("%2e")
@@ -335,7 +388,7 @@ fn path_allowed(path: &str) -> bool {
     {
         return false;
     }
-    ALLOWED_PREFIXES
+    JELLYFIN_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
 }
@@ -346,7 +399,7 @@ fn build_upstream(base: &Url, rest: &str, query: Option<&str>) -> Option<Url> {
     url.set_path(&format!("{prefix}/{rest}"));
     url.set_query(query);
     url.set_fragment(None);
-    if !same_origin(base, &url) || !relative_path_allowed(base, &url) {
+    if !same_origin(base, &url) {
         return None;
     }
     Some(url)
@@ -358,7 +411,7 @@ fn same_origin(base: &Url, candidate: &Url) -> bool {
         && base.port_or_known_default() == candidate.port_or_known_default()
 }
 
-fn relative_path_allowed(base: &Url, url: &Url) -> bool {
+fn relative_path_allowed(base: &Url, url: &Url, auth: ProxyAuth) -> bool {
     let prefix = base.path().trim_end_matches('/');
     let path = url.path();
     let relative = if prefix.is_empty() {
@@ -369,7 +422,7 @@ fn relative_path_allowed(base: &Url, url: &Url) -> bool {
             None => return false,
         }
     };
-    path_allowed(relative)
+    auth.path_allowed(relative)
 }
 
 async fn send_upstream(
@@ -382,8 +435,14 @@ async fn send_upstream(
     let mut request = state
         .client
         .request(method, url.clone())
-        .header(TOKEN_HEADER, &state.token)
+        .header(state.auth.token_header(), &state.token)
         .header(ACCEPT_ENCODING, "identity");
+    if state.auth == ProxyAuth::Plex {
+        request = request
+            .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
+            .header("X-Plex-Product", "Marquee")
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"));
+    }
     if let Some(value) = headers.get(RANGE) {
         request = request.header(RANGE, value);
     }
@@ -423,7 +482,7 @@ async fn forward_response(
     if response.content_length().is_some_and(|length| length > cap) {
         return plain(
             StatusCode::BAD_GATEWAY,
-            "The Jellyfin response is too large.",
+            "The media server response is too large.",
         );
     }
     headers.insert(
@@ -488,10 +547,22 @@ mod tests {
         ProxySession::start(
             base.clone(),
             "tok-secret-123".to_string(),
+            ProxyAuth::Jellyfin,
             ProxyManager::new().client,
         )
         .await
         .expect("proxy")
+    }
+
+    async fn plex_session(base: &Url) -> ProxySession {
+        ProxySession::start(
+            base.clone(),
+            "plex-secret-456".to_string(),
+            ProxyAuth::Plex,
+            ProxyManager::new().client,
+        )
+        .await
+        .expect("plex proxy")
     }
 
     fn client() -> reqwest::Client {
@@ -659,13 +730,123 @@ mod tests {
 
     #[test]
     fn path_rules_allow_only_media_prefixes() {
-        assert!(path_allowed("Items/movie-1/Images/Primary"));
-        assert!(path_allowed("Videos/movie-1/stream.mp4"));
-        assert!(path_allowed("Audio/track-1/stream.mp3"));
-        assert!(!path_allowed("System/Info"));
-        assert!(!path_allowed("Users/user-1/Items"));
-        assert!(!path_allowed("Items/../System/Info"));
-        assert!(!path_allowed("Items/%2e%2e/System/Info"));
+        assert!(ProxyAuth::Jellyfin.path_allowed("Items/movie-1/Images/Primary"));
+        assert!(ProxyAuth::Jellyfin.path_allowed("Videos/movie-1/stream.mp4"));
+        assert!(ProxyAuth::Jellyfin.path_allowed("Audio/track-1/stream.mp3"));
+        assert!(!ProxyAuth::Jellyfin.path_allowed("System/Info"));
+        assert!(!ProxyAuth::Jellyfin.path_allowed("Users/user-1/Items"));
+        assert!(!ProxyAuth::Jellyfin.path_allowed("Items/../System/Info"));
+        assert!(!ProxyAuth::Jellyfin.path_allowed("Items/%2e%2e/System/Info"));
+        assert!(!ProxyAuth::Jellyfin.path_allowed("library/metadata/123/thumb"));
+
+        assert!(ProxyAuth::Plex.path_allowed("library/metadata/123/thumb"));
+        assert!(ProxyAuth::Plex.path_allowed("library/metadata/123/art/1700000000"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/metadata/123/children"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/sections/1/all"));
+        assert!(!ProxyAuth::Plex.path_allowed("Items/movie-1/Images/Primary"));
+    }
+
+    #[tokio::test]
+    async fn plex_images_use_the_plex_token_header_and_a_narrow_path() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/123/thumb?width=300" {
+                Reply::bytes(200, "image/jpeg", b"JPEGDATA".to_vec())
+            } else {
+                Reply::status(404)
+            }
+        });
+        let proxy = plex_session(server.base_url()).await;
+        let http = client();
+        let image = http
+            .get(format!(
+                "{}/library/metadata/123/thumb?width=300",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("plex image");
+        assert_eq!(image.status(), 200);
+        assert_eq!(
+            image
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(image.bytes().await.expect("body").as_ref(), b"JPEGDATA");
+
+        let metadata = http
+            .get(format!(
+                "{}/library/metadata/123/children",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("metadata path");
+        assert_eq!(metadata.status(), 400);
+
+        let request = server.requests().pop().expect("upstream request");
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-456")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(PLEX_CLIENT_ID)
+        );
+        assert!(!request.headers.contains_key("x-emby-token"));
+        assert!(!proxy.public_base().contains("plex-secret-456"));
+    }
+
+    #[tokio::test]
+    async fn plex_proxy_forwards_range_and_content_headers() {
+        let server = MockJellyfin::start(|request| {
+            if request.headers.get("range").map(String::as_str) == Some("bytes=0-3") {
+                Reply::bytes_with_headers(
+                    206,
+                    "image/jpeg",
+                    b"RIFF".to_vec(),
+                    vec![
+                        ("Content-Range".to_string(), "bytes 0-3/16".to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                )
+            } else {
+                Reply::status(416)
+            }
+        });
+        let proxy = plex_session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/library/metadata/123/art?width=1280",
+                proxy.public_base()
+            ))
+            .header(RANGE, "bytes=0-3")
+            .send()
+            .await
+            .expect("plex range");
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            response.bytes().await.expect("range body").as_ref(),
+            b"RIFF"
+        );
     }
 
     #[test]

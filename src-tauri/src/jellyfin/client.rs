@@ -565,7 +565,7 @@ impl JellyfinClient {
             _ => (None, None),
         };
         Some(MediaItemDto {
-            id: media_item_boundary_id(self.server_id(), item_id),
+            id: media_item_boundary_id("jellyfin", self.server_id(), item_id),
             server_id: self.server_id().to_string(),
             item_id: item_id.to_string(),
             kind,
@@ -583,6 +583,7 @@ impl JellyfinClient {
                 .user_data
                 .and_then(|data| data.played_percentage)
                 .filter(|value| (0.0..=100.0).contains(value)),
+            library_type: None,
             last_synced_at: crate::db::now_secs(),
         })
     }

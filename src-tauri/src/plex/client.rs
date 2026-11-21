@@ -1,0 +1,1047 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use reqwest::header::ACCEPT;
+use reqwest::{Client, Method, StatusCode, Url};
+
+use crate::db::now_secs;
+use crate::domain::{media_item_boundary_id, MediaItemDto};
+use crate::error::{AppError, AppResult};
+
+pub const TOKEN_HEADER: &str = "X-Plex-Token";
+pub const CLIENT_ID: &str = "marquee-desktop";
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    pub machine_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlexSection {
+    pub key: String,
+    pub title: String,
+    pub section_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawPage {
+    pub items: Vec<MediaItemDto>,
+    pub total: i64,
+}
+
+pub struct PlexClient {
+    http: Client,
+    base_url: Url,
+    version: String,
+    server_id: Option<String>,
+}
+
+impl PlexClient {
+    pub fn new(base_url: Url, version: &str) -> AppResult<Self> {
+        let http = Client::builder()
+            .user_agent(format!("Marquee/{version}"))
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .gzip(true)
+            .build()
+            .map_err(|_| AppError::internal("The Plex network client could not start."))?;
+        Ok(Self {
+            http,
+            base_url,
+            version: version.to_string(),
+            server_id: None,
+        })
+    }
+
+    pub fn for_server(mut self, server_id: &str) -> Self {
+        self.server_id = Some(server_id.to_string());
+        self
+    }
+
+    fn endpoint(&self, path: &str) -> AppResult<Url> {
+        let prefix = self.base_url.path().trim_end_matches('/');
+        let mut url = self.base_url.clone();
+        let joined = if path.is_empty() || path == "/" {
+            format!("{prefix}/")
+        } else {
+            format!("{prefix}/{}", path.trim_start_matches('/'))
+        };
+        url.set_path(&joined);
+        url.set_query(None);
+        url.set_fragment(None);
+        if url.host_str().is_none() {
+            return Err(AppError::media_server_invalid(
+                "The Plex server address is invalid.",
+            ));
+        }
+        Ok(url)
+    }
+
+    pub async fn server_info(&self, token: &str) -> AppResult<ServerInfo> {
+        let root = self.get_container(token, "", &[]).await?;
+        let mut name = root
+            .attr("friendlyName")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Plex")
+            .to_string();
+        let mut version = root
+            .attr("version")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        let mut machine_id = root
+            .attr("machineIdentifier")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default()
+            .to_string();
+
+        if machine_id.is_empty() || version.is_empty() {
+            let identity = self.get_container(token, "identity", &[]).await?;
+            if machine_id.is_empty() {
+                machine_id = identity
+                    .attr("machineIdentifier")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            if version.is_empty() {
+                version = identity
+                    .attr("version")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            if name == "Plex" {
+                if let Some(friendly) = identity
+                    .attr("friendlyName")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    name = friendly.to_string();
+                }
+            }
+        }
+
+        if machine_id.is_empty() {
+            return Err(AppError::media_server_invalid(
+                "Plex did not return a server identifier.",
+            ));
+        }
+
+        Ok(ServerInfo {
+            name,
+            version,
+            machine_id,
+        })
+    }
+
+    pub async fn sections(&self, token: &str) -> AppResult<Vec<PlexSection>> {
+        let container = self.get_container(token, "library/sections", &[]).await?;
+        let mut sections = Vec::new();
+        for node in container.children_named(&["Directory"]) {
+            let Some(key) = node.attr("key").filter(|value| safe_rating_key(value)) else {
+                continue;
+            };
+            let section_type = node.attr("type").unwrap_or_default().to_ascii_lowercase();
+            if section_type != "movie" && section_type != "show" {
+                continue;
+            }
+            let title = node
+                .attr("title")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(if section_type == "movie" {
+                    "Movies"
+                } else {
+                    "Shows"
+                })
+                .to_string();
+            sections.push(PlexSection {
+                key: key.to_string(),
+                title,
+                section_type,
+            });
+        }
+        Ok(sections)
+    }
+
+    pub async fn section_items(
+        &self,
+        token: &str,
+        section: &PlexSection,
+        start: i64,
+        limit: i64,
+    ) -> AppResult<RawPage> {
+        let key = safe_key(&section.key, "section")?;
+        let path = format!("library/sections/{key}/all");
+        let container = self
+            .get_container(
+                token,
+                &path,
+                &[
+                    ("X-Plex-Container-Start", start.max(0).to_string()),
+                    ("X-Plex-Container-Size", limit.clamp(1, 200).to_string()),
+                ],
+            )
+            .await?;
+        let total = container
+            .attr_i64("totalSize")
+            .or_else(|| container.attr_i64("size"))
+            .unwrap_or(0);
+        let fallback = if section.section_type == "show" {
+            "series"
+        } else {
+            "movie"
+        };
+        let items = container
+            .children_named(&["Video", "Directory"])
+            .into_iter()
+            .filter_map(|node| self.map_item(node, fallback))
+            .collect();
+        Ok(RawPage { items, total })
+    }
+
+    pub async fn metadata(&self, token: &str, rating_key: &str) -> AppResult<MediaItemDto> {
+        let key = safe_key(rating_key, "item")?;
+        let path = format!("library/metadata/{key}");
+        let container = self.get_container(token, &path, &[]).await?;
+        let node = container
+            .children_named(&["Video", "Directory"])
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::media_server_invalid("The Plex item could not be read."))?;
+        self.map_item(node, "movie")
+            .ok_or_else(|| AppError::media_server_invalid("The Plex item could not be read."))
+    }
+
+    pub async fn children(
+        &self,
+        token: &str,
+        rating_key: &str,
+        fallback: &str,
+    ) -> AppResult<Vec<MediaItemDto>> {
+        let key = safe_key(rating_key, "item")?;
+        let path = format!("library/metadata/{key}/children");
+        let container = self.get_container(token, &path, &[]).await?;
+        Ok(container
+            .children_named(&["Video", "Directory"])
+            .into_iter()
+            .filter_map(|node| self.map_item(node, fallback))
+            .collect())
+    }
+
+    pub async fn all_leaves(&self, token: &str, show_key: &str) -> AppResult<Vec<MediaItemDto>> {
+        let key = safe_key(show_key, "item")?;
+        let path = format!("library/metadata/{key}/allLeaves");
+        let container = self.get_container(token, &path, &[]).await?;
+        Ok(container
+            .children_named(&["Video", "Directory"])
+            .into_iter()
+            .filter_map(|node| self.map_item(node, "episode"))
+            .collect())
+    }
+
+    async fn get_container(
+        &self,
+        token: &str,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> AppResult<Container> {
+        let mut url = self.endpoint(path)?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        let request = self
+            .http
+            .request(Method::GET, url)
+            .header(ACCEPT, "application/json")
+            .header("X-Plex-Client-Identifier", CLIENT_ID)
+            .header("X-Plex-Product", "Marquee")
+            .header("X-Plex-Version", &self.version)
+            .header(TOKEN_HEADER, token);
+        let response = request.send().await.map_err(network_error)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(AppError::media_server_auth(
+                "Plex rejected the token. Check the Plex token and connect again.",
+            ));
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(AppError::media_server_invalid(
+                "The Plex server has no record for that item.",
+            ));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(AppError::media_server_unreachable(
+                "Plex is busy. Try again shortly.",
+            ));
+        }
+        if status.is_server_error() {
+            return Err(AppError::media_server_unreachable(
+                "The Plex server could not complete the request.",
+            ));
+        }
+        if status.is_redirection() {
+            return Err(AppError::media_server_invalid(
+                "The Plex server redirected the request. Use the final server address.",
+            ));
+        }
+        if !status.is_success() {
+            return Err(AppError::media_server_invalid(
+                "The Plex server rejected the request.",
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+        {
+            return Err(AppError::media_server_invalid(
+                "The Plex response is too large.",
+            ));
+        }
+        let bytes = response.bytes().await.map_err(network_error)?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(AppError::media_server_invalid(
+                "The Plex response is too large.",
+            ));
+        }
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|_| AppError::media_server_invalid("Plex returned an unexpected response."))?;
+        parse_container(&text)
+    }
+
+    fn server_id(&self) -> &str {
+        self.server_id.as_deref().unwrap_or("unknown")
+    }
+
+    fn map_item(&self, node: &Container, fallback_kind: &str) -> Option<MediaItemDto> {
+        let rating_key = rating_key_from(node)?;
+        if let Some(node_type) = node.attr("type").map(str::to_ascii_lowercase) {
+            if !matches!(node_type.as_str(), "movie" | "show" | "season" | "episode") {
+                return None;
+            }
+        }
+        let kind = map_kind(node.attr("type"), fallback_kind);
+        let title = node
+            .attr("title")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Untitled")
+            .to_string();
+        let year = node.attr_i64("year").filter(|value| *value > 0);
+        let overview = node
+            .attr("summary")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let runtime_sec = node
+            .attr_i64("duration")
+            .filter(|value| *value > 0)
+            .map(|millis| millis / 1000)
+            .filter(|seconds| *seconds > 0);
+        let parent_id = node
+            .attr("parentRatingKey")
+            .filter(|value| safe_rating_key(value))
+            .map(str::to_string);
+        let series_id = match kind.as_str() {
+            "episode" => node
+                .attr("grandparentRatingKey")
+                .filter(|value| safe_rating_key(value)),
+            "season" => node
+                .attr("parentRatingKey")
+                .filter(|value| safe_rating_key(value)),
+            _ => None,
+        }
+        .map(str::to_string);
+        let season = match kind.as_str() {
+            "season" => node.attr_i64("index"),
+            "episode" => node.attr_i64("parentIndex"),
+            _ => None,
+        };
+        let episode = if kind == "episode" {
+            node.attr_i64("index")
+        } else {
+            None
+        };
+        let played_percent = played_percent(node, kind.as_str());
+        let thumb = node.attr("thumb");
+        let art = node.attr("art");
+        let poster_url = build_image_url(&self.base_url, &rating_key, thumb, 300);
+        let backdrop_url = if kind == "episode" {
+            build_image_url(&self.base_url, &rating_key, thumb, 480)
+        } else {
+            build_image_url(&self.base_url, &rating_key, art, 1280)
+        };
+
+        Some(MediaItemDto {
+            id: media_item_boundary_id("plex", self.server_id(), &rating_key),
+            server_id: self.server_id().to_string(),
+            item_id: rating_key,
+            kind,
+            title,
+            year,
+            overview,
+            poster_url,
+            backdrop_url,
+            runtime_sec,
+            parent_id,
+            series_id,
+            season,
+            episode,
+            played_percent,
+            library_type: None,
+            last_synced_at: now_secs(),
+        })
+    }
+}
+
+impl fmt::Debug for PlexClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PlexClient")
+            .field("host", &self.base_url.host_str())
+            .field("version", &self.version)
+            .field("server_id", &self.server_id)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+fn map_kind(kind: Option<&str>, fallback: &str) -> String {
+    match kind.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "movie" => "movie",
+        "show" => "series",
+        "season" => "season",
+        "episode" => "episode",
+        _ => fallback,
+    }
+    .to_string()
+}
+
+fn played_percent(node: &Container, kind: &str) -> Option<f64> {
+    let duration = node.attr_i64("duration").filter(|value| *value > 0);
+    let offset = node.attr_i64("viewOffset").filter(|value| *value >= 0);
+    if let (Some(duration), Some(offset)) = (duration, offset) {
+        if offset > 0 {
+            return Some(((offset as f64 / duration as f64) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    if node.attr_i64("viewCount").unwrap_or(0) > 0 {
+        return Some(100.0);
+    }
+    if matches!(kind, "series" | "season") {
+        let viewed = node.attr_i64("viewedLeafCount").unwrap_or(0);
+        let leaves = node.attr_i64("leafCount").unwrap_or(0);
+        if leaves > 0 && viewed > 0 {
+            return Some(((viewed as f64 / leaves as f64) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
+fn rating_key_from(node: &Container) -> Option<String> {
+    if let Some(value) = node
+        .attr("ratingKey")
+        .filter(|value| safe_rating_key(value))
+    {
+        return Some(value.to_string());
+    }
+    let key = node.attr("key")?;
+    let rest = key.strip_prefix("/library/metadata/")?;
+    let candidate = rest.split('/').next()?;
+    safe_rating_key(candidate).then(|| candidate.to_string())
+}
+
+pub fn safe_rating_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn safe_key<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
+    if !safe_rating_key(value) {
+        return Err(AppError::media_server_invalid(format!(
+            "The Plex {label} id is invalid."
+        )));
+    }
+    Ok(value)
+}
+
+/// Plex serves artwork from `/library/metadata/<ratingKey>/thumb` and
+/// `/library/metadata/<ratingKey>/art`, optionally with a timestamp segment.
+/// The loopback proxy accepts only this shape for a Plex session.
+pub fn plex_image_path_allowed(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    if path.contains('\\')
+        || path.contains("%2e")
+        || path.contains("%2f")
+        || path.contains("%5c")
+        || path
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+    {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() != 4 && segments.len() != 5 {
+        return false;
+    }
+    if segments[0] != "library" || segments[1] != "metadata" || !safe_rating_key(segments[2]) {
+        return false;
+    }
+    if segments[3] != "thumb" && segments[3] != "art" {
+        return false;
+    }
+    segments.get(4).is_none_or(|value| {
+        !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
+    })
+}
+
+pub fn build_image_url(
+    base_url: &Url,
+    rating_key: &str,
+    candidate: Option<&str>,
+    width: u32,
+) -> Option<String> {
+    if !safe_rating_key(rating_key) {
+        return None;
+    }
+    let candidate = candidate.map(|value| value.trim()).filter(|value| {
+        let relative = value.trim_start_matches('/');
+        plex_image_path_allowed(relative)
+            && relative
+                .split('/')
+                .nth(2)
+                .is_some_and(|key| key == rating_key)
+    });
+    let path = candidate
+        .map(|value| value.trim_start_matches('/').to_string())
+        .unwrap_or_else(|| format!("library/metadata/{rating_key}/thumb"));
+    let prefix = base_url.path().trim_end_matches('/');
+    let mut url = base_url.clone();
+    url.set_path(&format!("{prefix}/{path}"));
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .append_pair("width", &width.clamp(64, 1920).to_string());
+    Some(url.to_string())
+}
+
+pub fn section_item(server_id: &str, section: &PlexSection) -> MediaItemDto {
+    MediaItemDto {
+        id: media_item_boundary_id("plex", server_id, &section.key),
+        server_id: server_id.to_string(),
+        item_id: section.key.clone(),
+        kind: "view".to_string(),
+        title: section.title.clone(),
+        year: None,
+        overview: None,
+        poster_url: None,
+        backdrop_url: None,
+        runtime_sec: None,
+        parent_id: None,
+        series_id: None,
+        season: None,
+        episode: None,
+        played_percent: None,
+        library_type: Some(section.section_type.clone()),
+        last_synced_at: now_secs(),
+    }
+}
+
+fn network_error(error: reqwest::Error) -> AppError {
+    if error.is_timeout() {
+        AppError::media_server_unreachable("The Plex server did not answer in time.")
+    } else if error.is_connect() {
+        AppError::media_server_unreachable(
+            "Marquee cannot reach the Plex server. Check the address and the network.",
+        )
+    } else {
+        AppError::media_server_unreachable("The Plex request failed.")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Container {
+    tag: String,
+    attrs: BTreeMap<String, String>,
+    children: Vec<Container>,
+}
+
+impl Container {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn attr_i64(&self, name: &str) -> Option<i64> {
+        self.attr(name)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+    }
+
+    fn children_named(&self, names: &[&str]) -> Vec<&Container> {
+        self.children
+            .iter()
+            .filter(|child| {
+                names
+                    .iter()
+                    .any(|name| child.tag.eq_ignore_ascii_case(name))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContainerNode {
+    tag: String,
+    attrs: BTreeMap<String, String>,
+    children: Vec<ContainerNode>,
+}
+
+impl From<ContainerNode> for Container {
+    fn from(node: ContainerNode) -> Self {
+        Self {
+            tag: node.tag,
+            attrs: node.attrs,
+            children: node.children.into_iter().map(Container::from).collect(),
+        }
+    }
+}
+
+fn parse_container(text: &str) -> AppResult<Container> {
+    let trimmed = text.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(AppError::media_server_invalid(
+            "Plex returned an empty response.",
+        ));
+    }
+    let node = if trimmed.starts_with('<') {
+        parse_xml(trimmed)?
+    } else {
+        parse_json(trimmed)?
+    };
+    if !node.tag.eq_ignore_ascii_case("MediaContainer") {
+        return Err(AppError::media_server_invalid(
+            "Plex returned an unexpected response.",
+        ));
+    }
+    Ok(Container::from(node))
+}
+
+fn parse_json(text: &str) -> AppResult<ContainerNode> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| AppError::media_server_invalid("Plex returned an unexpected response."))?;
+    let container = value
+        .get("MediaContainer")
+        .or_else(|| value.get("mediaContainer"))
+        .ok_or_else(|| AppError::media_server_invalid("Plex returned an unexpected response."))?;
+    json_node("MediaContainer", container)
+        .ok_or_else(|| AppError::media_server_invalid("Plex returned an unexpected response."))
+}
+
+fn json_node(tag: &str, value: &serde_json::Value) -> Option<ContainerNode> {
+    let object = value.as_object()?;
+    let mut node = ContainerNode {
+        tag: tag.to_string(),
+        ..ContainerNode::default()
+    };
+    for (key, value) in object {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(child) = json_node(key, item) {
+                        node.children.push(child);
+                    }
+                }
+            }
+            serde_json::Value::Object(_) => {
+                if let Some(child) = json_node(key, value) {
+                    node.children.push(child);
+                }
+            }
+            serde_json::Value::String(value) => {
+                node.attrs.insert(key.clone(), value.clone());
+            }
+            serde_json::Value::Number(value) => {
+                node.attrs.insert(key.clone(), value.to_string());
+            }
+            serde_json::Value::Bool(value) => {
+                node.attrs.insert(key.clone(), value.to_string());
+            }
+            serde_json::Value::Null => {}
+        }
+    }
+    Some(node)
+}
+
+fn parse_xml(text: &str) -> AppResult<ContainerNode> {
+    let document = roxmltree::Document::parse(text)
+        .map_err(|_| AppError::media_server_invalid("Plex returned an unexpected response."))?;
+    let root = document.root_element();
+    if !root
+        .tag_name()
+        .name()
+        .eq_ignore_ascii_case("MediaContainer")
+    {
+        return Err(AppError::media_server_invalid(
+            "Plex returned an unexpected response.",
+        ));
+    }
+    Ok(xml_node(root))
+}
+
+fn xml_node(element: roxmltree::Node<'_, '_>) -> ContainerNode {
+    ContainerNode {
+        tag: element.tag_name().name().to_string(),
+        attrs: element
+            .attributes()
+            .map(|attribute| (attribute.name().to_string(), attribute.value().to_string()))
+            .collect(),
+        children: element
+            .children()
+            .filter(|child| child.is_element())
+            .map(xml_node)
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+    fn client(server: &MockJellyfin) -> PlexClient {
+        PlexClient::new(server.base_url().clone(), "0.67.0")
+            .expect("client")
+            .for_server("px_test")
+    }
+
+    #[tokio::test]
+    async fn reads_server_info_and_keeps_the_token_in_the_header() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"friendlyName":"Living Room Plex","version":"1.41.4.9393","machineIdentifier":"machine-1"}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let info = client(&server)
+            .server_info("plex-secret-123")
+            .await
+            .expect("info");
+        assert_eq!(info.name, "Living Room Plex");
+        assert_eq!(info.version, "1.41.4.9393");
+        assert_eq!(info.machine_id, "machine-1");
+
+        let request = server.requests().pop().expect("request");
+        assert_eq!(request.path, "/");
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(CLIENT_ID)
+        );
+        assert!(!request.path.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_identity_for_the_machine_id() {
+        let server = MockJellyfin::start(|request| match request.path.as_str() {
+            "/" => Reply::json(200, r#"{"MediaContainer":{"friendlyName":"Plex"}}"#),
+            "/identity" => Reply::json(
+                200,
+                r#"{"MediaContainer":{"machineIdentifier":"machine-2","version":"1.40.0"}}"#,
+            ),
+            _ => Reply::status(404),
+        });
+        let info = client(&server)
+            .server_info("token")
+            .await
+            .expect("identity");
+        assert_eq!(info.machine_id, "machine-2");
+        assert_eq!(info.version, "1.40.0");
+    }
+
+    #[tokio::test]
+    async fn sections_and_movie_items_keep_text_rating_keys() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/sections" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":2,"Directory":[
+                        {"key":"1","type":"movie","title":"Films"},
+                        {"key":"2","type":"show","title":"Shows"},
+                        {"key":"3","type":"artist","title":"Music"}
+                    ]}}"#,
+                )
+            } else if request.path.starts_with("/library/sections/1/all?") {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":2,"totalSize":1,"Video":[{
+                        "ratingKey":"000123",
+                        "type":"movie",
+                        "title":"A Film",
+                        "year":2024,
+                        "summary":"A quiet film.",
+                        "duration":7200000,
+                        "thumb":"/library/metadata/000123/thumb/1700000000",
+                        "art":"/library/metadata/000123/art/1700000000",
+                        "viewOffset":3600000
+                    },{
+                        "ratingKey":"999",
+                        "type":"collection",
+                        "title":"A Collection"
+                    }]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let client = client(&server);
+        let sections = client.sections("tok").await.expect("sections");
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].key, "1");
+        assert_eq!(sections[0].section_type, "movie");
+        assert_eq!(sections[1].title, "Shows");
+
+        let page = client
+            .section_items("tok", &sections[0], 0, 20)
+            .await
+            .expect("movies");
+        assert_eq!(page.total, 1);
+        let film = &page.items[0];
+        assert_eq!(film.item_id, "000123");
+        assert_eq!(film.id, "plex:px_test:000123");
+        assert_eq!(film.kind, "movie");
+        assert_eq!(film.runtime_sec, Some(7200));
+        assert_eq!(film.played_percent, Some(50.0));
+        let poster = film.poster_url.as_deref().expect("poster");
+        let backdrop = film.backdrop_url.as_deref().expect("backdrop");
+        assert!(poster.contains("/library/metadata/000123/thumb"));
+        assert!(poster.contains("width=300"));
+        assert!(backdrop.contains("/library/metadata/000123/art"));
+        assert!(!poster.contains("tok"));
+        assert!(!poster.contains("X-Plex-Token"));
+        assert!(!backdrop.contains("tok"));
+
+        let item_request = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.starts_with("/library/sections/1/all?"))
+            .expect("section request");
+        assert!(item_request.path.contains("X-Plex-Container-Start=0"));
+        assert!(item_request.path.contains("X-Plex-Container-Size=20"));
+        assert_eq!(
+            item_request.headers.get("x-plex-token").map(String::as_str),
+            Some("tok")
+        );
+        assert!(!item_request.path.contains("tok"));
+    }
+
+    #[tokio::test]
+    async fn show_leaves_map_seasons_and_episodes() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/500" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"Directory":[{
+                        "ratingKey":"500","type":"show","title":"A Show","year":2020,
+                        "leafCount":8,"viewedLeafCount":2,
+                        "thumb":"/library/metadata/500/thumb",
+                        "art":"/library/metadata/500/art"
+                    }]}}"#,
+                )
+            } else if request.path == "/library/metadata/500/allLeaves" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":2,"Video":[
+                        {"ratingKey":"501","type":"episode","title":"Pilot","parentIndex":1,
+                         "index":1,"parentRatingKey":"600","grandparentRatingKey":"500",
+                         "duration":2700000,"thumb":"/library/metadata/501/thumb"},
+                        {"ratingKey":"502","type":"episode","title":"Second","parentIndex":1,
+                         "index":2,"parentRatingKey":"600","grandparentRatingKey":"500",
+                         "duration":2700000,"thumb":"/library/metadata/502/thumb"}
+                    ]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let client = client(&server);
+        let show = client.metadata("tok", "500").await.expect("show");
+        assert_eq!(show.kind, "series");
+        assert_eq!(show.played_percent, Some(25.0));
+        let episodes = client.all_leaves("tok", "500").await.expect("episodes");
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(episodes[0].kind, "episode");
+        assert_eq!(episodes[0].season, Some(1));
+        assert_eq!(episodes[0].episode, Some(1));
+        assert_eq!(episodes[0].parent_id.as_deref(), Some("600"));
+        assert_eq!(episodes[0].series_id.as_deref(), Some("500"));
+        assert!(episodes[0]
+            .backdrop_url
+            .as_deref()
+            .is_some_and(|url| url.contains("/library/metadata/501/thumb")));
+    }
+
+    #[tokio::test]
+    async fn parses_xml_when_the_server_answers_xml() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/sections" {
+                Reply::bytes(
+                    200,
+                    "application/xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer size="2">
+  <Directory key="1" type="movie" title="Films"/>
+  <Directory key="2" type="show" title="Shows"/>
+</MediaContainer>"#
+                        .to_vec(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let sections = client(&server).sections("tok").await.expect("xml");
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Films");
+        assert_eq!(sections[1].section_type, "show");
+    }
+
+    #[tokio::test]
+    async fn season_children_map_episodes() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/600/children" {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":1,"Video":[{
+                        "ratingKey":"601","type":"episode","title":"Pilot","parentIndex":1,
+                        "index":1,"parentRatingKey":"600","grandparentRatingKey":"500",
+                        "duration":2700000
+                    }]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let episodes = client(&server)
+            .children("tok", "600", "episode")
+            .await
+            .expect("season children");
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].kind, "episode");
+        assert_eq!(episodes[0].season, Some(1));
+        assert_eq!(episodes[0].series_id.as_deref(), Some("500"));
+    }
+
+    #[test]
+    fn client_debug_never_contains_a_token() {
+        let client = PlexClient::new(
+            Url::parse("http://192.168.1.20:32400").expect("base"),
+            "0.67.0",
+        )
+        .expect("client")
+        .for_server("px_test");
+        let debug = format!("{client:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn a_bad_token_is_typed_and_never_echoes_the_body() {
+        let server =
+            MockJellyfin::start(|_| Reply::json(401, r#"{"error":"bad token plex-secret-123"}"#));
+        let error = client(&server)
+            .sections("plex-secret-123")
+            .await
+            .expect_err("auth");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaServerAuth);
+        assert!(!error.message.contains("plex-secret-123"));
+        assert!(!error.message.contains("bad token"));
+    }
+
+    #[tokio::test]
+    async fn redirects_and_server_errors_are_typed() {
+        let redirect = MockJellyfin::start(|_| Reply::status(302));
+        let error = client(&redirect)
+            .sections("tok")
+            .await
+            .expect_err("redirect");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaServerInvalid);
+
+        let failed = MockJellyfin::start(|_| Reply::json(500, r#"{"detail":"tok exploded"}"#));
+        let error = client(&failed).sections("tok").await.expect_err("server");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaServerUnreachable);
+        assert!(!error.message.contains("exploded"));
+    }
+
+    #[test]
+    fn image_paths_and_rating_keys_are_narrow() {
+        assert!(plex_image_path_allowed("library/metadata/123/thumb"));
+        assert!(plex_image_path_allowed(
+            "library/metadata/123/art/1700000000"
+        ));
+        assert!(!plex_image_path_allowed("library/metadata/123"));
+        assert!(!plex_image_path_allowed("library/metadata/123/children"));
+        assert!(!plex_image_path_allowed("library/sections/1/all"));
+        assert!(!plex_image_path_allowed("library/metadata/../thumb"));
+        assert!(!plex_image_path_allowed("library/metadata/%2e%2e/thumb"));
+
+        let base = Url::parse("http://192.168.1.20:32400/plex").expect("base");
+        let url = build_image_url(
+            &base,
+            "123",
+            Some("/library/metadata/123/thumb/1700000000"),
+            300,
+        )
+        .expect("image");
+        assert_eq!(
+            url,
+            "http://192.168.1.20:32400/plex/library/metadata/123/thumb/1700000000?width=300"
+        );
+        assert!(!url.contains("token"));
+        assert!(build_image_url(&base, "../secret", None, 300).is_none());
+        let fallback = build_image_url(&base, "123", Some("/library/metadata/999/thumb"), 300)
+            .expect("fallback");
+        assert_eq!(
+            fallback,
+            "http://192.168.1.20:32400/plex/library/metadata/123/thumb?width=300"
+        );
+    }
+
+    #[test]
+    fn json_numbers_become_text_attributes() {
+        let container =
+            parse_container(r#"{"MediaContainer":{"machineIdentifier":12345,"size":0}}"#)
+                .expect("container");
+        assert_eq!(container.attr("machineIdentifier"), Some("12345"));
+    }
+}

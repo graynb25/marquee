@@ -62,9 +62,9 @@ impl Reply {
     }
 }
 
-/// A tiny blocking HTTP server for offline Jellyfin contract tests. It answers
-/// one request at a time on a loopback port and records the headers and body so
-/// a test can assert that no token ever travels in a URL.
+/// A tiny blocking HTTP server for offline media-server contract tests. It
+/// answers one request at a time on a loopback port and records the headers and
+/// body so a test can assert that no token ever travels in a URL.
 pub struct MockJellyfin {
     base_url: Url,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,

@@ -3,6 +3,7 @@ use crate::error::AppResult;
 use crate::ext::service::ExtensionService;
 use crate::image_cache::ImageCache;
 use crate::jellyfin::service::JellyfinService;
+use crate::plex::service::PlexService;
 use crate::proxy::ProxyManager;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
 use crate::tmdb::service::TmdbService;
@@ -11,6 +12,7 @@ pub struct AppState {
     pub db: Db,
     pub tmdb: TmdbService,
     pub jellyfin: JellyfinService,
+    pub plex: PlexService,
     pub extensions: ExtensionService,
     pub proxy: ProxyManager,
     pub images: ImageCache,
@@ -46,6 +48,7 @@ impl AppState {
             db: db.clone(),
             tmdb,
             jellyfin: JellyfinService::new(),
+            plex: PlexService::new(),
             extensions: ExtensionService::new(db),
             proxy: ProxyManager::new(),
             images,

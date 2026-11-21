@@ -646,6 +646,8 @@ mod tests {
             user_id: "user-1".to_string(),
             user_name: Some("alex".to_string()),
             server_version: Some("10.10.7".to_string()),
+            movie_libraries: None,
+            show_libraries: None,
             created_at: 100,
             last_seen_at: None,
         }

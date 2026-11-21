@@ -12,6 +12,8 @@ pub struct MediaServerRecord {
     pub user_id: String,
     pub user_name: Option<String>,
     pub server_version: Option<String>,
+    pub movie_libraries: Option<i64>,
+    pub show_libraries: Option<i64>,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
 }
@@ -19,8 +21,9 @@ pub struct MediaServerRecord {
 pub fn insert_server(conn: &Connection, server: &MediaServerRecord) -> AppResult<()> {
     conn.execute(
         "INSERT INTO media_servers
-           (id, kind, name, base_url, user_id, user_name, server_version, created_at, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+           (id, kind, name, base_url, user_id, user_name, server_version,
+            movie_libraries, show_libraries, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
             server.id,
             server.kind,
@@ -29,6 +32,8 @@ pub fn insert_server(conn: &Connection, server: &MediaServerRecord) -> AppResult
             server.user_id,
             server.user_name,
             server.server_version,
+            server.movie_libraries,
+            server.show_libraries,
             server.created_at,
             server.last_seen_at
         ],
@@ -39,7 +44,7 @@ pub fn insert_server(conn: &Connection, server: &MediaServerRecord) -> AppResult
 pub fn list_servers(conn: &Connection) -> AppResult<Vec<MediaServerRecord>> {
     let mut statement = conn.prepare(
         "SELECT id, kind, name, base_url, user_id, user_name, server_version,
-                created_at, last_seen_at
+                movie_libraries, show_libraries, created_at, last_seen_at
          FROM media_servers
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -52,8 +57,10 @@ pub fn list_servers(conn: &Connection) -> AppResult<Vec<MediaServerRecord>> {
             user_id: row.get(4)?,
             user_name: row.get(5)?,
             server_version: row.get(6)?,
-            created_at: row.get(7)?,
-            last_seen_at: row.get(8)?,
+            movie_libraries: row.get(7)?,
+            show_libraries: row.get(8)?,
+            created_at: row.get(9)?,
+            last_seen_at: row.get(10)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -63,7 +70,7 @@ pub fn get_server(conn: &Connection, id: &str) -> AppResult<Option<MediaServerRe
     let row = conn
         .query_row(
             "SELECT id, kind, name, base_url, user_id, user_name, server_version,
-                    created_at, last_seen_at
+                    movie_libraries, show_libraries, created_at, last_seen_at
              FROM media_servers WHERE id = ?1",
             [id],
             |row| {
@@ -75,8 +82,10 @@ pub fn get_server(conn: &Connection, id: &str) -> AppResult<Option<MediaServerRe
                     user_id: row.get(4)?,
                     user_name: row.get(5)?,
                     server_version: row.get(6)?,
-                    created_at: row.get(7)?,
-                    last_seen_at: row.get(8)?,
+                    movie_libraries: row.get(7)?,
+                    show_libraries: row.get(8)?,
+                    created_at: row.get(9)?,
+                    last_seen_at: row.get(10)?,
                 })
             },
         )
@@ -100,15 +109,26 @@ pub fn update_health(
     id: &str,
     name: Option<&str>,
     version: Option<&str>,
+    movie_libraries: Option<i64>,
+    show_libraries: Option<i64>,
     last_seen_at: i64,
 ) -> AppResult<()> {
     conn.execute(
         "UPDATE media_servers
          SET name = COALESCE(?2, name),
              server_version = COALESCE(?3, server_version),
-             last_seen_at = ?4
+             movie_libraries = COALESCE(?4, movie_libraries),
+             show_libraries = COALESCE(?5, show_libraries),
+             last_seen_at = ?6
          WHERE id = ?1",
-        rusqlite::params![id, name, version, last_seen_at],
+        rusqlite::params![
+            id,
+            name,
+            version,
+            movie_libraries,
+            show_libraries,
+            last_seen_at
+        ],
     )?;
     Ok(())
 }
@@ -199,8 +219,8 @@ pub fn upsert_items(
             "INSERT INTO media_items
                (server_id, item_id, kind, title, year, overview, poster_url, backdrop_url,
                 runtime_sec, parent_id, series_id, season_number, episode_number,
-                played_percent, last_synced_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                played_percent, library_type, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(server_id, item_id) DO UPDATE SET
                kind = excluded.kind,
                title = excluded.title,
@@ -214,6 +234,7 @@ pub fn upsert_items(
                season_number = excluded.season_number,
                episode_number = excluded.episode_number,
                played_percent = excluded.played_percent,
+               library_type = excluded.library_type,
                last_synced_at = excluded.last_synced_at",
         )?;
         for item in items {
@@ -232,6 +253,7 @@ pub fn upsert_items(
                 item.season,
                 item.episode,
                 item.played_percent,
+                item.library_type,
                 synced_at
             ])?;
         }
@@ -254,6 +276,8 @@ mod tests {
             user_id: "user-1".to_string(),
             user_name: Some("alex".to_string()),
             server_version: Some("10.10.7".to_string()),
+            movie_libraries: None,
+            show_libraries: None,
             created_at: 100,
             last_seen_at: None,
         }
@@ -276,6 +300,7 @@ mod tests {
             season: None,
             episode: None,
             played_percent: Some(12.5),
+            library_type: None,
             last_synced_at: 200,
         }
     }
@@ -290,10 +315,19 @@ mod tests {
                 find_server(conn, "http://192.168.1.20:8096", "user-1")?,
                 Some("jf_test".to_string())
             );
-            update_health(conn, "jf_test", Some("Living Room"), Some("10.10.8"), 300)?;
+            update_health(
+                conn,
+                "jf_test",
+                Some("Living Room"),
+                Some("10.10.8"),
+                None,
+                None,
+                300,
+            )?;
             let loaded = get_server(conn, "jf_test")?.expect("server");
             assert_eq!(loaded.server_version.as_deref(), Some("10.10.8"));
             assert_eq!(loaded.last_seen_at, Some(300));
+            assert_eq!(loaded.movie_libraries, None);
 
             upsert_items(conn, "jf_test", &[item("movie-1")], 400)?;
             let count: i64 = conn.query_row(

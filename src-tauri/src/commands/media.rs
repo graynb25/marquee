@@ -14,6 +14,9 @@ use crate::jellyfin::client::{PlaybackReport, PlaybackReportEvent};
 use crate::jellyfin::service::{jellyfin_web_url, page_items, rewrite_page_image_urls};
 use crate::jellyfin::url::normalize_server_url;
 use crate::player::{PlaybackPlan, PlaybackSourceLink};
+use crate::plex::client::PlexClient;
+use crate::plex::service::rewrite_page_image_urls as rewrite_plex_image_urls;
+use crate::plex::url::{normalize_plex_url, validate_plex_token};
 use crate::security::keyring::{
     delete_media_server_token, media_server_token_present, read_media_server_token,
     write_media_server_token,
@@ -30,7 +33,7 @@ pub async fn list_summaries(state: &AppState) -> AppResult<Vec<MediaServerSummar
 }
 
 fn summary(row: MediaServerRecord) -> MediaServerSummary {
-    let token_present = media_server_token_present(&row.id);
+    let token_present = media_server_token_present(&row.kind, &row.id);
     MediaServerSummary {
         id: row.id,
         kind: row.kind,
@@ -39,6 +42,8 @@ fn summary(row: MediaServerRecord) -> MediaServerSummary {
         user_id: row.user_id,
         user_name: row.user_name,
         version: row.server_version,
+        movie_libraries: row.movie_libraries,
+        show_libraries: row.show_libraries,
         created_at: row.created_at,
         last_seen_at: row.last_seen_at,
         token_present,
@@ -54,6 +59,19 @@ pub async fn media_server_list(state: State<'_, AppState>) -> AppResult<Vec<Medi
 pub async fn media_server_add(
     input: MediaServerAddInput,
     state: State<'_, AppState>,
+) -> AppResult<MediaServerSummary> {
+    match server_kind(input.kind.as_deref())? {
+        "jellyfin" => add_jellyfin(input, &state).await,
+        "plex" => add_plex(input, &state).await,
+        _ => Err(AppError::media_server_invalid(
+            "Media server kind must be jellyfin or plex.",
+        )),
+    }
+}
+
+async fn add_jellyfin(
+    input: MediaServerAddInput,
+    state: &AppState,
 ) -> AppResult<MediaServerSummary> {
     let username = input.username.trim();
     if username.is_empty() {
@@ -100,52 +118,24 @@ pub async fn media_server_add(
         )));
     }
 
-    let id = new_server_id(&normalized.display, &user_id);
-    let name = input
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| public.server_name.clone());
-    let name = if name.is_empty() {
-        "Jellyfin".to_string()
-    } else {
-        name
-    };
+    let id = new_server_id("jellyfin", &normalized.display, &user_id);
+    let name = display_name(input.name.as_deref(), &public.server_name, "Jellyfin");
     let now = crate::db::now_secs();
     let record = MediaServerRecord {
         id: id.clone(),
         kind: "jellyfin".to_string(),
-        name: name.clone(),
+        name,
         base_url: normalized.display.clone(),
         user_id: user_id.clone(),
         user_name: Some(user_name.clone()),
         server_version: Some(public.version.clone()).filter(|value| !value.is_empty()),
+        movie_libraries: None,
+        show_libraries: None,
         created_at: now,
         last_seen_at: Some(now),
     };
 
-    let token_for_keyring = token.clone();
-    let keyring_id = id.clone();
-    tokio::task::spawn_blocking(move || write_media_server_token(&keyring_id, &token_for_keyring))
-        .await
-        .map_err(|_| AppError::keyring_unavailable())??;
-
-    let inserted = state
-        .db
-        .run({
-            let record = record.clone();
-            move |conn| media::insert_server(conn, &record)
-        })
-        .await;
-    if let Err(error) = inserted {
-        let keyring_id = id.clone();
-        let _ = tokio::task::spawn_blocking(move || delete_media_server_token(&keyring_id)).await;
-        return Err(error);
-    }
-
-    state.jellyfin.invalidate(&id);
+    store_server(state, &record, "jellyfin", &token).await?;
 
     tracing::info!(
         server_id = %id,
@@ -155,18 +145,130 @@ pub async fn media_server_add(
         "Jellyfin server connected"
     );
 
-    Ok(MediaServerSummary {
-        id,
-        kind: record.kind,
-        name: record.name,
-        base_url: record.base_url,
-        user_id: record.user_id,
-        user_name: record.user_name,
-        version: record.server_version,
-        created_at: record.created_at,
-        last_seen_at: record.last_seen_at,
-        token_present: true,
+    Ok(summary(record))
+}
+
+async fn add_plex(input: MediaServerAddInput, state: &AppState) -> AppResult<MediaServerSummary> {
+    let token = validate_plex_token(input.token.as_deref().unwrap_or_default())?;
+    let normalized = normalize_plex_url(&input.base_url, input.allow_private_network)?;
+    let client = PlexClient::new(normalized.url.clone(), state.version)?;
+    let info = client.server_info(&token).await?;
+    let sections = client.sections(&token).await?;
+    let movie_libraries = sections
+        .iter()
+        .filter(|section| section.section_type == "movie")
+        .count() as i64;
+    let show_libraries = sections
+        .iter()
+        .filter(|section| section.section_type == "show")
+        .count() as i64;
+
+    let duplicate = state
+        .db
+        .run({
+            let base_url = normalized.display.clone();
+            let user_id = info.machine_id.clone();
+            move |conn| media::find_server(conn, &base_url, &user_id)
+        })
+        .await?;
+    if let Some(existing) = duplicate {
+        return Err(AppError::media_server_invalid(format!(
+            "That Plex server is already connected as {existing}."
+        )));
+    }
+
+    let id = new_server_id("plex", &normalized.display, &info.machine_id);
+    let name = display_name(input.name.as_deref(), &info.name, "Plex");
+    let now = crate::db::now_secs();
+    let record = MediaServerRecord {
+        id: id.clone(),
+        kind: "plex".to_string(),
+        name,
+        base_url: normalized.display.clone(),
+        user_id: info.machine_id,
+        user_name: None,
+        server_version: Some(info.version.clone()).filter(|value| !value.is_empty()),
+        movie_libraries: Some(movie_libraries),
+        show_libraries: Some(show_libraries),
+        created_at: now,
+        last_seen_at: Some(now),
+    };
+
+    store_server(state, &record, "plex", &token).await?;
+
+    tracing::info!(
+        server_id = %id,
+        host = %host_label(&normalized.display),
+        private_network = normalized.is_private,
+        insecure_http = normalized.insecure_http,
+        "Plex server connected"
+    );
+
+    Ok(summary(record))
+}
+
+async fn store_server(
+    state: &AppState,
+    record: &MediaServerRecord,
+    kind: &str,
+    token: &str,
+) -> AppResult<()> {
+    let keyring_kind = kind.to_string();
+    let keyring_id = record.id.clone();
+    let token = token.to_string();
+    tokio::task::spawn_blocking(move || {
+        write_media_server_token(&keyring_kind, &keyring_id, &token)
     })
+    .await
+    .map_err(|_| AppError::keyring_unavailable())??;
+
+    let inserted = state
+        .db
+        .run({
+            let record = record.clone();
+            move |conn| media::insert_server(conn, &record)
+        })
+        .await;
+    if let Err(error) = inserted {
+        let keyring_kind = kind.to_string();
+        let keyring_id = record.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            delete_media_server_token(&keyring_kind, &keyring_id)
+        })
+        .await;
+        return Err(error);
+    }
+    state.jellyfin.invalidate(&record.id);
+    state.plex.invalidate(&record.id);
+    Ok(())
+}
+
+fn server_kind(value: Option<&str>) -> AppResult<&'static str> {
+    match value
+        .unwrap_or("jellyfin")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "jellyfin" => Ok("jellyfin"),
+        "plex" => Ok("plex"),
+        _ => Err(AppError::media_server_invalid(
+            "Media server kind must be jellyfin or plex.",
+        )),
+    }
+}
+
+fn display_name(requested: Option<&str>, server_name: &str, fallback: &str) -> String {
+    let name = requested
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| server_name.trim().to_string());
+    if name.is_empty() {
+        fallback.to_string()
+    } else {
+        name
+    }
 }
 
 #[tauri::command]
@@ -181,9 +283,19 @@ pub async fn media_server_test(
             move |conn| media::get_server(conn, &id)
         })
         .await?
-        .ok_or_else(|| AppError::not_found("That Jellyfin server is not connected."))?;
+        .ok_or_else(|| AppError::not_found("That media server is not connected."))?;
 
-    let token = read_token(&server_id).await?;
+    match row.kind.as_str() {
+        "jellyfin" => test_jellyfin(row, &state).await,
+        "plex" => test_plex(row, &state).await,
+        _ => Err(AppError::media_server_invalid(
+            "That media server kind is not supported.",
+        )),
+    }
+}
+
+async fn test_jellyfin(row: MediaServerRecord, state: &AppState) -> AppResult<MediaServerHealth> {
+    let token = read_token(&row.kind, &row.id).await?;
     let health = state
         .jellyfin
         .test_connection(&row, &token, state.version)
@@ -194,40 +306,96 @@ pub async fn media_server_test(
             let id = row.id.clone();
             let version = health.version.clone();
             let checked_at = health.checked_at;
-            move |conn| media::update_health(conn, &id, None, Some(&version), checked_at)
+            move |conn| {
+                media::update_health(conn, &id, None, Some(&version), None, None, checked_at)
+            }
         })
         .await?;
-    state.jellyfin.invalidate(&server_id);
+    state.jellyfin.invalidate(&row.id);
 
     Ok(MediaServerHealth {
-        server_id,
+        server_id: row.id,
+        kind: row.kind,
         ok: true,
         server_name: health.server_name,
         version: health.version,
         user_name: health.user_name,
+        movie_libraries: None,
+        show_libraries: None,
         checked_at: health.checked_at,
         message: "Jellyfin accepted the stored access token.".to_string(),
     })
 }
 
+async fn test_plex(row: MediaServerRecord, state: &AppState) -> AppResult<MediaServerHealth> {
+    let token = read_token(&row.kind, &row.id).await?;
+    let health = state
+        .plex
+        .test_connection(&row, &token, state.version)
+        .await?;
+    state
+        .db
+        .run({
+            let id = row.id.clone();
+            let version = health.version.clone();
+            let checked_at = health.checked_at;
+            let movie_libraries = health.movie_libraries;
+            let show_libraries = health.show_libraries;
+            move |conn| {
+                media::update_health(
+                    conn,
+                    &id,
+                    None,
+                    Some(&version),
+                    Some(movie_libraries),
+                    Some(show_libraries),
+                    checked_at,
+                )
+            }
+        })
+        .await?;
+    state.plex.invalidate(&row.id);
+
+    Ok(MediaServerHealth {
+        server_id: row.id,
+        kind: row.kind,
+        ok: true,
+        server_name: health.server_name,
+        version: health.version,
+        user_name: String::new(),
+        movie_libraries: Some(health.movie_libraries),
+        show_libraries: Some(health.show_libraries),
+        checked_at: health.checked_at,
+        message: format!(
+            "Plex accepted the stored token. {} and {}.",
+            library_label(health.movie_libraries, "movie library", "movie libraries"),
+            library_label(health.show_libraries, "show library", "show libraries")
+        ),
+    })
+}
+
+fn library_label(count: i64, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
 #[tauri::command]
 pub async fn media_server_remove(server_id: String, state: State<'_, AppState>) -> AppResult<()> {
-    let exists = state
+    let row = state
         .db
         .run({
             let id = server_id.clone();
             move |conn| media::get_server(conn, &id)
         })
         .await?
-        .is_some();
-    if !exists {
-        return Err(AppError::not_found(
-            "That Jellyfin server is not connected.",
-        ));
-    }
+        .ok_or_else(|| AppError::not_found("That media server is not connected."))?;
 
+    let keyring_kind = row.kind.clone();
     let keyring_id = server_id.clone();
-    tokio::task::spawn_blocking(move || delete_media_server_token(&keyring_id))
+    tokio::task::spawn_blocking(move || delete_media_server_token(&keyring_kind, &keyring_id))
         .await
         .map_err(|_| AppError::keyring_unavailable())??;
 
@@ -240,7 +408,8 @@ pub async fn media_server_remove(server_id: String, state: State<'_, AppState>) 
         .await?;
     state.proxy.shutdown(&server_id);
     state.jellyfin.invalidate(&server_id);
-    tracing::info!(%server_id, "Jellyfin server removed");
+    state.plex.invalidate(&server_id);
+    tracing::info!(%server_id, kind = %row.kind, "media server removed");
     Ok(())
 }
 
@@ -251,7 +420,7 @@ pub async fn media_server_browse(
 ) -> AppResult<MediaItemPage> {
     if input.server_id.trim().is_empty() {
         return Err(AppError::media_server_invalid(
-            "Choose a Jellyfin server first.",
+            "Choose a media server first.",
         ));
     }
     let row = state
@@ -261,22 +430,64 @@ pub async fn media_server_browse(
             move |conn| media::get_server(conn, &id)
         })
         .await?
-        .ok_or_else(|| AppError::not_found("That Jellyfin server is not connected."))?;
+        .ok_or_else(|| AppError::not_found("That media server is not connected."))?;
 
-    let token = read_token(&row.id).await?;
-    let mut page = state
-        .jellyfin
-        .browse(&row, &token, &input, state.version)
-        .await?;
+    let token = read_token(&row.kind, &row.id).await?;
+    let mut page = match row.kind.as_str() {
+        "jellyfin" => {
+            state
+                .jellyfin
+                .browse(&row, &token, &input, state.version)
+                .await?
+        }
+        "plex" => {
+            state
+                .plex
+                .browse(&row, &token, &input, state.version)
+                .await?
+        }
+        _ => {
+            return Err(AppError::media_server_invalid(
+                "That media server kind is not supported.",
+            ))
+        }
+    };
 
+    let (movie_libraries, show_libraries) = if row.kind == "plex" && input.parent_id.is_none() {
+        (
+            Some(
+                page.items
+                    .iter()
+                    .filter(|item| item.library_type.as_deref() == Some("movie"))
+                    .count() as i64,
+            ),
+            Some(
+                page.items
+                    .iter()
+                    .filter(|item| item.library_type.as_deref() == Some("show"))
+                    .count() as i64,
+            ),
+        )
+    } else {
+        (None, None)
+    };
     let cached = page_items(&page);
     let server_id = row.id.clone();
     let fetched_at = page.fetched_at;
+    let kind = row.kind.clone();
     state
         .db
         .run(move |conn| {
             media::upsert_items(conn, &server_id, &cached, fetched_at)?;
-            media::update_health(conn, &server_id, None, None, fetched_at)
+            media::update_health(
+                conn,
+                &server_id,
+                None,
+                None,
+                movie_libraries,
+                show_libraries,
+                fetched_at,
+            )
         })
         .await?;
 
@@ -284,9 +495,18 @@ pub async fn media_server_browse(
     // authenticated image loads without a token in its query string.
     match (
         url::Url::parse(&row.base_url),
-        state.proxy.ensure(&row.id, &row.base_url, &token).await,
+        state
+            .proxy
+            .ensure(&row.id, &row.base_url, &token, &kind)
+            .await,
     ) {
-        (Ok(base), Ok(proxy_base)) => rewrite_page_image_urls(&mut page, &base, &proxy_base),
+        (Ok(base), Ok(proxy_base)) => {
+            if kind == "plex" {
+                rewrite_plex_image_urls(&mut page, &base, &proxy_base);
+            } else {
+                rewrite_page_image_urls(&mut page, &base, &proxy_base);
+            }
+        }
         (Err(_), _) => {}
         (_, Err(error)) => {
             tracing::warn!(code = error.code.as_str(), "media image proxy unavailable");
@@ -310,8 +530,11 @@ pub async fn media_playback_plan(
     }
     let row = connected_server(&state, &server_id).await?;
     let item_id = crate::domain::parse_media_item_id(&row.id, item_id).to_string();
-    let token = read_token(&row.id).await?;
-    let proxy_base = state.proxy.ensure(&row.id, &row.base_url, &token).await?;
+    let token = read_token(&row.kind, &row.id).await?;
+    let proxy_base = state
+        .proxy
+        .ensure(&row.id, &row.base_url, &token, &row.kind)
+        .await?;
     let local = load_playback(&state, &row.id, &item_id).await?;
     let default_quality = state
         .db
@@ -381,7 +604,7 @@ pub async fn media_progress_set(
         })
         .await?;
 
-    let token = read_token(&row.id).await?;
+    let token = read_token(&row.kind, &row.id).await?;
     let report = PlaybackReport {
         item_id: &item_id,
         media_source_id: input.media_source_id.as_deref(),
@@ -458,7 +681,12 @@ async fn connected_server(state: &AppState, server_id: &str) -> AppResult<MediaS
             move |conn| media::get_server(conn, &id)
         })
         .await?
-        .ok_or_else(|| AppError::not_found("That Jellyfin server is not connected."))?;
+        .ok_or_else(|| AppError::not_found("That media server is not connected."))?;
+    if row.kind == "plex" {
+        return Err(AppError::media_playback_rejected(
+            "Plex playback arrives with the Plex player.",
+        ));
+    }
     if row.kind != "jellyfin" {
         return Err(AppError::media_playback_rejected(
             "Only a Jellyfin library can play in this player.",
@@ -482,28 +710,30 @@ async fn load_playback(
         .await
 }
 
-async fn read_token(server_id: &str) -> AppResult<String> {
+async fn read_token(kind: &str, server_id: &str) -> AppResult<String> {
+    let kind = kind.to_string();
     let id = server_id.to_string();
-    let token = tokio::task::spawn_blocking(move || read_media_server_token(&id))
+    let token = tokio::task::spawn_blocking(move || read_media_server_token(&kind, &id))
         .await
         .map_err(|_| AppError::keyring_unavailable())??;
     token.ok_or_else(|| {
-        AppError::media_server_auth("No Jellyfin access token is stored. Connect the server again.")
+        AppError::media_server_auth("No media server token is stored. Connect the server again.")
     })
 }
 
-fn new_server_id(base_url: &str, user_id: &str) -> String {
+fn new_server_id(kind: &str, base_url: &str, user_id: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or_default();
     let seq = SERVER_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!("{base_url}|{user_id}|{nanos}|{seq}").bytes() {
+    for byte in format!("{kind}|{base_url}|{user_id}|{nanos}|{seq}").bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("jf_{hash:016x}")
+    let prefix = if kind == "plex" { "px" } else { "jf" };
+    format!("{prefix}_{hash:016x}")
 }
 
 fn host_label(base_url: &str) -> String {
@@ -519,10 +749,13 @@ mod tests {
 
     #[test]
     fn server_ids_are_text_and_unique() {
-        let first = new_server_id("http://192.168.1.2:8096", "user");
-        let second = new_server_id("http://192.168.1.2:8096", "user");
+        let first = new_server_id("jellyfin", "http://192.168.1.2:8096", "user");
+        let second = new_server_id("jellyfin", "http://192.168.1.2:8096", "user");
+        let plex = new_server_id("plex", "http://192.168.1.3:32400", "machine");
         assert!(first.starts_with("jf_"));
         assert_ne!(first, second);
+        assert!(plex.starts_with("px_"));
+        assert_ne!(first, plex);
     }
 
     #[test]

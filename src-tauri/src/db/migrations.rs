@@ -35,6 +35,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "QuickJS extension packages, storage and logs",
         sql: include_str!("../../migrations/0005_extensions.sql"),
     },
+    Migration {
+        version: 6,
+        note: "Plex media servers and library section types",
+        sql: include_str!("../../migrations/0006_plex_servers.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -167,5 +172,107 @@ mod tests {
             )
             .expect("source count");
         assert_eq!(tmdb_sources, 1);
+    }
+
+    fn apply_through(conn: &mut Connection, version: i64) {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+               version INTEGER PRIMARY KEY,
+               applied_at INTEGER NOT NULL,
+               note TEXT
+             ) STRICT;",
+        )
+        .expect("audit table");
+        for migration in MIGRATIONS.iter().filter(|item| item.version <= version) {
+            conn.execute_batch(migration.sql)
+                .unwrap_or_else(|error| panic!("migration {}: {error}", migration.version));
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at, note) VALUES (?1, ?2, ?3)",
+                rusqlite::params![migration.version, now_secs(), migration.note],
+            )
+            .expect("audit row");
+        }
+        conn.pragma_update(None, "user_version", version)
+            .expect("schema version");
+    }
+
+    #[test]
+    fn plex_migration_keeps_jellyfin_rows_and_allows_the_new_kind() {
+        let mut conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        apply_through(&mut conn, 5);
+
+        conn.execute(
+            "INSERT INTO media_servers
+               (id, kind, name, base_url, user_id, user_name, server_version,
+                created_at, last_seen_at)
+             VALUES ('jf_old', 'jellyfin', 'Living Room', 'http://192.168.1.20:8096',
+                     'user-1', 'alex', '10.10.7', 100, 200)",
+            [],
+        )
+        .expect("old server");
+        conn.execute(
+            "INSERT INTO media_items
+               (server_id, item_id, kind, title, year, overview, poster_url,
+                backdrop_url, runtime_sec, parent_id, series_id, season_number,
+                episode_number, played_percent, last_synced_at)
+             VALUES ('jf_old', 'movie-1', 'movie', 'A Film', 2024, 'A quiet film.',
+                     NULL, NULL, 7200, 'view-1', NULL, NULL, NULL, 12.5, 300)",
+            [],
+        )
+        .expect("old item");
+        conn.execute(
+            "INSERT INTO media_playback
+               (server_id, item_id, position_sec, duration_sec, played, play_session_id, updated_at)
+             VALUES ('jf_old', 'movie-1', 120, 7200, 0, 'play-1', 400)",
+            [],
+        )
+        .expect("old playback");
+
+        migrate(&mut conn).expect("migrate to six");
+
+        let (kind, name): (String, String) = conn
+            .query_row(
+                "SELECT kind, name FROM media_servers WHERE id = 'jf_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("server survives");
+        assert_eq!(kind, "jellyfin");
+        assert_eq!(name, "Living Room");
+        let item_title: String = conn
+            .query_row(
+                "SELECT title FROM media_items WHERE server_id = 'jf_old' AND item_id = 'movie-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("item survives");
+        assert_eq!(item_title, "A Film");
+        let position: i64 = conn
+            .query_row(
+                "SELECT position_sec FROM media_playback
+                 WHERE server_id = 'jf_old' AND item_id = 'movie-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("playback survives");
+        assert_eq!(position, 120);
+
+        conn.execute(
+            "INSERT INTO media_servers
+               (id, kind, name, base_url, user_id, created_at, movie_libraries, show_libraries)
+             VALUES ('px_new', 'plex', 'Plex', 'http://192.168.1.30:32400',
+                     'machine-1', 500, 2, 1)",
+            [],
+        )
+        .expect("plex server");
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM media_servers WHERE id = 'px_new'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("plex kind");
+        assert_eq!(kind, "plex");
     }
 }

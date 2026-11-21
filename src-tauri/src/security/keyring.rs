@@ -109,12 +109,12 @@ pub fn detect_key_kind(value: &str) -> KeyKind {
 /// Per-server user key for a media server access token. The server id is a
 /// public TEXT id; the token value never leaves this module except to an
 /// authenticated request header.
-pub fn media_server_user(server_id: &str) -> String {
-    format!("jellyfin:{server_id}")
+pub fn media_server_user(kind: &str, server_id: &str) -> String {
+    format!("{kind}:{server_id}")
 }
 
-pub fn read_media_server_token(server_id: &str) -> AppResult<Option<String>> {
-    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(server_id))?;
+pub fn read_media_server_token(kind: &str, server_id: &str) -> AppResult<Option<String>> {
+    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(kind, server_id))?;
     match entry.get_password() {
         Ok(value) if value.trim().is_empty() => Ok(None),
         Ok(value) => Ok(Some(value)),
@@ -123,23 +123,23 @@ pub fn read_media_server_token(server_id: &str) -> AppResult<Option<String>> {
     }
 }
 
-pub fn write_media_server_token(server_id: &str, value: &str) -> AppResult<()> {
-    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(server_id))?;
+pub fn write_media_server_token(kind: &str, server_id: &str, value: &str) -> AppResult<()> {
+    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(kind, server_id))?;
     entry
         .set_password(value)
         .map_err(|_| AppError::keyring_unavailable())
 }
 
-pub fn delete_media_server_token(server_id: &str) -> AppResult<()> {
-    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(server_id))?;
+pub fn delete_media_server_token(kind: &str, server_id: &str) -> AppResult<()> {
+    let entry = Entry::new(KEYRING_SERVICE, &media_server_user(kind, server_id))?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(AppError::keyring_unavailable()),
     }
 }
 
-pub fn media_server_token_present(server_id: &str) -> bool {
-    let entry = match Entry::new(KEYRING_SERVICE, &media_server_user(server_id)) {
+pub fn media_server_token_present(kind: &str, server_id: &str) -> bool {
+    let entry = match Entry::new(KEYRING_SERVICE, &media_server_user(kind, server_id)) {
         Ok(entry) => entry,
         Err(_) => return false,
     };
@@ -207,8 +207,16 @@ mod tests {
 
     #[test]
     fn media_server_user_key_is_namespaced_per_server() {
-        assert_eq!(media_server_user("jf_1234"), "jellyfin:jf_1234");
-        assert_ne!(media_server_user("jf_a"), media_server_user("jf_b"));
+        assert_eq!(media_server_user("jellyfin", "jf_1234"), "jellyfin:jf_1234");
+        assert_eq!(media_server_user("plex", "px_1234"), "plex:px_1234");
+        assert_ne!(
+            media_server_user("jellyfin", "jf_a"),
+            media_server_user("jellyfin", "jf_b")
+        );
+        assert_ne!(
+            media_server_user("jellyfin", "shared"),
+            media_server_user("plex", "shared")
+        );
     }
 
     #[test]

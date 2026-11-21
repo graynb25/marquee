@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 pub const MOVIE_COMPLETION: i64 = 90;
 pub const EPISODE_COMPLETION: i64 = 80;
@@ -34,14 +36,19 @@ pub fn parse_title_boundary_id(value: &str) -> Option<(String, String)> {
     Some((kind.to_string(), id.to_string()))
 }
 
-pub fn media_item_boundary_id(server_id: &str, item_id: &str) -> String {
-    format!("jellyfin:{server_id}:{item_id}")
+pub fn media_item_boundary_id(server_kind: &str, server_id: &str, item_id: &str) -> String {
+    format!("{server_kind}:{server_id}:{item_id}")
+}
+
+/// Accept a raw media item id or a boundary id for this server and kind.
+pub fn parse_media_item_id_for<'a>(server_kind: &str, server_id: &str, value: &'a str) -> &'a str {
+    let prefix = format!("{server_kind}:{server_id}:");
+    value.strip_prefix(&prefix).unwrap_or(value)
 }
 
 /// Accept a raw Jellyfin item id or a boundary id for this server.
 pub fn parse_media_item_id<'a>(server_id: &str, value: &'a str) -> &'a str {
-    let prefix = format!("jellyfin:{server_id}:");
-    value.strip_prefix(&prefix).unwrap_or(value)
+    parse_media_item_id_for("jellyfin", server_id, value)
 }
 
 pub fn episode_boundary_id(id: i64) -> String {
@@ -530,21 +537,44 @@ pub struct MediaServerSummary {
     pub user_id: String,
     pub user_name: Option<String>,
     pub version: Option<String>,
+    pub movie_libraries: Option<i64>,
+    pub show_libraries: Option<i64>,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub token_present: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaServerAddInput {
     pub base_url: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub token: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub allow_private_network: bool,
+}
+
+impl fmt::Debug for MediaServerAddInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MediaServerAddInput")
+            .field("base_url", &self.base_url)
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("token", &"[redacted]")
+            .field("name", &self.name)
+            .field("allow_private_network", &self.allow_private_network)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -561,10 +591,13 @@ pub struct MediaServerBrowseInput {
 #[serde(rename_all = "camelCase")]
 pub struct MediaServerHealth {
     pub server_id: String,
+    pub kind: String,
     pub ok: bool,
     pub server_name: String,
     pub version: String,
     pub user_name: String,
+    pub movie_libraries: Option<i64>,
+    pub show_libraries: Option<i64>,
     pub checked_at: i64,
     pub message: String,
 }
@@ -587,6 +620,9 @@ pub struct MediaItemDto {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub played_percent: Option<f64>,
+    /// Plex library section type ("movie" or "show") on a view item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_type: Option<String>,
     pub last_synced_at: i64,
 }
 
@@ -730,13 +766,39 @@ mod tests {
     #[test]
     fn media_item_boundary_ids_are_text_and_round_trip() {
         assert_eq!(
-            media_item_boundary_id("jf_1", "abc123"),
+            media_item_boundary_id("jellyfin", "jf_1", "abc123"),
             "jellyfin:jf_1:abc123"
+        );
+        assert_eq!(
+            media_item_boundary_id("plex", "px_1", "1042"),
+            "plex:px_1:1042"
         );
         assert_eq!(
             parse_media_item_id("jf_1", "jellyfin:jf_1:abc123"),
             "abc123"
         );
         assert_eq!(parse_media_item_id("jf_1", "abc123"), "abc123");
+        assert_eq!(
+            parse_media_item_id_for("plex", "px_1", "plex:px_1:1042"),
+            "1042"
+        );
+    }
+
+    #[test]
+    fn media_server_add_input_debug_redacts_password_and_token() {
+        let input = MediaServerAddInput {
+            base_url: "http://192.168.1.30:32400".to_string(),
+            kind: Some("plex".to_string()),
+            username: "alex".to_string(),
+            password: "hunter2-secret".to_string(),
+            token: Some("plex-token-secret".to_string()),
+            name: Some("Living Room Plex".to_string()),
+            allow_private_network: true,
+        };
+        let debug = format!("{input:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(debug.contains("Living Room Plex"));
+        assert!(!debug.contains("hunter2-secret"));
+        assert!(!debug.contains("plex-token-secret"));
     }
 }
