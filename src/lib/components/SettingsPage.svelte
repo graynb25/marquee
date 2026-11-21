@@ -9,6 +9,7 @@
     tmdbSetKey,
     tmdbTestKey,
     type DemoJellyfinState,
+    type DefaultQuality,
     type MediaServerSummary,
   } from "../api";
   import { providerById, providers } from "../data/demo";
@@ -42,6 +43,13 @@
   const local = $derived(
     providers.filter((provider) => provider.local && provider.id !== "jellyfin"),
   );
+  const qualityOptions: { value: DefaultQuality; label: string }[] = [
+    { value: "auto", label: "Auto" },
+    { value: "4k", label: "4K" },
+    { value: "1080p", label: "1080p" },
+    { value: "720p", label: "720p" },
+    { value: "480p", label: "480p" },
+  ];
   const desktop = $derived(isTauri());
   const live = $derived(!app.demo);
   const jellyfinServers = $derived(app.mediaServers);
@@ -301,6 +309,36 @@
         <p class="panel-note">
           Light and system themes arrive after the Ember token and contrast
           system is proven. Dark is the signature theme for now.
+        </p>
+      </section>
+
+      <section class="panel" aria-labelledby="playback-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="playback-title">Playback</h2>
+            <p>The quality the player starts with.</p>
+          </div>
+        </div>
+        <label class="field">
+          <span class="field-icon"><Icon name="play" size={17} /></span>
+          <span class="field-label">Default quality</span>
+          <select
+            value={app.defaultQuality}
+            onchange={(event) => {
+              const target = event.currentTarget;
+              if (target instanceof HTMLSelectElement) {
+                void app.setDefaultQuality(target.value as DefaultQuality);
+              }
+            }}
+          >
+            {#each qualityOptions as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <p class="panel-note">
+          Auto picks the best direct stream up to 1080p. The player always lists
+          every direct stream it can play, starting with the saved choice.
         </p>
       </section>
 

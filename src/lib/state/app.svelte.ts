@@ -19,6 +19,7 @@ import {
   type CatalogueLibraryEntry,
   type CatalogueTitle,
   type DemoJellyfinState,
+  type DefaultQuality,
   type LibraryStatus,
   type MediaServerSummary,
   type ProgressSummary,
@@ -108,6 +109,7 @@ class AppStore {
   history = $state<HistoryEntry[]>([...demoProfile.history]);
   region = $state("US");
   language = $state("en-US");
+  defaultQuality = $state<DefaultQuality>("auto");
   onboardingComplete = $state(false);
   sidebarPromoDismissed = $state(false);
   paletteOpen = $state(false);
@@ -355,6 +357,25 @@ class AppStore {
     } catch (error) {
       this.region = previous;
       this.announce(`Could not save region. ${describeApiError(error)}`);
+    }
+  }
+
+  async setDefaultQuality(value: DefaultQuality): Promise<void> {
+    const previous = this.defaultQuality;
+    if (value === previous) return;
+    this.defaultQuality = value;
+    try {
+      const settings = await settingsUpdate({ defaultQuality: value });
+      this.settings = settings;
+      this.defaultQuality = settings.defaultQuality;
+      this.announce(
+        settings.defaultQuality === "auto"
+          ? "Default quality set to Auto"
+          : `Default quality set to ${settings.defaultQuality}`,
+      );
+    } catch (error) {
+      this.defaultQuality = previous;
+      this.announce(`Could not save quality. ${describeApiError(error)}`);
     }
   }
 
@@ -748,6 +769,7 @@ class AppStore {
     this.keyKind = payload.tmdbKeyKind;
     this.region = payload.region;
     this.language = payload.language;
+    this.defaultQuality = payload.settings.defaultQuality;
     this.onboardingComplete = payload.onboardingComplete;
     this.settings = payload.settings;
     this.subscribed = payload.settings.subscribedProviders.filter(isProviderId);

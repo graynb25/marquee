@@ -16,6 +16,15 @@ const BUILTIN_PLANS: Record<string, PlaybackPlan> = {
     year: 1968,
     url: "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
     kind: "mp4",
+    variants: [
+      {
+        id: "original",
+        label: "Original",
+        url: "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
+        kind: "mp4",
+      },
+    ],
+    defaultVariantId: "original",
     durationSec: 5717,
     poster: FILM_STILL,
     subtitles: [],
@@ -31,6 +40,15 @@ const BUILTIN_PLANS: Record<string, PlaybackPlan> = {
     year: 2010,
     url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
     kind: "mp4",
+    variants: [
+      {
+        id: "original",
+        label: "Original",
+        url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
+        kind: "mp4",
+      },
+    ],
+    defaultVariantId: "original",
     durationSec: 52,
     poster: "",
     subtitles: [],
@@ -46,6 +64,15 @@ const BUILTIN_PLANS: Record<string, PlaybackPlan> = {
     year: 0,
     url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
     kind: "mp4",
+    variants: [
+      {
+        id: "original",
+        label: "Original",
+        url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+        kind: "mp4",
+      },
+    ],
+    defaultVariantId: "original",
     durationSec: 30,
     poster: "",
     subtitles: [],

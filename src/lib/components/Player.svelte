@@ -34,6 +34,8 @@
 
   let rootEl = $state<HTMLDivElement>();
   let videoEl = $state<HTMLVideoElement>();
+  let qualityMenuEl = $state<HTMLDivElement>();
+  let qualityButtonEl = $state<HTMLButtonElement>();
   let playing = $state(false);
   let buffering = $state(true);
   let ended = $state(false);
@@ -47,15 +49,20 @@
   let inPip = $state(false);
   let subtitleMenuOpen = $state(false);
   let subtitleLanguage = $state("off");
+  let qualityMenuOpen = $state(false);
+  let activeVariantId = $state("");
+  let qualityNote = $state("");
   let resumeNote = $state("");
 
   let cancelled = false;
   let idleTimer: number | null = null;
   let resumeTimer: number | null = null;
+  let qualityTimer: number | null = null;
   let pendingResumeSec: number | null = null;
   let lastSaved = 0;
   let hasStarted = false;
   let autoPlayPending = true;
+  let resumePlayPending = false;
   let jellyfinStopped = false;
 
   const isJellyfinPlan = $derived(
@@ -68,6 +75,21 @@
   );
   const totalTime = $derived(duration > 0 ? duration : (plan?.durationSec ?? 0));
   const hasSubtitles = $derived((plan?.subtitles.length ?? 0) > 0);
+  const variants = $derived(plan?.variants ?? []);
+  const activeVariant = $derived(
+    variants.find((variant) => variant.id === activeVariantId) ??
+      variants[0] ??
+      null,
+  );
+  const activeVariantUrl = $derived(activeVariant?.url ?? plan?.url ?? "");
+  const qualityBadge = $derived(
+    activeVariant?.height
+      ? activeVariant.height >= 2160
+        ? "4K"
+        : `${activeVariant.height}p`
+      : "Q",
+  );
+  const qualityLabel = $derived(activeVariant?.label ?? "Auto");
   const volumeIcon = $derived(
     muted || volume === 0 ? "volume-muted" : "volume",
   );
@@ -118,12 +140,14 @@
       if (cancelled) return;
       if (fetched.headers.length > 0) {
         plan = fetched;
+        applyInitialVariant(fetched);
         planError =
           "This source needs request headers that the HTML5 player cannot send yet.";
         status = "error";
         return;
       }
       plan = fetched;
+      applyInitialVariant(fetched);
       duration = fetched.durationSec;
       await applyResume(fetched);
       status = "ready";
@@ -140,6 +164,84 @@
         caught instanceof ApiCallError ? (caught.externalUrl ?? "") : "";
       status = "error";
     }
+  }
+
+  function applyInitialVariant(fetched: PlaybackPlan): void {
+    activeVariantId =
+      fetched.variants.find(
+        (variant) => variant.id === fetched.defaultVariantId,
+      )?.id ??
+      fetched.variants[0]?.id ??
+      "";
+  }
+
+  function showQualityNote(message: string): void {
+    qualityNote = message;
+    if (qualityTimer !== null) window.clearTimeout(qualityTimer);
+    qualityTimer = window.setTimeout(() => {
+      qualityNote = "";
+      qualityTimer = null;
+    }, 3000);
+  }
+
+  async function toggleQualityMenu(): Promise<void> {
+    qualityMenuOpen = !qualityMenuOpen;
+    if (qualityMenuOpen) {
+      subtitleMenuOpen = false;
+      wake();
+      await tick();
+      qualityMenuEl
+        ?.querySelector<HTMLButtonElement>("[aria-checked='true']")
+        ?.focus();
+      return;
+    }
+    wake();
+    qualityButtonEl?.focus();
+  }
+
+  async function selectVariant(id: string): Promise<void> {
+    const wasMenuOpen = qualityMenuOpen;
+    qualityMenuOpen = false;
+    if (wasMenuOpen) qualityButtonEl?.focus();
+    if (!plan || !videoEl) {
+      wake();
+      return;
+    }
+    if (id === activeVariantId) {
+      wake();
+      return;
+    }
+    const target = variants.find((variant) => variant.id === id);
+    if (!target) {
+      wake();
+      return;
+    }
+
+    const position = videoEl.currentTime;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    if (position > 0) void persist(false);
+
+    mediaError = "";
+    ended = false;
+    buffering = true;
+    pendingResumeSec = position > 1 ? position : null;
+    resumePlayPending = wasPlaying;
+    autoPlayPending = false;
+    activeVariantId = id;
+    showQualityNote(`Switched to ${target.label}`);
+    wake();
+
+    await tick();
+    if (videoEl) videoEl.load();
+  }
+
+  function cycleVariant(): void {
+    if (!plan || variants.length < 2) return;
+    const index = variants.findIndex(
+      (variant) => variant.id === activeVariantId,
+    );
+    const next = variants[(index + 1) % variants.length];
+    if (next) void selectVariant(next.id);
   }
 
   async function applyResume(fetched: PlaybackPlan): Promise<void> {
@@ -223,6 +325,7 @@
           durationSec: Math.round(total),
           paused: event === "progress" && !playing,
           played: completed || position / total >= 0.9,
+          mediaSourceId: activeVariantId || null,
         });
       } catch (error) {
         if (event === "stopped") {
@@ -276,6 +379,7 @@
         positionSec: Math.round(videoEl?.currentTime ?? 0),
         durationSec: Math.round(total),
         paused: false,
+        mediaSourceId: activeVariantId || null,
       });
     } catch {
       // A missed start report is retried by the 10 second progress cadence.
@@ -415,6 +519,7 @@
   function setSubtitle(language: string): void {
     subtitleLanguage = language;
     subtitleMenuOpen = false;
+    qualityMenuOpen = false;
     if (!videoEl) return;
     const tracks = videoEl.textTracks;
     for (let index = 0; index < tracks.length; index += 1) {
@@ -439,9 +544,18 @@
   function scheduleHide(): void {
     if (idleTimer !== null) window.clearTimeout(idleTimer);
     idleTimer = null;
-    if (!playing || subtitleMenuOpen || mediaError || ended) return;
+    if (
+      !playing ||
+      subtitleMenuOpen ||
+      qualityMenuOpen ||
+      mediaError ||
+      ended
+    )
+      return;
     idleTimer = window.setTimeout(() => {
-      if (playing && !subtitleMenuOpen) controlsVisible = false;
+      if (playing && !subtitleMenuOpen && !qualityMenuOpen) {
+        controlsVisible = false;
+      }
       idleTimer = null;
     }, 3000);
   }
@@ -468,7 +582,10 @@
       pendingResumeSec = null;
     }
     buffering = false;
-    if (autoPlayPending) {
+    if (resumePlayPending) {
+      resumePlayPending = false;
+      void attemptPlay();
+    } else if (autoPlayPending) {
       autoPlayPending = false;
       void attemptPlay();
     }
@@ -545,6 +662,8 @@
     mediaError = "";
     buffering = true;
     if (videoEl) {
+      if (videoEl.currentTime > 1) pendingResumeSec = videoEl.currentTime;
+      resumePlayPending = true;
       videoEl.load();
       void attemptPlay();
     } else {
@@ -575,6 +694,11 @@
 
     if (key === "escape") {
       event.preventDefault();
+      if (qualityMenuOpen) {
+        qualityMenuOpen = false;
+        qualityButtonEl?.focus();
+        return;
+      }
       if (subtitleMenuOpen) {
         subtitleMenuOpen = false;
         return;
@@ -584,6 +708,15 @@
         return;
       }
       goBack();
+      return;
+    }
+
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      target.closest("[role='menu']") !== null
+    ) {
+      // Menu buttons keep their own activation keys.
       return;
     }
 
@@ -611,6 +744,11 @@
     if (key === "m") {
       event.preventDefault();
       toggleMute();
+      return;
+    }
+    if (key === "q") {
+      event.preventDefault();
+      if (!event.repeat) cycleVariant();
       return;
     }
     if (key === "f") {
@@ -663,6 +801,7 @@
       }
       if (idleTimer !== null) window.clearTimeout(idleTimer);
       if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+      if (qualityTimer !== null) window.clearTimeout(qualityTimer);
       window.removeEventListener("keydown", onKeydown);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -750,7 +889,7 @@
     <video
       bind:this={videoEl}
       class="video"
-      src={plan.url}
+      src={activeVariantUrl}
       poster={plan.poster || undefined}
       preload="metadata"
       playsinline
@@ -794,7 +933,9 @@
       <WindowControls />
     </header>
 
-    {#if resumeNote}
+    {#if qualityNote}
+      <div class="resume-chip" role="status">{qualityNote}</div>
+    {:else if resumeNote}
       <div class="resume-chip" role="status">{resumeNote}</div>
     {/if}
 
@@ -914,6 +1055,47 @@
 
         <span class="spacer"></span>
 
+        <div class="quality-wrap">
+          <button
+            class="control quality-control"
+            bind:this={qualityButtonEl}
+            aria-label={`Quality: ${qualityLabel}`}
+            aria-haspopup="menu"
+            aria-expanded={qualityMenuOpen}
+            title="Quality (Q)"
+            onclick={() => void toggleQualityMenu()}
+          >
+            <span class="quality-mark num">{qualityBadge}</span>
+          </button>
+          {#if qualityMenuOpen}
+            <div
+              class="quality-menu"
+              bind:this={qualityMenuEl}
+              role="menu"
+              aria-label="Quality"
+            >
+              <p class="quality-menu-head">Quality</p>
+              {#each variants as variant (variant.id)}
+                <button
+                  class="quality-option"
+                  class:active={variant.id === activeVariantId}
+                  role="menuitemradio"
+                  aria-checked={variant.id === activeVariantId}
+                  onclick={() => void selectVariant(variant.id)}
+                >
+                  <span class="quality-option-label">{variant.label}</span>
+                  {#if variant.id === activeVariantId}
+                    <Icon name="check" size={14} />
+                  {/if}
+                </button>
+              {/each}
+              {#if variants.length === 1}
+                <p class="quality-hint">This source has one quality.</p>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
         {#if hasSubtitles}
           <div class="cc-wrap">
             <button
@@ -923,6 +1105,7 @@
               aria-expanded={subtitleMenuOpen}
               onclick={() => {
                 subtitleMenuOpen = !subtitleMenuOpen;
+                if (subtitleMenuOpen) qualityMenuOpen = false;
                 wake();
               }}
             >
@@ -1247,6 +1430,85 @@
 
   .spacer {
     flex: 1;
+  }
+
+  .quality-wrap {
+    position: relative;
+  }
+
+  .quality-control {
+    width: 46px;
+  }
+
+  .quality-mark {
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  .quality-wrap .control:hover .quality-mark,
+  .quality-wrap .control[aria-expanded="true"] .quality-mark {
+    color: var(--ink);
+  }
+
+  .quality-menu {
+    position: absolute;
+    right: 0;
+    bottom: 46px;
+    width: 208px;
+    overflow: hidden;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    background: rgb(20 16 11 / 0.96);
+    box-shadow: var(--shadow-panel);
+    backdrop-filter: blur(18px);
+  }
+
+  .quality-menu-head {
+    padding: 10px 14px 6px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .quality-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 9px 14px;
+    color: var(--ink-2);
+    font-size: 13px;
+    text-align: left;
+  }
+
+  .quality-option:hover,
+  .quality-option.active {
+    background: rgb(247 239 227 / 0.09);
+    color: var(--ink);
+  }
+
+  .quality-option :global(svg) {
+    flex: none;
+    color: var(--ember);
+  }
+
+  .quality-option-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .quality-hint {
+    padding: 9px 14px 11px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
   }
 
   .cc-wrap {

@@ -10,6 +10,7 @@
     { keys: ["Enter"], action: "Open the selected result" },
     { keys: ["Esc"], action: "Close the palette" },
     { keys: ["Tab"], action: "Stay inside the palette while it is open" },
+    { keys: ["Q"], action: "Cycle player quality when a title has more than one direct stream" },
     { keys: ["?"], action: "Open this Help page outside a text field" },
   ];
 
@@ -49,8 +50,8 @@
         {/each}
       </div>
       <p class="panel-note">
-        A full shortcut map ships with the player and extension host. Nothing
-        here pretends to control them yet.
+        Player keys work while a title is playing. The extension host still has
+        no shortcut map.
       </p>
     </section>
 

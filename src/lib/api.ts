@@ -420,6 +420,15 @@ export interface PlaybackSubtitle {
   url: string;
 }
 
+export interface PlaybackVariant {
+  id: string;
+  label: string;
+  url: string;
+  kind: PlaybackKind;
+  height?: number;
+  bitrate?: number;
+}
+
 export interface PlaybackHeader {
   name: string;
   value: string;
@@ -431,6 +440,8 @@ export interface PlaybackPlan {
   year: number;
   url: string;
   kind: PlaybackKind;
+  variants: PlaybackVariant[];
+  defaultVariantId: string;
   durationSec: number;
   poster: string;
   subtitles: PlaybackSubtitle[];
@@ -490,10 +501,13 @@ export interface OfferOpenResult {
   kind: OfferLinkKind;
 }
 
+export type DefaultQuality = "auto" | "4k" | "1080p" | "720p" | "480p";
+
 export interface AppSettings {
   region: string;
   language: string;
   theme: string;
+  defaultQuality: DefaultQuality;
   onboardingComplete: boolean;
   subscribedProviders: string[];
   localServers: string[];
@@ -503,6 +517,7 @@ export interface SettingsPatch {
   region?: string;
   language?: string;
   theme?: string;
+  defaultQuality?: DefaultQuality;
   onboardingComplete?: boolean;
   subscribedProviders?: string[];
   localServers?: string[];
@@ -940,7 +955,10 @@ export async function settingsGet(): Promise<AppSettings> {
 }
 
 export async function settingsUpdate(patch: SettingsPatch): Promise<AppSettings> {
-  if (!isTauri()) return { ...demoSettings(), ...patch };
+  if (!isTauri()) {
+    demoAppSettings = { ...demoAppSettings, ...patch };
+    return demoSettings();
+  }
   return call<AppSettings>("settings_update", { patch });
 }
 
@@ -1159,15 +1177,18 @@ function browserKeyError(): ApiCallError {
   });
 }
 
+let demoAppSettings: AppSettings = {
+  region: "US",
+  language: "en-US",
+  theme: "dark",
+  defaultQuality: "auto",
+  onboardingComplete: false,
+  subscribedProviders: demoProfile.subscribed,
+  localServers: demoProfile.localConnected,
+};
+
 function demoSettings(): AppSettings {
-  return {
-    region: "US",
-    language: "en-US",
-    theme: "dark",
-    onboardingComplete: false,
-    subscribedProviders: demoProfile.subscribed,
-    localServers: demoProfile.localConnected,
-  };
+  return { ...demoAppSettings };
 }
 
 function demoBootstrap(): Bootstrap {
@@ -1477,6 +1498,34 @@ function findDemoJellyfinItem(
   return null;
 }
 
+function demoDefaultVariant(
+  variants: PlaybackVariant[],
+  quality: AppSettings["defaultQuality"],
+): PlaybackVariant | undefined {
+  if (variants.length === 0) return undefined;
+  const cap =
+    quality === "4k"
+      ? Number.POSITIVE_INFINITY
+      : quality === "auto"
+        ? 1080
+        : Number.parseInt(quality, 10);
+  const atOrBelow = variants
+    .filter((variant) => (variant.height ?? 0) > 0 && (variant.height ?? 0) <= cap)
+    .sort(
+      (left, right) =>
+        (right.height ?? 0) - (left.height ?? 0) ||
+        (right.bitrate ?? 0) - (left.bitrate ?? 0),
+    );
+  if (atOrBelow[0]) return atOrBelow[0];
+  return [...variants]
+    .filter((variant) => (variant.height ?? 0) > 0)
+    .sort(
+      (left, right) =>
+        (left.height ?? 0) - (right.height ?? 0) ||
+        (right.bitrate ?? 0) - (left.bitrate ?? 0),
+    )[0] ?? variants[0];
+}
+
 function demoJellyfinPlaybackPlan(
   serverId: string,
   itemId: string,
@@ -1502,11 +1551,42 @@ function demoJellyfinPlaybackPlan(
       diagnosticsId: "browser-preview",
     });
   }
+  const variants: PlaybackVariant[] = [
+    {
+      id: "demo-1080",
+      label: "1080p 8 Mbps",
+      url: sample.url,
+      kind: "mp4",
+      height: 1080,
+      bitrate: 8_000_000,
+    },
+    {
+      id: "demo-720",
+      label: "720p 4 Mbps",
+      url: sample.url,
+      kind: "mp4",
+      height: 720,
+      bitrate: 4_000_000,
+    },
+    {
+      id: "demo-480",
+      label: "480p 2 Mbps",
+      url: sample.url,
+      kind: "mp4",
+      height: 480,
+      bitrate: 2_000_000,
+    },
+  ];
+  const defaultVariant =
+    demoDefaultVariant(variants, demoAppSettings.defaultQuality) ?? variants[0];
   return {
     ...sample,
     titleId: item?.id ?? `jellyfin:${serverId}:${itemId}`,
     title,
     year: item?.year ?? 0,
+    url: defaultVariant?.url ?? sample.url,
+    variants,
+    defaultVariantId: defaultVariant?.id ?? "demo-1080",
     poster: item?.posterUrl ?? "",
     sourcePage: webUrl,
     sourceName: "Jellyfin preview sample",
