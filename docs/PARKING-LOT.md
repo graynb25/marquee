@@ -2,10 +2,10 @@
 
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
-playback, authenticated images and progress, playback quality selection, the
-TMDB disk image cache, and the QuickJS extension foundation with `.mqx` sideload
-are on `master`. Plex and transcoding are not. No sessions or dev servers are
-running.
+playback, authenticated images and progress, Plex connection and library
+browsing, playback quality selection, the TMDB disk image cache, and the QuickJS
+extension foundation with `.mqx` sideload are on `master`. Plex playback and
+transcoding are not. No sessions or dev servers are running.
 
 ## Last verified state
 
@@ -87,6 +87,31 @@ running.
 - Jellyfin poster, backdrop and episode still URLs returned by
   `media_server_browse` are proxy URLs. A failed image keeps the designed
   artwork fallback.
+- Settings has a Plex panel with server URL, Plex token, Connect, Test and
+  Remove. A connected card shows the name, version, last seen and movie and show
+  library counts. The token field is a password input and is cleared after
+  Connect. A private LAN address needs the explicit grant. Plex PIN sign-in is
+  deferred and the panel explains where to find a token.
+- `media_server_add` with `kind: "plex"` validates the token, calls the server
+  root or `/identity` and `/library/sections`, stores the token under
+  `plex:<serverId>` and writes only connection metadata and section counts. The
+  Plex machine identifier is the stored user id.
+- Plex sections, movies, shows, seasons and episodes share `media_servers` and
+  `media_items`. JSON is preferred and XML is parsed with `roxmltree`; every
+  rating key stays TEXT. A show returns its episodes through
+  `/library/metadata/{key}/allLeaves`, so the detail page can group seasons.
+- Plex posters, backdrops and episode stills use `/library/metadata/{key}/thumb`
+  and `/art` through the loopback proxy. The proxy sends `X-Plex-Token` upstream
+  and accepts only that image path shape for a Plex session. No Plex token
+  appears in an image URL or a log line.
+- Sidebar Sources shows Plex CONNECTED or SETUP NEEDED from the real server
+  summaries and opens `/plex`. The Plex page has Movies and Shows tabs, a
+  PosterCard grid, section counts and loading, empty, error and setup states.
+  `/plex/:serverId/:itemId` shows poster, backdrop, overview, season tabs and
+  episodes. Play is disabled with "Playback arrives with the Plex player."
+- Schema version 6 rebuilds `media_servers` to allow `plex`, adds section counts
+  and adds `media_items.library_type`; an existing Jellyfin server, cached item
+  and playback row survive the migration.
 - TMDB posters, backdrops, stills and provider marks use `image_cache_resolve`.
   Only `https://image.tmdb.org/t/p/` is accepted, with no userinfo, port, query
   or fragment. A miss fetches with a 15 second timeout and a 10 MB cap, decodes
@@ -102,8 +127,8 @@ running.
   Settings About shows files, MB used of 512 MB, a usage meter and the oldest
   entry. The browser preview says the cache is desktop-only and keeps direct
   TMDB URLs.
-- Jellyfin images still use the live proxy and are not written to the disk
-  cache.
+- Jellyfin and Plex images still use the live proxy and are not written to the
+  disk cache.
 - The Jellyfin client covers `System/Info/Public`,
   `Users/AuthenticateByName`, `Users/Me`, views, item detail, children,
   search and image URLs. `X-Emby-Token` is the only token carrier; no request
@@ -248,22 +273,22 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify the desktop `.mqx` flow in a packaged build: file picker, permission
-   sheet, install, update with an added host, toggle, health, logs and remove.
-   Then install `extensions/community-sample.mqx` and confirm its two clips run
-   through the host.
-2. Verify connect, browse, Play, Resume, progress, proxied images and the
+1. Add the Plex player and Plex progress: direct play or the documented Plex
+   transcode path, timeline and scrobble reporting, resume from `viewOffset`,
+   and the same quality and subtitle controls where the source supports them.
+2. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback and
+   a restart against a real Plex server. Keep the PIN/JWT flow deferred until
+   the token path is proven.
+3. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server: LAN grant, bad password,
    views, movies, series, episodes, a restart resume, a file that needs
    transcoding, and a title with several direct sources where the default and
    every quality switch select the expected variant.
-3. Verify the image cache on a packaged Windows build: asset scope, CSP,
+4. Verify the image cache on a packaged Windows build: asset scope, CSP,
    offline hit after a restart, 30 day expiry, the 512 MB prune and the
-   Settings stat. Then decide whether to wrap Jellyfin proxy images.
-4. Add Jellyfin next-up and Continue from `media_playback`, then season paging
-   for long series.
-5. Add Plex and the libmpv surface, then Trakt and AniList sync. Keep paid
-   services on the handoff path.
+   Settings stat. Then decide whether to wrap Jellyfin and Plex proxy images.
+5. Add Jellyfin and Plex next-up and Continue from their metadata, then Trakt
+   and AniList sync. Keep paid services on the handoff path.
 
 ## Known gaps
 
@@ -277,11 +302,16 @@ otherwise.
   season.
 - Blurhash and dominant-colour paint are not implemented. Cached images appear
   after the first fetch; the designed fallback covers the wait.
-- Jellyfin images use the loopback proxy and are fetched again on each view.
-  Only TMDB artwork is written to the disk cache.
-- No Jellyfin transcoding, HLS, subtitle burn-in or Plex client. A file outside
-  the direct-play matrix opens in Jellyfin. No libmpv or hls.js. The current
-  player is HTML5 MP4 and WebM in the WebView.
+- Jellyfin images and Plex images use the loopback proxy and are fetched again
+  on each view. Only TMDB artwork is written to the disk cache.
+- No Jellyfin transcoding, HLS, subtitle burn-in or libmpv. A file outside the
+  direct-play matrix opens in Jellyfin. Plex playback, Plex progress and the Plex
+  PIN/JWT account flow are not implemented; Plex detail shows a disabled Play
+  control with "Playback arrives with the Plex player." No libmpv or hls.js. The
+  current player is HTML5 MP4 and WebM in the WebView.
+- Plex browse does not accept a query yet; the command returns a typed message
+  that Plex search arrives with the Plex player. Plex next-up and Continue are
+  not wired.
 - No extension rollback generation, signed registry, revocation or developer
   `local` trust. Local `.mqx` install, same-id update, enable, disable and remove
   are implemented. The desktop install flow has not been exercised through a
@@ -317,5 +347,5 @@ otherwise.
 - `docs/design/`: Ember direction, Claude review and v2 mockups.
 - `docs/screenshots/`: current UI captures.
 
-Nothing is pushed. TMDB keys and Jellyfin access tokens belong in Windows
+Nothing is pushed. TMDB keys and Jellyfin and Plex tokens belong in Windows
 Credential Manager and must never be committed.

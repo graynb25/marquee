@@ -31,7 +31,7 @@ streaming client.
 | Player | HTML5 video for MP4 and WebM, direct Jellyfin streams |
 | Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
-| Media server | Jellyfin |
+| Media server | Jellyfin and Plex (Plex browsing only) |
 
 ## System map
 
@@ -44,9 +44,10 @@ Rust core (Tauri)
   |-- TMDB client: metadata, discover, search, offers
   |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
   |-- Jellyfin client: auth, views, items, playback info, progress
-  |-- Loopback proxy (axum): authenticated Jellyfin images and direct streams
+  |-- Plex client: token auth, sections, movies, shows, seasons, episodes
+  |-- Loopback proxy (axum): authenticated server images and Jellyfin streams
   |-- QuickJS host (rquickjs): built-in, community and future provider packages
-  |-- Windows Credential Manager: TMDB key and Jellyfin tokens
+  |-- Windows Credential Manager: TMDB key, Jellyfin and Plex tokens
   |-- DPAPI: extension storage values
   |-- tauri-plugin-opener: validated official handoff
   v
@@ -58,7 +59,7 @@ HTML5 player (WebView) or system browser
 - Rust owns network, database, secrets, media-server access, the proxy, playback
   plans and the extension host.
 - Svelte owns layout, animation, optimistic UI and keyboard interaction.
-- The WebView never receives a TMDB key or a Jellyfin access token.
+- The WebView never receives a TMDB key or a Jellyfin or Plex token.
 - The WebView cannot supply a playback URL. A playback plan is resolved from a
   title id or a stored Jellyfin item id.
 - Any change to a shipped migration is a schema reset, not an edit.
@@ -80,9 +81,9 @@ src/
     player/               playback progress and built-in source helpers
 ```
 
-The browser preview uses `src/lib/data/demo.ts` and never contacts TMDB or
-Jellyfin. The desktop app uses the Rust commands and falls back to the demo
-catalogue when no TMDB key is stored.
+The browser preview uses `src/lib/data/demo.ts` and never contacts TMDB,
+Jellyfin or Plex. The desktop app uses the Rust commands and falls back to the
+demo catalogue when no TMDB key is stored.
 
 ## Rust modules
 
@@ -92,13 +93,14 @@ src-tauri/src/
   db/           migrations, settings, catalog, library, media, extensions, cache
   tmdb/         client, models, normalize, service
   jellyfin/     client, service, url, mock
+  plex/         client, service, url
   image_cache.rs  TMDB artwork fetch, resize, WebP, prune and stats
   ext/          host, manifest, package, net, result, service, builtin
   availability/ provider link registry and URL validation
   browse.rs     discover filters and page rules
   calendar.rs   air-date window and grouping rules
   player.rs     built-in playback plans and variants
-  proxy.rs      loopback Jellyfin proxy
+  proxy.rs      loopback media-server proxy
   security/     keyring wrapper
   storage_crypto.rs  DPAPI for extension storage
   error.rs      typed envelope and diagnostics ids
@@ -106,7 +108,7 @@ src-tauri/src/
 
 ## Data model
 
-Schema version 5 adds:
+Schema version 6 adds:
 
 - `app_meta`, `settings`
 - `titles`, `external_ids`, `seasons`, `episodes`
@@ -118,8 +120,11 @@ Schema version 5 adds:
 
 Ids are TEXT on every boundary. A title is canonicalized by external id, not by
 title alone. A playback plan is per title or per Jellyfin item. History is
-append-only and soft-deleted. The database is one file under the Windows app
-data folder for `app.marquee.desktop`.
+append-only and soft-deleted. `media_servers` holds either a `jellyfin` or a
+`plex` row, one row per server and account. `media_items` stores Jellyfin views
+and items and Plex sections, movies, shows, seasons and episodes; a Plex
+`library_type` marks a section as `movie` or `show`. The database is one file
+under the Windows app data folder for `app.marquee.desktop`.
 
 ## Core flows
 
@@ -153,8 +158,8 @@ Search uses local cached titles plus `catalog_search`. Detail uses
 6. The cache is capped at 512 MB. Startup and writes prune entries unused for
    30 days, then the oldest files until the total fits. `image_cache_stats`
    returns the count, bytes, limit and oldest time without URLs.
-7. The browser preview keeps direct TMDB URLs. Jellyfin images stay on the
-   loopback proxy and are not written to the disk cache yet.
+7. The browser preview keeps direct TMDB URLs. Jellyfin and Plex images stay on
+   the loopback proxy and are not written to the disk cache yet.
 
 ### Tracking
 
@@ -191,6 +196,29 @@ completion rule marks the film watched at 90 percent.
 6. MKV, HEVC, VP8, AC3 and other unsupported sources return
    `JELLYFIN_TRANSCODE_REQUIRED` with a token-free Jellyfin web link.
 
+### Plex
+
+1. The user adds a Plex server in Settings with a pasted Plex token and grants
+   LAN access for a private address. The token is validated, stored in Windows
+   Credential Manager under `plex:<serverId>` and never written to SQLite.
+2. Rust normalizes the origin, calls the server root or `/identity` for the
+   name, version and machine identifier, then `/library/sections` for the movie
+   and show libraries. The machine identifier is the stored user id.
+3. Browse starts with sections. A section reads
+   `/library/sections/{key}/all`; a show reads
+   `/library/metadata/{key}/allLeaves` for every episode. Responses are JSON
+   when Plex returns it and XML otherwise, parsed into one neutral node shape.
+   Every `ratingKey` stays TEXT.
+4. Pages and section lists are cached in memory for 30 seconds and persisted to
+   `media_items` with `library_type` on a section row. Section counts are stored
+   on `media_servers`.
+5. Poster, backdrop and episode still URLs point at
+   `/library/metadata/{key}/thumb` or `/art`. The loopback proxy injects
+   `X-Plex-Token` upstream and accepts only that image path shape for a Plex
+   session. The WebView never sees the token and never supplies an image URL.
+6. Plex playback, progress, search and the PIN/JWT account flow are deferred.
+   The detail page disables Play with "Playback arrives with the Plex player."
+
 ### Extensions
 
 The built-in Public Domain package runs in a fresh QuickJS context per call.
@@ -210,15 +238,21 @@ enabled state and shows a diff. No public registry exists.
 
 ## Security boundaries
 
-- Credentials: Windows Credential Manager for TMDB and Jellyfin. DPAPI for
+- Credentials: Windows Credential Manager for TMDB, Jellyfin and Plex. DPAPI for
   extension storage. No plaintext fallback.
 - Proxy: loopback only, per-server, random path token, exact origin, GET and
-  HEAD, Range, no cross-origin redirects, no token logging.
+  HEAD, Range, no cross-origin redirects, no token logging. The upstream header
+  is `X-Emby-Token` for Jellyfin and `X-Plex-Token` for Plex. A Plex session
+  accepts only `/library/metadata/<key>/thumb` or `/art` images.
 - URL handoff: HTTPS, no userinfo, no private host, no non-default port, strict
   allowlist, system browser only.
+- Media server origins: public hosts need HTTPS, credentials and query strings
+  are rejected, and a private or LAN host needs an explicit per-address grant.
+  `*.plex.direct` names are treated as private because they usually resolve to a
+  LAN address. No token appears in a URL, the database or a log line.
 - Extensions: capability checks, host allowlist, result validation, deadlines,
   memory cap and no ambient OS access.
-- CSP: no remote scripts. TMDB images, cached asset images and the Jellyfin
+- CSP: no remote scripts. TMDB images, cached asset images and the media-server
   proxy are the only media and image origins needed by the current build.
 - Logs: tokens and cookies are redacted. Diagnostics are local.
 
@@ -238,20 +272,22 @@ current commits, sets the version to the next commit count and syncs the files.
 - Rust unit and integration tests cover migrations, settings, TMDB parsing and
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
-  Range forwarding, playback plans, quality selection, the image cache and the
-  QuickJS host.
+  Range forwarding, playback plans, quality selection, the Plex client and
+  section mapping, JSON and XML Plex parsing, Plex image paths, the image cache
+  and the QuickJS host.
 - `pnpm check` runs svelte-check and TypeScript.
 - `pnpm build` runs the production Vite build.
 - Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
-  Settings, Jellyfin, Extensions and the player at 1440 by 900.
+  Settings, Jellyfin, Plex, Extensions and the player at 1440 by 900.
 
 ## Current limits
 
 - Jellyfin direct play only. Transcoding, HLS and libmpv are next.
-- No Plex client yet.
+- Plex browsing is implemented. Plex playback, progress and the PIN/JWT account
+  flow are not. Plex search is not wired.
 - No Trakt or AniList sync yet.
-- The TMDB image cache is implemented. Jellyfin images still come from the
-  live proxy and are not stored on disk. No blurhash or dominant-color paint
+- The TMDB image cache is implemented. Jellyfin and Plex images still come from
+  the live proxy and are not stored on disk. No blurhash or dominant-color paint
   yet.
 - No signed extension registry, rollback generation or revocation. Local
   sideload install and removal are implemented; there is no public registry.

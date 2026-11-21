@@ -2,9 +2,9 @@
 
 Status: implemented in the vertical slice on `master`. This is the contract for
 the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. Home, Browse,
-Search, Calendar, Detail, My List, History, Jellyfin and Settings call these
-functions. The browser preview and a desktop app without a TMDB key still use
-the demo payloads in `src/lib/data/demo.ts`.
+Search, Calendar, Detail, My List, History, Jellyfin, Plex and Settings call
+these functions. The browser preview and a desktop app without a TMDB key still
+use the demo payloads in `src/lib/data/demo.ts`.
 
 ## 1. Rules
 
@@ -22,10 +22,11 @@ the demo payloads in `src/lib/data/demo.ts`.
   accepts a title id and opens only that source's verified item page.
 - A media server access token never crosses the bridge except inside a Rust
   request header. It is not returned by any command, not written to SQLite and
-  not put in an image URL or any other query string. Jellyfin images, streams
-  and subtitles travel through a loopback proxy with a separate random path
-  token. The Jellyfin token stays in Rust and is added as `X-Emby-Token` on the
-  upstream request.
+  not put in an image URL or any other query string. Jellyfin and Plex images,
+  Jellyfin streams and Jellyfin subtitles travel through a loopback proxy with a
+  separate random path token. The Jellyfin token stays in Rust and is added as
+  `X-Emby-Token` on the upstream request; the Plex token is added as
+  `X-Plex-Token`.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -90,6 +91,7 @@ tmdb:movie:550
 tmdb:tv:1396
 episode:42
 jellyfin:jf_0123456789abcdef:2f9c0f5c8b3a4e1f9d0c7a6b5e4d3c2b
+plex:px_0123456789abcdef:1042
 title:42        internal fallback only
 ```
 
@@ -314,17 +316,22 @@ countdown instead of a false time. Air dates are cached for 30 minutes with a
 
 ### 4.4 Media servers
 
-Jellyfin is the first server kind. Plex and Jellyfin playback are later slices.
+Jellyfin and Plex share one server store and one browse command. Jellyfin can
+play direct streams. Plex is read-only in this slice; Plex playback is deferred.
 
 ```ts
+type MediaServerKind = "jellyfin" | "plex";
+
 type MediaServerSummary = {
-  id: string;                 // jf_<hex>, TEXT
-  kind: "jellyfin";
+  id: string;                 // jf_<hex> or px_<hex>, TEXT
+  kind: MediaServerKind;
   name: string;
   baseUrl: string;            // normalized origin, no trailing slash
-  userId: string;             // Jellyfin user id, TEXT
+  userId: string;             // Jellyfin user id or Plex machine id, TEXT
   userName: string | null;
   version: string | null;
+  movieLibraries: number | null; // Plex section count
+  showLibraries: number | null;  // Plex section count
   createdAt: number;
   lastSeenAt: number | null;
   tokenPresent: boolean;      // Windows Credential Manager has a token
@@ -332,25 +339,30 @@ type MediaServerSummary = {
 
 type MediaServerAddInput = {
   baseUrl: string;
-  username: string;
-  password: string;
+  kind?: MediaServerKind;     // default jellyfin
+  username?: string;          // Jellyfin only
+  password?: string;          // Jellyfin only
+  token?: string;             // Plex only
   name?: string | null;
   allowPrivateNetwork?: boolean;
 };
 
 type MediaServerHealth = {
   serverId: string;
+  kind: MediaServerKind;
   ok: boolean;
   serverName: string;
   version: string;
   userName: string;
+  movieLibraries: number | null;
+  showLibraries: number | null;
   checkedAt: number;
   message: string;
 };
 
 type MediaServerBrowseInput = {
   serverId: string;
-  parentId?: string | null;   // raw item id or jellyfin boundary id
+  parentId?: string | null;   // raw item id or server boundary id
   query?: string | null;      // 200 characters maximum
   page?: number;              // 1..500
   perPage?: number;           // 1..100, default 40
@@ -359,9 +371,9 @@ type MediaServerBrowseInput = {
 type MediaItemKind = "movie" | "series" | "season" | "episode" | "view" | "folder";
 
 type MediaItem = {
-  id: string;                 // jellyfin:<serverId>:<itemId>
+  id: string;                 // jellyfin:<serverId>:<itemId> or plex:<serverId>:<ratingKey>
   serverId: string;
-  itemId: string;             // Jellyfin item id, TEXT
+  itemId: string;             // Jellyfin item id or Plex ratingKey, TEXT
   kind: MediaItemKind;
   title: string;
   year: number | null;
@@ -374,6 +386,7 @@ type MediaItem = {
   season: number | null;
   episode: number | null;
   playedPercent: number | null;
+  libraryType?: "movie" | "show" | null; // Plex section rows only
   lastSyncedAt: number;
 };
 
@@ -385,7 +398,7 @@ type MediaItemPage = {
   page: number;
   hasNext: boolean;
   total: number;
-  source: string;             // "Jellyfin"
+  source: string;             // "Jellyfin" or "Plex"
   stale: boolean;
   fetchedAt: number;
 };
@@ -396,18 +409,26 @@ type MediaItemPage = {
 characters and a hostless value. A loopback, RFC 1918, link-local, CGNAT,
 unique-local or local DNS name is a private address and returns
 `MEDIA_SERVER_DENIED` unless `allowPrivateNetwork` is true. A public address
-must use `https`. The command calls `System/Info/Public`, then
-`Users/AuthenticateByName`, stores the token in Windows Credential Manager
-under `jellyfin:<serverId>`, and inserts the server row. No token is stored in
-`media_servers`.
+must use `https`. `*.plex.direct` names are treated as private because they
+usually resolve to a LAN address. `kind` defaults to `jellyfin`.
 
-`media_server_test` calls `System/Info/Public` and `Users/Me` with the stored
-token. It updates `last_seen_at` and the public version only after both calls
-succeed. `media_server_remove` deletes the keyring entry, the server row and its
-cached `media_items` rows. Jellyfin state is read from `media_servers`, not
-from the older `localServers` setting list.
+Jellyfin calls `System/Info/Public`, then `Users/AuthenticateByName`, stores the
+token in Windows Credential Manager under `jellyfin:<serverId>`, and inserts the
+server row. Plex validates the pasted token, calls the server root or
+`/identity`, then `/library/sections`, and stores the token under
+`plex:<serverId>`. The Plex machine identifier is the stored `userId`, and the
+section counts are stored on `media_servers`. No token is stored in SQLite.
+Plex PIN/JWT sign-in is deferred; this slice accepts a user-provided token with
+help copy in Settings.
 
-`media_server_browse` has three shapes:
+`media_server_test` calls `System/Info/Public` and `Users/Me` for Jellyfin. For
+Plex it calls the server root or `/identity` and `/library/sections`. It updates
+`last_seen_at`, the server version and the Plex section counts only after the
+calls succeed. `media_server_remove` deletes the keyring entry, the server row
+and its cached `media_items` rows. Jellyfin and Plex state is read from
+`media_servers`, not from the older `localServers` setting list.
+
+`media_server_browse` for Jellyfin has three shapes:
 
 1. No `parentId` and no `query`: return the account's library views as items of
    kind `view`.
@@ -418,27 +439,49 @@ from the older `localServers` setting list.
 3. `query`: `Users/{userId}/Items` with `SearchTerm`, recursive across movies,
    series and episodes.
 
-Pages are cached in memory for 30 seconds per server, parent, query, page and
-size. Every result is also upserted into `media_items` with `last_synced_at`
-so a later slice can browse offline. The parent item from a detail request is
-cached with its children. `hasNext` is derived from the server total.
+For Plex:
 
-Poster and backdrop URLs use `/Items/{itemId}/Images/Primary` and
-`/Items/{itemId}/Images/Backdrop/0` with display-size and quality parameters.
-The client builds and stores the direct server URL, then `media_server_browse`
-returns a loopback proxy URL for every image after the page is persisted. The
-proxy URL has the form `http://127.0.0.1:<port>/<session-token>/Items/...` and
-contains no Jellyfin token. The proxy adds `X-Emby-Token` upstream. If the proxy
-cannot start, the direct URL is left in place and the designed artwork fallback
-still applies. The Tauri CSP allows `http://127.0.0.1:*` for media and `http`
-and `https` images.
+1. No `parentId`: call `/library/sections` and return the movie and show
+   sections as `view` items with `libraryType`.
+2. A section `parentId`: call `/library/sections/{key}/all` and return the
+   movies or shows, with `X-Plex-Container-Start` and `X-Plex-Container-Size`
+   paging.
+3. A show `parentId`: call `/library/metadata/{key}` then
+   `/library/metadata/{key}/allLeaves`, and return every episode with its season
+   and episode number. A season returns its children; a movie returns no
+   children.
+4. A query returns `MEDIA_SERVER_INVALID` with "Plex search arrives with the Plex
+   player." Plex search is deferred.
+
+Plex responses are read as JSON when the server returns it and as XML otherwise.
+One neutral node parser keeps every `ratingKey` as TEXT. Pages and section lists
+are cached in memory for 30 seconds per server, parent, page and size. Every
+result is upserted into `media_items` with `last_synced_at`; `library_type` is
+stored only on a section row. The parent item from a detail request is cached
+with its children. `hasNext` follows the Plex `totalSize` or the local episode
+count.
+
+Jellyfin poster and backdrop URLs use `/Items/{itemId}/Images/Primary` and
+`/Items/{itemId}/Images/Backdrop/0`. Plex posters, backdrops and episode stills
+use `/library/metadata/{ratingKey}/thumb` and `/art`. The client builds and
+stores the direct server URL, then `media_server_browse` returns a loopback proxy
+URL for every image after the page is persisted. The proxy URL has the form
+`http://127.0.0.1:<port>/<session-token>/...` and contains no server token. The
+proxy adds `X-Emby-Token` upstream for Jellyfin and `X-Plex-Token` for Plex, and
+a Plex session accepts only the image path shape. If the proxy cannot start, the
+direct URL is left in place and the designed artwork fallback still applies. The
+Tauri CSP allows `http://127.0.0.1:*` for media and `http` and `https` images.
+
+`media_playback_plan` rejects a Plex server with `MEDIA_PLAYBACK_REJECTED` and
+"Plex playback arrives with the Plex player." No Plex stream, session or progress
+command is wired.
 
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
 `tmdbKeyKind`, `providers`, `sources` and `mediaServers`. `sources` contains
 `tmdbEnabled`, `subscribedProviders` and `localServers`. `mediaServers` carries
-the typed Jellyfin summaries, including `tokenPresent`, so the sidebar can show
-Connected or Setup needed without another call.
+the typed Jellyfin and Plex summaries, including `tokenPresent`, so the sidebar
+can show Connected or Setup needed without another call.
 
 `AppSettings`:
 
@@ -654,14 +697,17 @@ stream, HLS manifest or token is returned.
 
 Each server gets one in-process HTTP server bound to `127.0.0.1` on a random
 port, with a random 32-byte path token. It forwards only `GET` and `HEAD` to the
-exact stored Jellyfin origin and only for `Items/`, `Videos/` and `Audio/`
-paths. It rejects another `Host`, encoded or literal `..`, other schemes or
-ports, media paths outside those prefixes, more than eight concurrent requests
-and responses over 32 MiB for images or 512 MiB for streams. The Jellyfin token
-is read in Rust and sent only as `X-Emby-Token`; the WebView cannot supply an
+exact stored server origin. A Jellyfin session accepts only `Items/`, `Videos/`
+and `Audio/` paths and sends `X-Emby-Token`. A Plex session accepts only
+`/library/metadata/<ratingKey>/thumb` or `/art` image paths, with an optional
+timestamp segment, and sends `X-Plex-Token`. It rejects another `Host`, encoded
+or literal `..`, other schemes or ports, paths outside the allowed shape, more
+than eight concurrent requests and responses over 32 MiB for images or 512 MiB
+for streams. The server token is
+read in Rust and added only as the kind's header; the WebView cannot supply an
 auth header. Range, If-Range, status 206, Content-Type, Content-Length,
-Content-Range and Accept-Ranges are preserved. Up to three same-origin
-redirects are followed and any redirect outside the server origin is rejected.
+Content-Range and Accept-Ranges are preserved. Up to three same-origin redirects
+are followed and any redirect outside the server origin is rejected.
 
 The proxy writes no token or full URL to a log. Sessions stop on server removal
 and on app exit.
@@ -965,7 +1011,7 @@ credential. TTLs:
 | Watch providers | 6 hours | 14 days |
 | Search | 10 minutes | 1 day |
 | Calendar air dates | 30 minutes | 3 days |
-| Jellyfin library pages | 30 seconds (memory) | none |
+| Jellyfin and Plex library pages | 30 seconds (memory) | none |
 
 A fresh row is served without network. An expired row is revalidated with
 `If-None-Match` when an ETag exists; a `304` refreshes the timestamps. If the
@@ -1007,13 +1053,13 @@ Codes implemented by this slice:
 | `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
 | `OPENER_ERROR` | The default browser could not be opened |
 | `PLAYBACK_REJECTED` | The title has no built-in legal source, or the source URL failed the playback allowlist |
-| `MEDIA_PLAYBACK_REJECTED` | The Jellyfin item, event or media path is not valid |
+| `MEDIA_PLAYBACK_REJECTED` | The Jellyfin item, event or media path is not valid, or Plex playback was requested before the Plex player |
 | `MEDIA_PLAYBACK_FAILED` | Jellyfin returned an incomplete item or media source |
 | `MEDIA_PLAYBACK_PROXY` | The loopback proxy could not start or is unavailable |
 | `JELLYFIN_TRANSCODE_REQUIRED` | No browser-compatible direct-play source; `externalUrl` points at the Jellyfin web item page |
-| `MEDIA_SERVER_UNREACHABLE` | The Jellyfin server could not be reached, timed out or returned a server error |
-| `MEDIA_SERVER_AUTH` | Jellyfin rejected the sign-in or the stored token is missing or belongs to another account |
-| `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid Jellyfin |
+| `MEDIA_SERVER_UNREACHABLE` | A Jellyfin or Plex server could not be reached, timed out or returned a server error |
+| `MEDIA_SERVER_AUTH` | A server rejected the sign-in or the stored token is missing or belongs to another account |
+| `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid for that server |
 | `MEDIA_SERVER_DENIED` | A private or LAN address was used without the explicit private-network grant |
 | `EXT_TIMEOUT` | The extension exceeded 8 seconds, or 15 for a stream resolve |
 | `EXT_OOM` | The QuickJS memory cap was hit |
@@ -1043,12 +1089,14 @@ There are three fallback paths:
    testing a key throws a clear validation error because keys require the
    desktop process. Jellyfin setup simulates a connection and the Settings panel
    can switch between a sample library, an empty library and the setup state;
-   every Jellyfin screen carries a Preview data notice. The player uses the same
-   built-in source table in `src/lib/player/sources.ts`, so the CC-BY sample and
-   the archive film both play without a Tauri bridge. A Jellyfin item in the
-   preview returns a labelled `Jellyfin preview sample` plan that plays the
-   CC-BY sample, and one sample item returns the transcode error so the
-   incompatible-file panel can be checked. No preview progress reaches a server.
+   every Jellyfin screen carries a Preview data notice. Plex has the same three
+   states with a labelled sample library, its own Preview data notice and no
+   server contact. The player uses the same built-in source table in
+   `src/lib/player/sources.ts`, so the CC-BY sample and the archive film both
+   play without a Tauri bridge. A Jellyfin item in the preview returns a
+   labelled `Jellyfin preview sample` plan that plays the CC-BY sample, and one
+   sample item returns the transcode error so the incompatible-file panel can be
+   checked. No preview progress reaches a server.
 2. **Browser preview extensions.** `extension_list`, `extension_inspect`,
    `extension_health`, `extension_run` and `extension_logs` return the bundled
    Public Domain package, a labelled preview row for the community sample, a
@@ -1110,6 +1158,13 @@ Device="Marquee Desktop", DeviceId="marquee-desktop", Version="<app>`. A
 keyring failure returns `KEYRING_UNAVAILABLE`; there is no plaintext fallback
 and no session-only silent fallback.
 
+Plex tokens use the same service with the user key `plex:<serverId>`. The token
+is validated, stored, read only for a Plex request, and sent as `X-Plex-Token`.
+It is never returned to the WebView and never placed in a URL, image URL, log or
+error message. The client also sends `X-Plex-Client-Identifier:
+marquee-desktop`, `X-Plex-Product: Marquee` and `X-Plex-Version: <app>`. The
+PIN/JWT account flow is deferred.
+
 ## 11. Storage notes
 
 - `settings` stores one canonical JSON row under key `app`.
@@ -1124,15 +1179,17 @@ and no session-only silent fallback.
 - `history_clear` soft-deletes all visible history rows and returns the count.
 - The migration runner records `schema_migrations`, mirrors the latest version in
   `PRAGMA user_version` and `app_meta.schema_version`, and is idempotent.
-- `media_servers` stores the connection metadata only: `id` TEXT, `kind`,
-  `name`, `base_url`, `user_id`, `user_name`, `server_version`, `created_at`
-  and `last_seen_at`. The access token lives only in Windows Credential
-  Manager.
+- `media_servers` stores the connection metadata only: `id` TEXT, `kind`
+  (`jellyfin` or `plex`), `name`, `base_url`, `user_id`, `user_name`,
+  `server_version`, Plex `movie_libraries` and `show_libraries` counts,
+  `created_at` and `last_seen_at`. The access token lives only in Windows
+  Credential Manager.
 - `media_items` stores the typed cached page: `server_id`, `item_id` TEXT,
   `kind`, `title`, `year`, `overview`, `poster_url`, `backdrop_url`,
   `runtime_sec`, `parent_id`, `series_id`, `season_number`, `episode_number`,
-  `played_percent` and `last_synced_at`, unique per `(server_id, item_id)`.
-  Deleting a server cascades to its items. No stream URL is stored.
+  `played_percent`, optional Plex `library_type` and `last_synced_at`, unique
+  per `(server_id, item_id)`. Deleting a server cascades to its items. No stream
+  URL is stored.
 - `media_playback` stores the last `position_sec`, `duration_sec`, `played`
   flag, optional `play_session_id` and `updated_at` per `(server_id, item_id)`.
   It holds no token and no stream URL, and a server delete cascades to it.
@@ -1179,6 +1236,14 @@ path escapes, non-media paths, Range forwarding with 206 headers, image
 Content-Type, token header injection and a cross-origin redirect. Every request
 record is checked so no token or `api_key` appears in a path or query. No real
 server is needed.
+
+Plex tests use the same loopback mock. They cover the token header, client id,
+root and `/identity` server info, section listing, movie items, season children,
+show `allLeaves`, TEXT rating keys, JSON and XML responses, a bad token,
+redirect and server error mapping, token-free image URLs, narrow image paths,
+the Plex token header on the proxy, Plex Range and content headers, section
+counts, page caching and the server machine-id check. No real Plex server is
+needed.
 
 An ignored smoke test runs only when `TMDB_API_KEY` is set:
 
