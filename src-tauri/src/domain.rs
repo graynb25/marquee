@@ -1,0 +1,503 @@
+use serde::{Deserialize, Serialize};
+pub const MOVIE_COMPLETION: i64 = 90;
+pub const EPISODE_COMPLETION: i64 = 80;
+
+pub fn media_kind_for_api(db_kind: &str) -> &'static str {
+    match db_kind {
+        "movie" => "film",
+        "series" => "series",
+        "anime" => "anime",
+        _ => "film",
+    }
+}
+
+pub fn title_boundary_id(tmdb_kind: &str, tmdb_id: i64) -> String {
+    format!("tmdb:{tmdb_kind}:{tmdb_id}")
+}
+
+/// Parse `tmdb:movie:123` or `tmdb:tv:123`. Plain numeric ids resolve through
+/// the external ids table because movie and TV ids can overlap.
+pub fn parse_title_boundary_id(value: &str) -> Option<(String, String)> {
+    let mut parts = value.split(':');
+    let source = parts.next()?;
+    let kind = parts.next()?;
+    let id = parts.next()?;
+    if source != "tmdb" || parts.next().is_some() || id.is_empty() {
+        return None;
+    }
+    if kind != "movie" && kind != "tv" {
+        return None;
+    }
+    if !id.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    Some((kind.to_string(), id.to_string()))
+}
+
+pub fn episode_boundary_id(id: i64) -> String {
+    format!("episode:{id}")
+}
+
+pub fn parse_episode_boundary_id(value: &str) -> Option<i64> {
+    let id = value.strip_prefix("episode:").unwrap_or(value);
+    id.parse::<i64>().ok().filter(|value| *value > 0)
+}
+
+pub fn is_complete(position_sec: i64, duration_sec: i64, threshold_percent: i64) -> bool {
+    if duration_sec <= 0 || position_sec <= 0 {
+        return false;
+    }
+    position_sec.saturating_mul(100) >= duration_sec.saturating_mul(threshold_percent)
+}
+
+pub fn completion_threshold(kind: &str, episode_id: Option<i64>) -> i64 {
+    let is_episode = episode_id.is_some_and(|id| id > 0) || kind != "movie";
+    if is_episode {
+        EPISODE_COMPLETION
+    } else {
+        MOVIE_COMPLETION
+    }
+}
+
+pub fn percent(position_sec: i64, duration_sec: i64) -> i64 {
+    if duration_sec <= 0 {
+        return 0;
+    }
+    (position_sec.clamp(0, duration_sec) * 100 / duration_sec).clamp(0, 100)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendationRef {
+    pub tmdb_id: i64,
+    pub tmdb_kind: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TitleMetadata {
+    pub genres: Vec<String>,
+    pub networks: Vec<String>,
+    pub creators: Vec<String>,
+    pub cast: Vec<String>,
+    pub credits: Vec<CreditDto>,
+    pub videos: Vec<VideoDto>,
+    pub recommendations: Vec<RecommendationRef>,
+    pub season_count: Option<i64>,
+    pub episode_count: Option<i64>,
+    pub avg_episode_min: Option<i64>,
+    pub accent: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailabilityDto {
+    pub provider_id: String,
+    #[serde(rename = "type")]
+    pub availability_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSummary {
+    pub episode_id: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub percent: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleSummary {
+    pub id: String,
+    pub tmdb_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub year: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_year: Option<i64>,
+    pub certification: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_min: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_episode_min: Option<i64>,
+    pub status: String,
+    pub network: String,
+    pub creators: Vec<String>,
+    pub cast: Vec<String>,
+    pub genres: Vec<String>,
+    pub synopsis: String,
+    pub score: f64,
+    pub votes: i64,
+    pub poster_path: String,
+    pub backdrop_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo_path: Option<String>,
+    pub accent: String,
+    pub providers: Vec<String>,
+    pub availability: Vec<AvailabilityDto>,
+    pub in_library: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub id: String,
+    pub tmdb_provider_id: Option<i64>,
+    pub name: String,
+    pub slug: String,
+    pub logo_path: Option<String>,
+    pub display_priority: i64,
+    pub kind: String,
+    pub local: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceDto {
+    pub amount_cents: i64,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferDto {
+    pub id: String,
+    pub region: String,
+    pub provider: ProviderDto,
+    pub monetization: String,
+    pub quality: Option<String>,
+    pub price: Option<PriceDto>,
+    pub deep_link: Option<String>,
+    pub source: String,
+    pub confidence: f64,
+    pub observed_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonSummaryDto {
+    pub season_number: i64,
+    pub name: String,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    pub air_date: Option<String>,
+    pub episode_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeDto {
+    pub id: String,
+    pub title_id: String,
+    pub season: i64,
+    pub number: i64,
+    pub name: String,
+    pub overview: String,
+    pub still_path: Option<String>,
+    pub air_date: Option<String>,
+    pub runtime_min: Option<i64>,
+    pub special: bool,
+    pub watched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonDetailDto {
+    pub title_id: String,
+    pub season_number: i64,
+    pub name: String,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    pub air_date: Option<String>,
+    pub episodes: Vec<EpisodeDto>,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalIdDto {
+    pub source: String,
+    pub id: String,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditDto {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub character: Option<String>,
+    pub profile_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDto {
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    pub site: String,
+    #[serde(rename = "type")]
+    pub video_type: String,
+    pub official: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextUpDto {
+    pub episode_id: String,
+    pub season: i64,
+    pub episode: i64,
+    pub name: String,
+    pub still_path: Option<String>,
+    pub air_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryEntryDto {
+    pub title_id: String,
+    pub status: String,
+    pub rating: Option<f64>,
+    pub favorite: bool,
+    pub notes: Option<String>,
+    pub added_at: i64,
+    pub updated_at: i64,
+    pub last_activity_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<TitleSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeRefDto {
+    pub id: String,
+    pub season: i64,
+    pub number: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntryDto {
+    pub id: String,
+    pub title_id: String,
+    pub episode_id: Option<String>,
+    pub title: TitleSummary,
+    pub episode: Option<EpisodeRefDto>,
+    pub watched_at: i64,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub completed: bool,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleDetail {
+    #[serde(flatten)]
+    pub title: TitleSummary,
+    pub original_title: Option<String>,
+    pub tagline: Option<String>,
+    pub seasons: Vec<SeasonSummaryDto>,
+    pub credits: Vec<CreditDto>,
+    pub videos: Vec<VideoDto>,
+    pub external_ids: Vec<ExternalIdDto>,
+    pub offers: Vec<OfferDto>,
+    pub recommendations: Vec<TitleSummary>,
+    pub library: Option<LibraryEntryDto>,
+    pub next_up: Option<NextUpDto>,
+    pub stale: bool,
+    pub last_checked_at: Option<i64>,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Section {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub items: Vec<TitleSummary>,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomePayload {
+    pub sections: Vec<Section>,
+    pub region: String,
+    pub generated_at: i64,
+    pub stale: bool,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPage {
+    pub query: String,
+    pub page: i64,
+    pub total_pages: i64,
+    pub total_results: i64,
+    pub items: Vec<TitleSummary>,
+    pub local_only: bool,
+    pub stale: bool,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceState {
+    pub tmdb_enabled: bool,
+    pub subscribed_providers: Vec<String>,
+    pub local_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bootstrap {
+    pub app_version: String,
+    pub schema_version: i64,
+    pub demo_mode: bool,
+    pub region: String,
+    pub language: String,
+    pub theme: String,
+    pub onboarding_complete: bool,
+    pub settings: crate::db::settings::AppSettings,
+    pub tmdb_key_present: bool,
+    pub tmdb_key_kind: String,
+    pub providers: Vec<ProviderDto>,
+    pub sources: SourceState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbKeyResult {
+    pub key_present: bool,
+    pub key_kind: String,
+    pub demo_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbTestResult {
+    pub ok: bool,
+    pub key_kind: String,
+    pub message: String,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryClearResult {
+    pub cleared: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryUpsertInput {
+    pub title_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub favorite: Option<bool>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LibraryListInput {
+    pub status: Option<String>,
+    pub query: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSetInput {
+    pub title_id: String,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    #[serde(default)]
+    pub completed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryListInput {
+    pub limit: Option<u32>,
+    pub before: Option<i64>,
+}
+
+pub fn valid_library_status(status: &str) -> bool {
+    matches!(
+        status,
+        "planned" | "watching" | "paused" | "completed" | "dropped"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_math_uses_plan_thresholds() {
+        assert!(!is_complete(89, 100, MOVIE_COMPLETION));
+        assert!(is_complete(90, 100, MOVIE_COMPLETION));
+        assert!(is_complete(100, 100, MOVIE_COMPLETION));
+        assert!(!is_complete(79, 100, EPISODE_COMPLETION));
+        assert!(is_complete(80, 100, EPISODE_COMPLETION));
+        assert!(!is_complete(30, 0, MOVIE_COMPLETION));
+        assert!(!is_complete(0, 100, MOVIE_COMPLETION));
+    }
+
+    #[test]
+    fn movie_and_episode_thresholds_differ() {
+        assert_eq!(completion_threshold("movie", Some(0)), 90);
+        assert_eq!(completion_threshold("movie", Some(12)), 80);
+        assert_eq!(completion_threshold("series", Some(0)), 80);
+    }
+
+    #[test]
+    fn percent_is_clamped() {
+        assert_eq!(percent(0, 100), 0);
+        assert_eq!(percent(50, 100), 50);
+        assert_eq!(percent(150, 100), 100);
+        assert_eq!(percent(10, 0), 0);
+    }
+
+    #[test]
+    fn boundary_ids_round_trip() {
+        assert_eq!(title_boundary_id("movie", 550), "tmdb:movie:550");
+        assert_eq!(
+            parse_title_boundary_id("tmdb:tv:1396"),
+            Some(("tv".to_string(), "1396".to_string()))
+        );
+        assert_eq!(parse_title_boundary_id("tmdb:person:1"), None);
+        assert_eq!(parse_title_boundary_id("tt0137523"), None);
+        assert_eq!(parse_episode_boundary_id("episode:42"), Some(42));
+        assert_eq!(parse_episode_boundary_id("42"), Some(42));
+        assert_eq!(parse_episode_boundary_id("episode:nope"), None);
+    }
+}

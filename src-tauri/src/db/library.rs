@@ -1,0 +1,506 @@
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::types::Value;
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
+
+use crate::db::catalog::{
+    escape_like, load_library_entry, load_progress_map, load_summaries, resolve_title_id,
+};
+use crate::db::now_secs;
+use crate::db::settings::AppSettings;
+use crate::domain::{
+    completion_threshold, episode_boundary_id, is_complete, percent, valid_library_status,
+    EpisodeRefDto, HistoryClearResult, HistoryEntryDto, HistoryListInput, LibraryEntryDto,
+    LibraryListInput, LibraryUpsertInput, ProgressSetInput, ProgressSummary, TitleSummary,
+};
+use crate::error::{AppError, AppResult};
+
+pub fn library_upsert(
+    conn: &Connection,
+    settings: &AppSettings,
+    input: LibraryUpsertInput,
+) -> AppResult<LibraryEntryDto> {
+    if !valid_library_status(&input.status) {
+        return Err(AppError::validation("Unknown library status."));
+    }
+    if let Some(rating) = input.rating {
+        if !(0.0..=10.0).contains(&rating) {
+            return Err(AppError::validation("A rating must be between 0 and 10."));
+        }
+    }
+    if input
+        .notes
+        .as_ref()
+        .is_some_and(|notes| notes.len() > 10_000)
+    {
+        return Err(AppError::validation(
+            "Notes are limited to 10,000 characters.",
+        ));
+    }
+
+    let title_id = resolve_title_id(conn, &input.title_id)?;
+    let now = now_secs();
+    conn.execute(
+        "INSERT INTO library
+           (title_id, status, rating, favorite, notes, added_at, updated_at, last_activity_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)
+         ON CONFLICT(title_id) DO UPDATE SET
+           status = excluded.status,
+           rating = excluded.rating,
+           favorite = excluded.favorite,
+           notes = excluded.notes,
+           updated_at = excluded.updated_at,
+           last_activity_at = excluded.last_activity_at",
+        rusqlite::params![
+            title_id,
+            input.status,
+            input.rating,
+            i64::from(input.favorite.unwrap_or(false)),
+            input.notes,
+            now,
+            now
+        ],
+    )?;
+
+    let mut entry = load_library_entry(conn, title_id)?
+        .ok_or_else(|| AppError::not_found("The library entry was not found."))?;
+    let summary = load_summaries(conn, &[title_id], &settings.region)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::not_found("The title was not found."))?;
+    entry.title_id = summary.id.clone();
+    entry.title = Some(summary);
+    entry.progress = load_progress_map(conn, &[title_id])?.remove(&title_id);
+    Ok(entry)
+}
+
+pub fn library_remove(conn: &Connection, boundary_id: &str) -> AppResult<()> {
+    let title_id = resolve_title_id(conn, boundary_id)?;
+    conn.execute("DELETE FROM library WHERE title_id = ?1", [title_id])?;
+    Ok(())
+}
+
+pub fn library_list(
+    conn: &Connection,
+    settings: &AppSettings,
+    input: LibraryListInput,
+) -> AppResult<Vec<LibraryEntryDto>> {
+    let limit = input.limit.unwrap_or(100).clamp(1, 200) as i64;
+    let mut sql = String::from(
+        "SELECT l.title_id FROM library l JOIN titles t ON t.id = l.title_id WHERE 1 = 1",
+    );
+    let mut values: Vec<Value> = Vec::new();
+
+    if let Some(status) = input.status.filter(|status| !status.trim().is_empty()) {
+        if !valid_library_status(&status) {
+            return Err(AppError::validation("Unknown library status."));
+        }
+        sql.push_str(" AND l.status = ?");
+        values.push(Value::Text(status));
+    }
+
+    if let Some(query) = input.query.filter(|query| !query.trim().is_empty()) {
+        let pattern = format!("%{}%", escape_like(&query.trim().to_lowercase()));
+        sql.push_str(" AND (t.sort_title LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')");
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern));
+    }
+
+    sql.push_str(" ORDER BY l.updated_at DESC, l.title_id ASC LIMIT ?");
+    values.push(Value::Integer(limit));
+
+    let mut statement = conn.prepare(&sql)?;
+    let ids = statement
+        .query_map(params_from_iter(values.iter()), |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+
+    let summaries = load_summaries(conn, &ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> = ids.iter().copied().zip(summaries).collect();
+    let progress = load_progress_map(conn, &ids)?;
+
+    let mut entries = Vec::new();
+    for title_id in ids {
+        let Some(mut entry) = load_library_entry(conn, title_id)? else {
+            continue;
+        };
+        let Some(summary) = summary_map.get(&title_id) else {
+            continue;
+        };
+        entry.title_id = summary.id.clone();
+        entry.title = Some(summary.clone());
+        entry.progress = progress.get(&title_id).cloned();
+        entries.push(entry);
+    }
+
+    Ok(entries)
+}
+
+pub fn progress_set(
+    conn: &mut Connection,
+    _settings: &AppSettings,
+    input: ProgressSetInput,
+) -> AppResult<ProgressSummary> {
+    if input.position_sec < 0 || input.duration_sec < 0 {
+        return Err(AppError::validation("Progress values cannot be negative."));
+    }
+
+    let title_id = resolve_title_id(conn, &input.title_id)?;
+    let episode_id = match input.episode_id.as_deref() {
+        None | Some("") | Some("0") => 0,
+        Some(value) => crate::domain::parse_episode_boundary_id(value)
+            .ok_or_else(|| AppError::validation("That episode id is invalid."))?,
+    };
+
+    let kind: String =
+        conn.query_row("SELECT kind FROM titles WHERE id = ?1", [title_id], |row| {
+            row.get(0)
+        })?;
+
+    if episode_id > 0 {
+        let episode_title: Option<i64> = conn
+            .query_row(
+                "SELECT title_id FROM episodes WHERE id = ?1",
+                [episode_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if episode_title != Some(title_id) {
+            return Err(AppError::validation(
+                "That episode does not belong to this title.",
+            ));
+        }
+    }
+
+    let duration_sec = input.duration_sec;
+    let position_sec = if duration_sec > 0 {
+        input.position_sec.min(duration_sec)
+    } else {
+        input.position_sec
+    };
+    let threshold = completion_threshold(&kind, (episode_id > 0).then_some(episode_id));
+    let completed = input
+        .completed
+        .unwrap_or_else(|| is_complete(position_sec, duration_sec, threshold));
+
+    let previous_completed: Option<i64> = conn
+        .query_row(
+            "SELECT completed FROM playback_state WHERE title_id = ?1 AND episode_id = ?2",
+            rusqlite::params![title_id, episode_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let now = now_secs();
+    let transaction = conn.transaction()?;
+    transaction.execute(
+        "INSERT INTO playback_state
+           (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6)
+         ON CONFLICT(title_id, episode_id) DO UPDATE SET
+           position_sec = excluded.position_sec,
+           duration_sec = excluded.duration_sec,
+           completed = excluded.completed,
+           origin = excluded.origin,
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            title_id,
+            episode_id,
+            position_sec,
+            duration_sec,
+            i64::from(completed),
+            now
+        ],
+    )?;
+
+    if completed && previous_completed != Some(1) {
+        transaction.execute(
+            "INSERT INTO history
+               (title_id, episode_id, watched_at, position_sec, duration_sec, completed, origin,
+                source_id, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, 'manual', NULL, NULL)",
+            rusqlite::params![title_id, episode_id, now, position_sec, duration_sec],
+        )?;
+    } else if !completed && previous_completed == Some(1) {
+        transaction.execute(
+            "UPDATE history SET deleted_at = ?3
+             WHERE id = (
+               SELECT id FROM history
+               WHERE title_id = ?1 AND episode_id = ?2 AND deleted_at IS NULL
+               ORDER BY watched_at DESC LIMIT 1
+             )",
+            rusqlite::params![title_id, episode_id, now],
+        )?;
+    }
+
+    transaction.execute(
+        "UPDATE library SET last_activity_at = ?2 WHERE title_id = ?1",
+        rusqlite::params![title_id, now],
+    )?;
+    transaction.commit()?;
+
+    load_progress_summary(conn, title_id, episode_id)
+}
+
+pub fn history_list(
+    conn: &Connection,
+    settings: &AppSettings,
+    input: HistoryListInput,
+) -> AppResult<Vec<HistoryEntryDto>> {
+    let limit = input.limit.unwrap_or(50).clamp(1, 200) as i64;
+    let mut sql = String::from(
+        "SELECT h.id, h.title_id, h.episode_id, h.watched_at, h.position_sec, h.duration_sec,
+                h.completed, h.origin, e.season_number, e.episode_number, e.name
+         FROM history h
+         LEFT JOIN episodes e ON e.id = h.episode_id
+         WHERE h.deleted_at IS NULL",
+    );
+    let mut values: Vec<Value> = Vec::new();
+    if let Some(before) = input.before {
+        sql.push_str(" AND h.watched_at < ?");
+        values.push(Value::Integer(before));
+    }
+    sql.push_str(" ORDER BY h.watched_at DESC LIMIT ?");
+    values.push(Value::Integer(limit));
+
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)? == 1,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let title_ids = rows.iter().map(|row| row.1).collect::<HashSet<_>>();
+    let title_ids = title_ids.into_iter().collect::<Vec<_>>();
+    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> =
+        title_ids.iter().copied().zip(summaries).collect();
+
+    let entries = rows
+        .into_iter()
+        .filter_map(
+            |(
+                id,
+                title_id,
+                episode_id,
+                watched_at,
+                position_sec,
+                duration_sec,
+                completed,
+                origin,
+                season,
+                number,
+                name,
+            )| {
+                let title = summary_map.get(&title_id)?.clone();
+                let episode = match (season, number) {
+                    (Some(season), Some(number)) => Some(EpisodeRefDto {
+                        id: episode_boundary_id(episode_id),
+                        season,
+                        number,
+                        name: name.unwrap_or_default(),
+                    }),
+                    _ => None,
+                };
+                Some(HistoryEntryDto {
+                    id: id.to_string(),
+                    title_id: title.id.clone(),
+                    episode_id: (episode_id > 0).then(|| episode_boundary_id(episode_id)),
+                    title,
+                    episode,
+                    watched_at,
+                    position_sec,
+                    duration_sec,
+                    completed,
+                    origin,
+                })
+            },
+        )
+        .collect();
+
+    Ok(entries)
+}
+
+pub fn history_clear(conn: &Connection) -> AppResult<HistoryClearResult> {
+    conn.execute(
+        "UPDATE history SET deleted_at = ?1 WHERE deleted_at IS NULL",
+        [now_secs()],
+    )?;
+    Ok(HistoryClearResult {
+        cleared: conn.changes() as usize,
+    })
+}
+
+fn load_progress_summary(
+    conn: &Connection,
+    title_id: i64,
+    episode_id: i64,
+) -> AppResult<ProgressSummary> {
+    conn.query_row(
+        "SELECT ps.episode_id, e.season_number, e.episode_number, ps.position_sec,
+                ps.duration_sec, ps.updated_at
+         FROM playback_state ps LEFT JOIN episodes e ON e.id = ps.episode_id
+         WHERE ps.title_id = ?1 AND ps.episode_id = ?2",
+        rusqlite::params![title_id, episode_id],
+        |row| {
+            let stored_episode_id: i64 = row.get(0)?;
+            let position_sec: i64 = row.get(3)?;
+            let duration_sec: i64 = row.get(4)?;
+            Ok(ProgressSummary {
+                episode_id: (stored_episode_id > 0).then(|| episode_boundary_id(stored_episode_id)),
+                season: row.get(1)?,
+                episode: row.get(2)?,
+                position_sec,
+                duration_sec,
+                percent: percent(position_sec, duration_sec),
+                updated_at: row.get(5)?,
+            })
+        },
+    )
+    .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::catalog::upsert_detail;
+    use crate::db::Db;
+    use crate::tmdb::models::MovieDetailRaw;
+    use crate::tmdb::normalize::normalize_movie_detail;
+
+    fn seed(db: &Db) -> (i64, String) {
+        let raw: MovieDetailRaw =
+            serde_json::from_str(include_str!("../../tests/fixtures/movie_detail.json"))
+                .expect("fixture");
+        let detail = normalize_movie_detail(&raw, "US", now_secs());
+        let id = db
+            .with_conn(|conn| upsert_detail(conn, &detail))
+            .expect("upsert");
+        (id, "tmdb:movie:550".to_string())
+    }
+
+    #[test]
+    fn library_upsert_list_and_remove() {
+        let db = Db::open_in_memory().expect("db");
+        let (_id, boundary) = seed(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            let entry = library_upsert(
+                conn,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: Some(9.0),
+                    favorite: Some(true),
+                    notes: Some("Test note".to_string()),
+                },
+            )?;
+            assert_eq!(entry.status, "watching");
+            assert_eq!(entry.title_id, boundary);
+            assert_eq!(
+                entry.title.as_ref().map(|title| title.title.as_str()),
+                Some("Fight Club")
+            );
+
+            let all = library_list(conn, &settings, LibraryListInput::default())?;
+            assert_eq!(all.len(), 1);
+            let filtered = library_list(
+                conn,
+                &settings,
+                LibraryListInput {
+                    status: Some("completed".to_string()),
+                    ..LibraryListInput::default()
+                },
+            )?;
+            assert!(filtered.is_empty());
+
+            library_remove(conn, &boundary)?;
+            let all = library_list(conn, &settings, LibraryListInput::default())?;
+            assert!(all.is_empty());
+            Ok(())
+        })
+        .expect("library test");
+    }
+
+    #[test]
+    fn progress_writes_history_and_completion() {
+        let db = Db::open_in_memory().expect("db");
+        let (_id, boundary) = seed(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            let progress = progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary.clone(),
+                    episode_id: None,
+                    position_sec: 90,
+                    duration_sec: 100,
+                    completed: None,
+                },
+            )?;
+            assert_eq!(progress.percent, 90);
+            let history = history_list(conn, &settings, HistoryListInput::default())?;
+            assert_eq!(history.len(), 1);
+            assert!(history[0].completed);
+
+            let progress = progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary,
+                    episode_id: None,
+                    position_sec: 89,
+                    duration_sec: 100,
+                    completed: Some(false),
+                },
+            )?;
+            assert_eq!(progress.percent, 89);
+            let history = history_list(conn, &settings, HistoryListInput::default())?;
+            assert!(history.is_empty());
+
+            let cleared = history_clear(conn)?;
+            assert_eq!(cleared.cleared, 0);
+            Ok(())
+        })
+        .expect("progress test");
+    }
+
+    #[test]
+    fn progress_rejects_bad_values() {
+        let db = Db::open_in_memory().expect("db");
+        let (_id, boundary) = seed(&db);
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            let error = progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary,
+                    episode_id: None,
+                    position_sec: -1,
+                    duration_sec: 100,
+                    completed: None,
+                },
+            )
+            .expect_err("negative position");
+            assert_eq!(error.code, crate::error::ErrorCode::Validation);
+            Ok(())
+        })
+        .expect("validation test");
+    }
+}

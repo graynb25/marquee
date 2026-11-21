@@ -1,0 +1,46 @@
+use crate::db::Db;
+use crate::error::AppResult;
+use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
+use crate::tmdb::service::TmdbService;
+
+pub struct AppState {
+    pub db: Db,
+    pub tmdb: TmdbService,
+    pub version: &'static str,
+}
+
+impl AppState {
+    pub fn new(db: Db, version: &'static str) -> AppResult<Self> {
+        let credential = match read_tmdb_key() {
+            Ok(Some(raw)) => match Credential::from_key(&raw) {
+                Ok(credential) => Some(credential),
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code.as_str(),
+                        "stored TMDB key is not usable; starting in demo mode"
+                    );
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "Windows Credential Manager is unavailable; starting in demo mode"
+                );
+                None
+            }
+        };
+
+        let tmdb = TmdbService::new(db.clone(), version, credential)?;
+        Ok(Self { db, tmdb, version })
+    }
+
+    pub fn demo_mode(&self) -> bool {
+        !self.tmdb.has_key()
+    }
+
+    pub fn key_kind(&self) -> KeyKind {
+        self.tmdb.key_kind()
+    }
+}

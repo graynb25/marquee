@@ -1,30 +1,67 @@
-use serde::Serialize;
+mod commands;
+mod db;
+mod domain;
+mod error;
+mod security;
+mod state;
+mod tmdb;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppInfo {
-    name: &'static str,
-    version: &'static str,
-    platform: &'static str,
-    arch: &'static str,
-    demo: bool,
-}
+use std::fs;
 
-#[tauri::command]
-fn app_info() -> AppInfo {
-    AppInfo {
-        name: "Marquee",
-        version: env!("CARGO_PKG_VERSION"),
-        platform: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-        demo: true,
-    }
+use tauri::Manager;
+use tracing_subscriber::EnvFilter;
+
+use crate::db::Db;
+use crate::state::AppState;
+
+fn init_tracing() {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("marquee_lib=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tracing();
+
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_info])
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            fs::create_dir_all(&data_dir)?;
+            let database_path = data_dir.join("marquee.db");
+            let db = Db::open(&database_path)?;
+            let state = AppState::new(db, env!("CARGO_PKG_VERSION"))?;
+            tracing::info!(
+                schema_version = state.db.schema_version(),
+                demo_mode = state.demo_mode(),
+                "Marquee data layer ready"
+            );
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app::app_info,
+            commands::app::bootstrap,
+            commands::app::settings_get,
+            commands::app::settings_update,
+            commands::app::tmdb_set_key,
+            commands::app::tmdb_test_key,
+            commands::app::tmdb_clear_key,
+            commands::catalog::catalog_home,
+            commands::catalog::catalog_search,
+            commands::catalog::title_detail,
+            commands::catalog::season_detail,
+            commands::catalog::providers_list,
+            commands::library::library_list,
+            commands::library::library_upsert,
+            commands::library::library_remove,
+            commands::library::progress_set,
+            commands::library::history_list,
+            commands::library::history_clear,
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run Marquee");
 }

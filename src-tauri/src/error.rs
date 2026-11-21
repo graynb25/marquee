@@ -1,0 +1,221 @@
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+static DIAGNOSTICS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Stable error codes exposed over IPC. Codes are part of the v1 contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    NetworkOffline,
+    NetworkTimeout,
+    NetworkError,
+    #[serde(rename = "TMDB_401")]
+    Tmdb401,
+    #[serde(rename = "TMDB_429")]
+    Tmdb429,
+    TmdbError,
+    NoTmdbKey,
+    KeyringUnavailable,
+    DbBusy,
+    DbCorrupt,
+    DbError,
+    NotFound,
+    Validation,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkOffline => "NETWORK_OFFLINE",
+            Self::NetworkTimeout => "NETWORK_TIMEOUT",
+            Self::NetworkError => "NETWORK_ERROR",
+            Self::Tmdb401 => "TMDB_401",
+            Self::Tmdb429 => "TMDB_429",
+            Self::TmdbError => "TMDB_ERROR",
+            Self::NoTmdbKey => "NO_TMDB_KEY",
+            Self::KeyringUnavailable => "KEYRING_UNAVAILABLE",
+            Self::DbBusy => "DB_BUSY",
+            Self::DbCorrupt => "DB_CORRUPT",
+            Self::DbError => "DB_ERROR",
+            Self::NotFound => "NOT_FOUND",
+            Self::Validation => "VALIDATION",
+            Self::Internal => "INTERNAL",
+        }
+    }
+}
+
+/// The only error shape that crosses the IPC bridge.
+///
+/// `message` is safe for the UI. Raw reqwest and rusqlite errors stay in Rust;
+/// diagnostics are correlated with a local log line by `diagnosticsId`.
+#[derive(Debug, Clone, Serialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("{message}")]
+pub struct AppError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub diagnostics_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_sec: Option<u64>,
+}
+
+impl AppError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            diagnostics_id: diagnostics_id(),
+            retry_after_sec: None,
+        }
+    }
+
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after_sec = Some(seconds);
+        self
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Validation, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn no_tmdb_key() -> Self {
+        Self::new(
+            ErrorCode::NoTmdbKey,
+            "No TMDB key is configured. Add one in Settings to load live metadata.",
+        )
+    }
+
+    pub fn tmdb_unauthorized() -> Self {
+        Self::new(
+            ErrorCode::Tmdb401,
+            "TMDB rejected the key. Check the key in Settings.",
+        )
+    }
+
+    pub fn tmdb_rate_limited(retry_after_sec: u64) -> Self {
+        Self::new(
+            ErrorCode::Tmdb429,
+            "TMDB is rate limiting requests. Try again shortly.",
+        )
+        .with_retry_after(retry_after_sec)
+    }
+
+    pub fn keyring_unavailable() -> Self {
+        Self::new(
+            ErrorCode::KeyringUnavailable,
+            "Windows Credential Manager is unavailable. The key was not saved.",
+        )
+    }
+
+    pub fn db_busy() -> Self {
+        Self::new(
+            ErrorCode::DbBusy,
+            "The local database is busy. Try again in a moment.",
+        )
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<rusqlite::Error> for AppError {
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode as SqliteCode;
+
+        match &error {
+            rusqlite::Error::SqliteFailure(inner, _) => match inner.code {
+                SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked => Self::db_busy(),
+                SqliteCode::DatabaseCorrupt | SqliteCode::NotADatabase => Self::new(
+                    ErrorCode::DbCorrupt,
+                    "The local database could not be read. Restart Marquee to attempt recovery.",
+                ),
+                _ => Self::new(ErrorCode::DbError, "The local database operation failed."),
+            },
+            _ => Self::new(ErrorCode::DbError, "The local database operation failed."),
+        }
+    }
+}
+
+impl From<serde_json::Error> for AppError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::internal("A local response could not be decoded.")
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(_: std::io::Error) -> Self {
+        Self::internal("A local file operation failed.")
+    }
+}
+
+impl From<keyring::Error> for AppError {
+    fn from(_: keyring::Error) -> Self {
+        Self::keyring_unavailable()
+    }
+}
+
+impl From<tauri::Error> for AppError {
+    fn from(_: tauri::Error) -> Self {
+        Self::internal("The desktop shell could not complete the operation.")
+    }
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+fn diagnostics_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or_default();
+    let seq = DIAGNOSTICS_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mdiag_{millis:x}_{seq:04x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_envelope_serializes_camel_case() {
+        let error = AppError::tmdb_rate_limited(42);
+        let value = serde_json::to_value(error).expect("serializes");
+        assert_eq!(value["code"], "TMDB_429");
+        assert_eq!(value["retryAfterSec"], 42);
+        assert!(value.get("retry_after_sec").is_none());
+        assert!(value["diagnosticsId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("mdiag_")));
+    }
+
+    #[test]
+    fn diagnostics_ids_are_unique() {
+        let first = AppError::internal("first");
+        let second = AppError::internal("second");
+        assert_ne!(first.diagnostics_id, second.diagnostics_id);
+    }
+
+    #[test]
+    fn sqlite_busy_maps_to_db_busy() {
+        let error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert_eq!(AppError::from(error).code, ErrorCode::DbBusy);
+    }
+}
