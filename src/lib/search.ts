@@ -87,7 +87,7 @@ function normalize(value: string): string {
   return value.toLowerCase().trim();
 }
 
-function titleHit(title: Title): SearchHit {
+export function titleSearchHit(title: Title): SearchHit {
   return {
     kind: "title",
     id: `title-${title.id}`,
@@ -129,7 +129,7 @@ export function searchLocal(query: string, pool: Title[]): SearchResults {
       .map((id) => titleById(id))
       .filter((title): title is Title => title !== undefined)
       .slice(0, 6)
-      .map(titleHit);
+      .map(titleSearchHit);
     return {
       actions: searchActions.slice(0, 6).map(actionHit),
       titles: starters,
@@ -144,7 +144,7 @@ export function searchLocal(query: string, pool: Title[]): SearchResults {
     titles: pool
       .filter((title) => titleMatches(title, trimmed))
       .slice(0, 8)
-      .map(titleHit),
+      .map(titleSearchHit),
   };
 }
 

@@ -1,14 +1,23 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { titles } from "../data/demo";
+  import {
+    catalogSearch,
+    describeApiError,
+    isOfflineError,
+    toCatalogueTitle,
+    type CatalogueTitle,
+  } from "../api";
+  import { titles as demoTitles } from "../data/demo";
   import { router } from "../router.svelte";
   import {
     flattenResults,
     searchLocal,
+    titleSearchHit,
     type SearchHit,
   } from "../search";
   import { app } from "../state/app.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import PageEmpty from "./PageEmpty.svelte";
 
@@ -20,18 +29,111 @@
 
   let query = $state("");
   let inputEl: HTMLInputElement | undefined = $state();
+  let remote = $state<CatalogueTitle[]>([]);
+  let searchState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let searchError = $state("");
+  let searchOffline = $state(false);
+  let searchStale = $state(false);
+  let localOnly = $state(false);
+  let totalResults = $state(0);
+  let searchSeq = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
     query = initialQuery;
   });
 
-  const results = $derived(searchLocal(query, titles));
+  $effect(() => {
+    const value = query;
+    if (app.demo) {
+      searchSeq += 1;
+      remote = [];
+      searchState = "idle";
+      searchError = "";
+      searchOffline = false;
+      searchStale = false;
+      localOnly = false;
+      totalResults = 0;
+      return;
+    }
+
+    const seq = ++searchSeq;
+    const trimmed = value.trim();
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    searchError = "";
+    searchOffline = false;
+
+    if (trimmed.length === 0) {
+      remote = [];
+      searchState = "idle";
+      searchStale = false;
+      localOnly = false;
+      totalResults = 0;
+      return;
+    }
+
+    searchState = "loading";
+    const timeout = setTimeout(() => {
+      timer = null;
+      void runSearch(trimmed, seq);
+    }, 250);
+    timer = timeout;
+
+    return () => {
+      clearTimeout(timeout);
+      if (timer === timeout) timer = null;
+    };
+  });
+
+  const results = $derived.by(() => {
+    if (app.demo) {
+      return searchLocal(query, demoTitles);
+    }
+    return {
+      actions: searchLocal(query, []).actions,
+      titles: remote.map(titleSearchHit),
+    };
+  });
   const total = $derived(flattenResults(results).length);
+  const showEmpty = $derived(
+    query.trim() !== "" &&
+      (app.demo || searchState === "ready") &&
+      total === 0,
+  );
   const suggestions = ["Dune", "Crime", "Netflix", "1999"];
 
   onMount(() => {
     inputEl?.focus();
   });
+
+  async function runSearch(value: string, seq: number): Promise<void> {
+    try {
+      const page = await catalogSearch({ query: value });
+      if (seq !== searchSeq) return;
+      remote = page.items.map(toCatalogueTitle);
+      searchStale = page.stale;
+      localOnly = page.localOnly;
+      totalResults = page.totalResults;
+      searchState = "ready";
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      searchError = describeApiError(error);
+      searchOffline = isOfflineError(error);
+      searchState = "error";
+    }
+  }
+
+  function retry(): void {
+    const value = query.trim();
+    if (value.length === 0) return;
+    const seq = ++searchSeq;
+    searchState = "loading";
+    searchError = "";
+    void runSearch(value, seq);
+  }
 
   function applySuggestion(value: string): void {
     query = value;
@@ -51,8 +153,9 @@
     <p class="eyebrow">Search</p>
     <h1 class="page-title">Find something to watch.</h1>
     <p class="subtitle">
-      Titles and actions from the local demo catalogue. No remote calls, no
-      account needed.
+      {app.demo
+        ? "Titles and actions from the local demo catalogue. No remote calls, no account needed."
+        : "Search your saved titles and TMDB. Results are cached for a short time."}
     </p>
   </header>
 
@@ -83,6 +186,36 @@
     <kbd>Ctrl K</kbd>
   </div>
 
+  {#if !app.demo}
+    {#if searchState === "loading"}
+      <p class="search-status" role="status">
+        <span class="status-dot" aria-hidden="true"></span>
+        Searching TMDB and your library...
+      </p>
+    {:else if searchState === "error"}
+      <div class="notice-wrap">
+        <DataNotice
+          title={searchOffline ? "You are offline" : "Search could not finish"}
+          body={searchError}
+          actionLabel="Try again"
+          onAction={retry}
+          secondaryLabel="Use demo catalogue"
+          onSecondary={() => app.useDemoCatalogue()}
+        />
+      </div>
+    {:else if searchState === "ready" && query.trim() !== ""}
+      <div class="search-status">
+        {#if searchStale}
+          <span class="status-badge">Stale results</span>
+        {/if}
+        {#if localOnly}
+          <span class="status-badge">Local matches only</span>
+        {/if}
+        <span>{totalResults} results</span>
+      </div>
+    {/if}
+  {/if}
+
   {#if query.trim() === ""}
     <div class="suggestions">
       <span class="suggest-label">Try</span>
@@ -92,12 +225,14 @@
     </div>
   {/if}
 
-  {#if total === 0}
+  {#if showEmpty}
     <div class="empty-wrap">
       <PageEmpty
         icon="search"
         title="No matches for that search"
-        body="Try a title, genre, year or an action like Settings. Search covers the demo catalogue only."
+        body={app.demo
+          ? "Try a title, genre, year or an action like Settings. Search covers the demo catalogue only."
+          : "Try a different title, genre, year or an action like Settings. Search covers your library and TMDB."}
         primaryLabel="Clear search"
         onPrimary={() => {
           query = "";
@@ -152,7 +287,7 @@
   <p class="palette-note">
     <Icon name="info" size={15} />
     <span>
-      The Ctrl K palette does the same search without leaving the screen.
+      The Ctrl K palette searches the titles loaded on Home.
       <button
         onclick={() => {
           app.paletteOpen = true;
@@ -228,6 +363,40 @@
     font-family: var(--font-ui);
     font-size: 11px;
     font-weight: 600;
+  }
+
+  .search-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    max-width: 760px;
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ember);
+    animation: pulse 1s ease-in-out infinite alternate;
+  }
+
+  .status-badge {
+    padding: 2px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+
+  .notice-wrap {
+    max-width: 760px;
+    margin-top: 16px;
   }
 
   .suggestions {
@@ -373,6 +542,21 @@
   .empty-wrap {
     max-width: 760px;
     margin-top: 24px;
+  }
+
+  @keyframes pulse {
+    from {
+      opacity: 0.45;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .status-dot {
+      animation: none;
+    }
   }
 
   @media (max-width: 1180px) {
