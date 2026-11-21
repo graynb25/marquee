@@ -187,6 +187,16 @@ pub struct OfferDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OfferOpenResult {
+    pub url: String,
+    pub display_host: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeasonSummaryDto {
     pub season_number: i64,
     pub name: String,

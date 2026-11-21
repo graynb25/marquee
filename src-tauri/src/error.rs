@@ -24,6 +24,9 @@ pub enum ErrorCode {
     DbCorrupt,
     DbError,
     NotFound,
+    OfferUrlRejected,
+    OfferUnavailable,
+    OpenerError,
     Validation,
     Internal,
 }
@@ -43,6 +46,9 @@ impl ErrorCode {
             Self::DbCorrupt => "DB_CORRUPT",
             Self::DbError => "DB_ERROR",
             Self::NotFound => "NOT_FOUND",
+            Self::OfferUrlRejected => "OFFER_URL_REJECTED",
+            Self::OfferUnavailable => "OFFER_UNAVAILABLE",
+            Self::OpenerError => "OPENER_ERROR",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -89,6 +95,18 @@ impl AppError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn offer_url_rejected(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::OfferUrlRejected, message)
+    }
+
+    pub fn offer_unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::OfferUnavailable, message)
+    }
+
+    pub fn opener_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::OpenerError, message)
     }
 
     pub fn no_tmdb_key() -> Self {

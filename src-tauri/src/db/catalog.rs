@@ -501,6 +501,45 @@ pub fn resolve_title_id(conn: &Connection, boundary_id: &str) -> AppResult<i64> 
         .ok_or_else(|| AppError::not_found("That title is not in the local catalogue yet."))
 }
 
+pub fn title_display_name(conn: &Connection, title_id: i64) -> AppResult<String> {
+    conn.query_row(
+        "SELECT title FROM titles WHERE id = ?1",
+        [title_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| AppError::not_found("That title is not in the local catalogue yet."))
+}
+
+pub fn stored_offer_link(
+    conn: &Connection,
+    title_id: i64,
+    provider_slug: &str,
+    region: &str,
+) -> AppResult<Option<String>> {
+    let region = region.to_ascii_uppercase();
+    conn.query_row(
+        "SELECT o.deep_link
+         FROM offers o JOIN providers p ON p.id = o.provider_id
+         WHERE o.title_id = ?1 AND p.slug = ?2 AND o.region = ?3
+           AND o.deep_link IS NOT NULL AND o.deep_link <> ''
+         ORDER BY CASE o.monetization
+                    WHEN 'flatrate' THEN 0
+                    WHEN 'free' THEN 1
+                    WHEN 'ads' THEN 2
+                    WHEN 'rent' THEN 3
+                    WHEN 'buy' THEN 4
+                    ELSE 5
+                  END,
+                  p.display_priority ASC
+         LIMIT 1",
+        rusqlite::params![title_id, provider_slug, region],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub fn tmdb_ref_for_title(conn: &Connection, title_id: i64) -> AppResult<Option<(String, i64)>> {
     conn.query_row(
         "SELECT kind, external_id FROM external_ids

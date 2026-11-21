@@ -1,3 +1,4 @@
+mod availability;
 mod commands;
 mod db;
 mod domain;
@@ -28,6 +29,7 @@ pub fn run() {
     init_tracing();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -55,6 +57,7 @@ pub fn run() {
             commands::catalog::title_detail,
             commands::catalog::season_detail,
             commands::catalog::providers_list,
+            commands::offer::offer_open,
             commands::library::library_list,
             commands::library::library_upsert,
             commands::library::library_remove,
