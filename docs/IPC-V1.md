@@ -15,6 +15,9 @@ payloads in `src/lib/data/demo.ts`.
 - No raw paths, tokens or stack traces cross the bridge. Offer URLs are returned
   only by `offer_open`, after validation, as a normalized https URL with a
   display host. The stored offer fallback is the TMDB/JustWatch watch page.
+- Playback never accepts a URL from the WebView. `player_source` accepts a title
+  id and returns a plan only for the built-in legal allowlist. `player_source_open`
+  accepts a title id and opens only that source's verified item page.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -38,6 +41,8 @@ payloads in `src/lib/data/demo.ts`.
 | `season_detail` | `{ input: { titleId: string; season: number } }` | `SeasonDetail` |
 | `providers_list` | none | `Provider[]` |
 | `offer_open` | `{ input: OfferOpenInput }` | `OfferOpenResult` |
+| `player_source` | `{ titleId: string }` | `PlaybackPlan` |
+| `player_source_open` | `{ titleId: string }` | `PlaybackSourceLink` |
 | `library_list` | `{ input: LibraryListInput \| null }` | `LibraryEntry[]` |
 | `library_upsert` | `{ input: LibraryUpsertInput }` | `LibraryEntry` |
 | `library_remove` | `{ titleId: string }` | `void` |
@@ -369,7 +374,76 @@ the only path. The CSP is unchanged because no remote page is rendered or
 embedded. A browser preview uses `window.open` for an allowed https URL and
 shows a readable notice when the tab is blocked or the opener fails.
 
-## 6. Cache
+## 6. Playback
+
+`player_source` is the only path from a title id to a playable plan. It returns
+one of the compiled-in records in `src-tauri/src/player.rs`; the WebView cannot
+supply a URL, headers or a source id of its own.
+
+```ts
+type PlaybackKind = "mp4" | "hls";
+
+type PlaybackSubtitle = {
+  language: string;
+  label: string;
+  url: string;
+};
+
+type PlaybackHeader = {
+  name: string;
+  value: string;
+};
+
+type PlaybackPlan = {
+  titleId: string;
+  title: string;
+  year: number;
+  url: string;              // validated https media URL
+  kind: PlaybackKind;
+  durationSec: number;
+  poster: string;           // validated https image URL, or ""
+  subtitles: PlaybackSubtitle[];
+  headers: PlaybackHeader[]; // empty for the current built-in sources
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+  sourceName: string;
+};
+
+type PlaybackSourceLink = {
+  url: string;
+  displayHost: string;
+};
+```
+
+Built-in sources:
+
+| Title id | Source | License | Notes |
+|---|---|---|---|
+| `builtin:night-of-the-living-dead-1968` | Internet Archive | Public domain in the United States, Public Domain Mark 1.0 | MP4, 5717 seconds, item `night-of-the-living-dead-1968_202508` |
+| `builtin:sintel-trailer` | W3C media examples | CC BY 3.0, Blender Foundation | MP4 sample for player checks |
+| `builtin:flower` | MDN Web Docs | CC0 1.0 | Minimal MP4 smoke source |
+
+Validation rejects any plan that is not built in, is not `https`, carries
+userinfo, points at localhost or a private address, uses a non-default port,
+leaves the media host allowlist (`archive.org`, `media.w3.org`,
+`interactive-examples.mdn.mozilla.net`) or names a paid service. Failures return
+`PLAYBACK_REJECTED`. The CSP adds `media-src` for the same hosts and
+`img-src` for Internet Archive artwork; no remote page is rendered or embedded.
+
+Playback progress reuses `progress_set` and `history_list`. The player writes
+every 10 seconds while playing, on pause, on end and when the window is hidden.
+A film is complete at 90 percent, so `progress_set` appends history once at that
+threshold. Resume reads `playback_state` through the title payload for a live
+title. The public-domain title is a built-in local record: when it is not in the
+live database, the player and the detail screen use local storage and never
+write a synthetic title, library row or playback row into live tables.
+
+The first implementation is HTML5 `<video>` in the WebView for MP4. HLS is typed
+but no HLS source ships yet; `hls.js` is not bundled. libmpv remains the next
+advanced-format step for MKV, HDR, richer subtitles and DASH, per D-10.
+
+## 7. Cache
 
 `api_cache` stores the raw TMDB JSON keyed by path and query without any
 credential. TTLs:
@@ -390,7 +464,7 @@ network fails, an expired row inside its stale window is returned with
 silently swallowed. Detail and providers are separate cache entries so a 24-hour
 detail row cannot hold availability beyond its 6-hour TTL.
 
-## 7. Errors
+## 8. Errors
 
 Every failure is one envelope:
 
@@ -422,6 +496,7 @@ Codes implemented by this slice:
 | `OFFER_URL_REJECTED` | The link failed scheme, host, port, userinfo or private-network checks |
 | `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
 | `OPENER_ERROR` | The default browser could not be opened |
+| `PLAYBACK_REJECTED` | The title has no built-in legal source, or the source URL failed the playback allowlist |
 | `VALIDATION` | Invalid input such as region, theme or progress |
 | `INTERNAL` | Local failure; correlation id is in the log |
 
@@ -429,7 +504,7 @@ Codes implemented by this slice:
 `src/lib/api.ts` converts the envelope into `ApiCallError`, and unknown bridge
 failures become `INTERNAL` with `diagnosticsId: "ipc-unknown"`.
 
-## 8. Demo fallback
+## 9. Demo fallback
 
 There are two demo paths:
 
@@ -437,7 +512,9 @@ There are two demo paths:
    browse, search, calendar, detail, seasons, providers, library, history and
    settings return values built from `src/lib/data/demo.ts`. Write commands are
    no-ops or return the matching demo object. Setting or testing a key throws a
-   clear validation error because keys require the desktop process.
+   clear validation error because keys require the desktop process. The player
+   uses the same built-in source table in `src/lib/player/sources.ts`, so the
+   CC-BY sample and the archive film both play without a Tauri bridge.
 2. **Tauri without a key.** The Rust commands for `catalog_home`,
    `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
    `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
@@ -460,7 +537,7 @@ The browser preview never calls `offer_open`. It validates the same https
 allowlist in `src/lib/offers.ts` and calls `window.open`. A blocked tab or an
 opener failure becomes a readable notice in the app.
 
-## 9. TMDB key handling
+## 10. TMDB key handling
 
 - Service: `app.marquee.desktop`. User: `tmdb`. Windows Credential Manager only.
 - v3 API keys are sent as the `api_key` query parameter. v4 read access tokens
@@ -484,7 +561,7 @@ request timeout, a 5 second connect timeout, JSON responses and a local
 used for watch providers and stored offers. Attribution is required: TMDB and
 JustWatch notices stay in the Home/detail footers and Settings/About.
 
-## 10. Storage notes
+## 11. Storage notes
 
 - `settings` stores one canonical JSON row under key `app`.
 - `external_ids` is the task's table name. It adds a `kind` column to the unique
@@ -499,14 +576,17 @@ JustWatch notices stay in the Home/detail footers and Settings/About.
 - The migration runner records `schema_migrations`, mirrors the latest version in
   `PRAGMA user_version` and `app_meta.schema_version`, and is idempotent.
 
-## 11. Tests
+## 12. Tests
 
 Offline unit tests cover key type detection, credential redaction, TMDB URL and
 auth building, provider normalization from fixtures, cache keys, completion
 math, migration idempotence, provider search URL construction, offer URL
 allowlist rejection, browse validation and page bounds, provider id resolution,
-continue dedupe and completion exclusion, and calendar window and grouping
-input. No live key is needed.
+continue dedupe and completion exclusion, calendar window and grouping input,
+and playback plan validation for schemes, userinfo, private hosts, ports, paid
+services and the built-in host allowlist. No live key is needed. The browser
+player checks cover play, pause, seek, resume, the keyboard map, fullscreen and
+the plan and media error states.
 
 An ignored smoke test runs only when `TMDB_API_KEY` is set:
 

@@ -1,13 +1,16 @@
 # Marquee implementation status
 
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
-integration vertical slice, the offer handoff slice, and the discovery and
-calendar slice on `master`. Home, Browse, Search, Calendar, Detail, My List,
-History and Settings call the typed commands in `src/lib/api.ts`. Browse has
-real filters and paging, Continue has one card per title and Calendar groups
-TMDB air dates by local day. The demo catalogue remains the fallback in the
-browser preview and whenever no TMDB key is stored. Paid offers open a
-validated browser link; no paid service is played or embedded in Marquee.
+integration vertical slice, the offer handoff slice, the discovery and calendar
+slice, and the built-in public-domain player on `master`. Home, Browse, Search,
+Calendar, Detail, My List, History and Settings call the typed commands in
+`src/lib/api.ts`. Browse has real filters and paging, Continue has one card per
+title and Calendar groups TMDB air dates by local day. The demo catalogue
+remains the fallback in the browser preview and whenever no TMDB key is stored.
+Paid offers open a validated browser link; no paid service is played or embedded
+in Marquee. The first in-app player streams Night of the Living Dead (1968) from
+the Internet Archive under its public-domain mark. HTML5 video handles MP4;
+libmpv remains the next advanced-format step.
 
 ## Verified
 
@@ -16,10 +19,17 @@ validated browser link; no paid service is played or embedded in Marquee.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 61 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 73 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
   My List, History and Settings render from the demo catalogue with 0 console
   errors
+- Browser preview: the CC-BY sample plays and pauses, seeks with the keyboard
+  and scrub, resumes at the saved position with the resume chip, mutes, enters
+  and exits fullscreen, returns to the title with Escape, and shows explicit
+  plan and blocked-media error states with 0 console errors
+- Browser preview: Night of the Living Dead loads from the Internet Archive,
+  plays, shows the public-domain license, and captures
+  `docs/screenshots/player-1440x900.png`
 - Browser preview: Browse Movies filters by service, genre, year, sort and
   region, shows a single filtered title, a designed empty state after a
   zero-result filter set, and the demo and reset controls
@@ -64,6 +74,7 @@ Reference screenshots live in `docs/screenshots/`:
 - `detail-where-to-watch-1440x900.png`
 - `settings-1440x900.png`
 - `first-run-1440x900.png`
+- `player-1440x900.png`
 
 ## Works
 
@@ -204,6 +215,42 @@ Reference screenshots live in `docs/screenshots/`:
 - Loading, missing title, offline, stale and season errors have explicit states
   with retry. No panel renders blank.
 
+### Player
+
+- A full-window `/watch/:id` route sits outside the sidebar shell. It hides the
+  sidebar, title bar, command palette and content scroller, and keeps only the
+  custom window controls, a back control and the player.
+- Black field with Ember glass controls. The top bar shows the source, year,
+  format, film title and license. The bottom bar has play and pause, 10 second
+  back and forward, scrub, current and total time in tabular Inter, volume and
+  mute, picture in picture, fullscreen and a subtitle menu when tracks exist.
+- Keyboard: Space or K toggles play, J and L seek 10 seconds, Left and Right
+  seek 10 seconds, Shift plus either arrow seeks 60 seconds, M mutes, F toggles
+  fullscreen and Escape exits fullscreen or returns to the title.
+- Controls hide after three seconds of playback without pointer or focus, and
+  return on move, pointer or focus. Buffering, blocked media, unknown plan and
+  ended states each have a named panel and a next action.
+- Resume starts at the saved position and shows a short "Resumed from" chip.
+  Progress writes every 10 seconds while playing, on pause, on end, when the
+  window is hidden and when the player closes. Completion is 90 percent for a
+  film.
+- `player_source` returns a `PlaybackPlan` only for the compiled-in allowlist.
+  Validation rejects unknown ids, non-https links, userinfo, private hosts,
+  non-default ports, paid services and hosts outside the media allowlist.
+  `player_source_open` opens only the verified item page for that title id.
+- The Internet Archive film is a built-in local title, not a paid-service row.
+  It uses the archive still for the poster and backdrop, the item page and
+  license note in the detail and player UI, and local storage for progress
+  because it is not in the live database.
+- The detail page shows Play or Resume and a public-domain panel instead of
+  provider offers. Home has a small Public domain rail with the same Play
+  action. Paid-service CTAs still use the browser handoff and external-link
+  icons, never a Play icon.
+- Browser preview uses the same built-in table in `src/lib/player/sources.ts`.
+  The CC-BY sample is available at `/#/watch/builtin%3Asintel-trailer` for fast
+  checks, and the archive film at
+  `/#/watch/builtin%3Anight-of-the-living-dead-1968` for the desktop target.
+
 ### Tracking
 
 - My List uses `libraryList`, `libraryUpsert` and `libraryRemove` when live.
@@ -261,6 +308,10 @@ Reference screenshots live in `docs/screenshots/`:
   `tauri-plugin-opener`. The WebView capability denies the opener command
   directly. Typed errors are `OFFER_URL_REJECTED`, `OFFER_UNAVAILABLE` and
   `OPENER_ERROR`; no URL is logged.
+- Built-in playback allowlist with a typed `PlaybackPlan`, validated https
+  media, poster, subtitle and source links, and a title-id-only opener for the
+  verified item page. The CSP grants `media-src` to archive.org and the two
+  sample hosts and `img-src` to Internet Archive artwork.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional
@@ -279,8 +330,17 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Image cache. Posters and provider logos load from the TMDB CDN under the
   current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
-- Player, Jellyfin and Plex clients. No paid service is played or embedded.
+- libmpv and Jellyfin/Plex clients. No paid service is played or embedded.
   Jellyfin/Plex tiles are disabled with a note until the server clients land.
+- HLS playback and hls.js. The plan type and UI branch are typed, but no HLS
+  source ships. MP4 is the first target.
+- Built-in subtitle tracks. The plan and player menu support them, but the
+  public-domain film and both samples currently ship none.
+- Live `playback_state` resume is wired for a future live playable title. The
+  only playable title today is the built-in archive film, which uses the local
+  demo path and does not write live tables.
+- Audio track selection, quality selection, autoplay next, skip intro and
+  chapter thumbnails.
 - Exact provider title deep links. Marquee uses a verified provider search or
   the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
   remote page rendering.
@@ -307,10 +367,10 @@ Reference screenshots live in `docs/screenshots/`:
    changes.
 2. Verify one live Home load, one live search and one live detail load with the
    same key, including 429 retry and stale cache behavior.
-3. Add the Rust image cache and asset scope, then use TMDB logos, stills and
-   provider logos end to end.
-4. Add the player/source contract and the first local or media-server source,
-   then Jellyfin and Plex. Keep paid services on the handoff path.
+3. Add the Rust image cache and asset scope, then use TMDB logos, stills,
+   provider logos and archive artwork end to end.
+4. Add libmpv and the loopback proxy for advanced formats, then Jellyfin and
+   Plex. Keep paid services on the handoff path.
 5. Add the extension host, Trakt and AniList sync, then stats, backup and the
    updater.
 

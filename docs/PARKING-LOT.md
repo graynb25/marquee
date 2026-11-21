@@ -1,7 +1,8 @@
 # Parking lot
 
-Updated 2026-11-21. UI integration, offer handoff, and discovery and calendar
-slices are on `master`. No sessions or dev servers are running.
+Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, and
+the built-in public-domain player are on `master`. No sessions or dev servers
+are running.
 
 ## Last verified state
 
@@ -40,10 +41,30 @@ slices are on `master`. No sessions or dev servers are running.
   JustWatch" or "Where to watch"; no paid service pretends to play in-app.
 - Demo catalogue remains the fallback in the browser preview, without a key and
   from the Settings switch. Demo offers open JustWatch and carry a Demo tag.
+- `player_source` returns a typed `PlaybackPlan` from a compiled-in allowlist.
+  It rejects unknown ids, non-https URLs, userinfo, private hosts, non-default
+  ports, paid services and hosts outside the media allowlist. The CSP adds
+  `media-src` for archive.org and the two sample hosts.
+- `/watch/:id` is a full-window HTML5 player outside the sidebar shell. It has
+  play and pause, 10 second seek, scrub, tabular time, volume and mute,
+  fullscreen, picture in picture, subtitles when present, a 3 second idle bar,
+  resume, explicit buffering and error states, and the Space, K, J, L, arrow,
+  Shift arrow, M, F and Escape map.
+- Night of the Living Dead (1968) is the first playable title, streamed from
+  the Internet Archive with its Public Domain Mark 1.0 note and item page.
+  Detail shows Play or Resume and Home has a Public domain rail. The film is a
+  built-in local title, so its progress stays in local storage and never writes
+  a synthetic row into live tables.
+- The CC-BY sample plays in the browser preview at
+  `/#/watch/builtin%3Asintel-trailer`; the archive film loads at
+  `/#/watch/builtin%3Anight-of-the-living-dead-1968`.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (61 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
-  a 1440 by 900 browser preview over Home, Browse, Calendar and Detail with 0
-  console errors.
+  `cargo test` (73 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
+  a 1440 by 900 browser preview over Home, Browse, Calendar, Detail and the
+  player with 0 console errors.
+- Player checks: play and pause, Space and K, J and L, arrows, Shift arrows, M,
+  F, Escape, scrub, resume after reload, unknown-plan error, blocked-media
+  error, and the archive film frame at 2:05.
 - Browser preview checked Browse service, genre, year, sort and region filters,
   the reset control, the filtered shelf, the zero-result empty state, the
   Calendar next-up card, seven day chips, selected day list and Beyond this
@@ -79,7 +100,7 @@ otherwise.
    Disney+ TMDB/JustWatch fallback and the region-specific JustWatch search.
 4. Add the image cache and asset scope, then use TMDB and provider logos end to
    end.
-5. Add the player/source contract and the first local or media-server source,
+5. Add libmpv and the loopback proxy for MKV, HDR, DASH and richer subtitles,
    then Jellyfin and Plex. Keep paid services on the handoff path. Add the
    QuickJS extension host after that.
 
@@ -94,7 +115,14 @@ otherwise.
 - Watched counts cover loaded seasons and known local marks, not every unloaded
   season.
 - No image cache, blurhash or asset protocol scope.
-- No player, Jellyfin/Plex client or extension host.
+- No libmpv, HLS source, hls.js, Jellyfin/Plex client or extension host. The
+  current player is HTML5 MP4 in the WebView.
+- No built-in subtitle tracks, audio track menu, quality menu, autoplay next,
+  skip intro or chapter thumbnails.
+- The built-in archive film is not in the live SQLite library. Its progress is
+  local storage on this install; the live `playback_state` resume and
+  `progress_set` path is wired for the first playable live title but not yet
+  exercised end to end.
 - No exact provider title deep links. The handoff uses verified provider search
   pages or the TMDB/JustWatch watch page; no affiliate parameters and no
   embedded remote pages.
