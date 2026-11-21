@@ -1,11 +1,13 @@
 use crate::db::Db;
 use crate::error::AppResult;
+use crate::jellyfin::service::JellyfinService;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
 use crate::tmdb::service::TmdbService;
 
 pub struct AppState {
     pub db: Db,
     pub tmdb: TmdbService,
+    pub jellyfin: JellyfinService,
     pub version: &'static str,
 }
 
@@ -33,7 +35,12 @@ impl AppState {
         };
 
         let tmdb = TmdbService::new(db.clone(), version, credential)?;
-        Ok(Self { db, tmdb, version })
+        Ok(Self {
+            db,
+            tmdb,
+            jellyfin: JellyfinService::new(),
+            version,
+        })
     }
 
     pub fn demo_mode(&self) -> bool {

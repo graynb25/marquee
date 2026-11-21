@@ -28,6 +28,10 @@ pub enum ErrorCode {
     OfferUnavailable,
     OpenerError,
     PlaybackRejected,
+    MediaServerUnreachable,
+    MediaServerAuth,
+    MediaServerInvalid,
+    MediaServerDenied,
     Validation,
     Internal,
 }
@@ -51,6 +55,10 @@ impl ErrorCode {
             Self::OfferUnavailable => "OFFER_UNAVAILABLE",
             Self::OpenerError => "OPENER_ERROR",
             Self::PlaybackRejected => "PLAYBACK_REJECTED",
+            Self::MediaServerUnreachable => "MEDIA_SERVER_UNREACHABLE",
+            Self::MediaServerAuth => "MEDIA_SERVER_AUTH",
+            Self::MediaServerInvalid => "MEDIA_SERVER_INVALID",
+            Self::MediaServerDenied => "MEDIA_SERVER_DENIED",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -113,6 +121,22 @@ impl AppError {
 
     pub fn playback_rejected(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PlaybackRejected, message)
+    }
+
+    pub fn media_server_unreachable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaServerUnreachable, message)
+    }
+
+    pub fn media_server_auth(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaServerAuth, message)
+    }
+
+    pub fn media_server_invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaServerInvalid, message)
+    }
+
+    pub fn media_server_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaServerDenied, message)
     }
 
     pub fn no_tmdb_key() -> Self {

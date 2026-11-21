@@ -9,6 +9,7 @@ use crate::error::{AppError, AppResult};
 pub mod cache;
 pub mod catalog;
 pub mod library;
+pub mod media;
 pub mod migrations;
 pub mod settings;
 

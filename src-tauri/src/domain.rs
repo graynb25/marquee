@@ -34,6 +34,16 @@ pub fn parse_title_boundary_id(value: &str) -> Option<(String, String)> {
     Some((kind.to_string(), id.to_string()))
 }
 
+pub fn media_item_boundary_id(server_id: &str, item_id: &str) -> String {
+    format!("jellyfin:{server_id}:{item_id}")
+}
+
+/// Accept a raw Jellyfin item id or a boundary id for this server.
+pub fn parse_media_item_id<'a>(server_id: &str, value: &'a str) -> &'a str {
+    let prefix = format!("jellyfin:{server_id}:");
+    value.strip_prefix(&prefix).unwrap_or(value)
+}
+
 pub fn episode_boundary_id(id: i64) -> String {
     format!("episode:{id}")
 }
@@ -484,6 +494,7 @@ pub struct Bootstrap {
     pub tmdb_key_kind: String,
     pub providers: Vec<ProviderDto>,
     pub sources: SourceState,
+    pub media_servers: Vec<MediaServerSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +518,91 @@ pub struct TmdbTestResult {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryClearResult {
     pub cleared: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaServerSummary {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub base_url: String,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub version: Option<String>,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub token_present: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaServerAddInput {
+    pub base_url: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub allow_private_network: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaServerBrowseInput {
+    pub server_id: String,
+    pub parent_id: Option<String>,
+    pub query: Option<String>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaServerHealth {
+    pub server_id: String,
+    pub ok: bool,
+    pub server_name: String,
+    pub version: String,
+    pub user_name: String,
+    pub checked_at: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItemDto {
+    pub id: String,
+    pub server_id: String,
+    pub item_id: String,
+    pub kind: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_sec: Option<i64>,
+    pub parent_id: Option<String>,
+    pub series_id: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub played_percent: Option<f64>,
+    pub last_synced_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItemPage {
+    pub server_id: String,
+    pub parent_id: Option<String>,
+    pub parent: Option<MediaItemDto>,
+    pub items: Vec<MediaItemDto>,
+    pub page: i64,
+    pub has_next: bool,
+    pub total: i64,
+    pub source: String,
+    pub stale: bool,
+    pub fetched_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -598,5 +694,18 @@ mod tests {
         assert_eq!(parse_episode_boundary_id("episode:42"), Some(42));
         assert_eq!(parse_episode_boundary_id("42"), Some(42));
         assert_eq!(parse_episode_boundary_id("episode:nope"), None);
+    }
+
+    #[test]
+    fn media_item_boundary_ids_are_text_and_round_trip() {
+        assert_eq!(
+            media_item_boundary_id("jf_1", "abc123"),
+            "jellyfin:jf_1:abc123"
+        );
+        assert_eq!(
+            parse_media_item_id("jf_1", "jellyfin:jf_1:abc123"),
+            "abc123"
+        );
+        assert_eq!(parse_media_item_id("jf_1", "abc123"), "abc123");
     }
 }

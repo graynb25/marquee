@@ -20,6 +20,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "curated providers and sources",
         sql: include_str!("../../migrations/0002_seed.sql"),
     },
+    Migration {
+        version: 3,
+        note: "media servers and cached media items",
+        sql: include_str!("../../migrations/0003_media_servers.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -118,6 +123,8 @@ mod tests {
             "offers",
             "sources",
             "api_cache",
+            "media_servers",
+            "media_items",
         ] {
             let exists: bool = conn
                 .query_row(

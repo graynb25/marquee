@@ -41,6 +41,7 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
         .db
         .run(move |conn| catalog::providers_list(conn, &subscribed))
         .await?;
+    let media_servers = crate::commands::media::list_summaries(&state).await?;
 
     Ok(Bootstrap {
         app_version: state.version.to_string(),
@@ -59,6 +60,7 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
         tmdb_key_kind: state.key_kind().as_str().to_string(),
         settings,
         providers,
+        media_servers,
     })
 }
 

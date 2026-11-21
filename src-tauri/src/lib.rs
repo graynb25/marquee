@@ -5,6 +5,7 @@ mod commands;
 mod db;
 mod domain;
 mod error;
+mod jellyfin;
 mod player;
 mod security;
 mod state;
@@ -72,6 +73,11 @@ pub fn run() {
             commands::library::history_list,
             commands::library::history_clear,
             commands::calendar::calendar,
+            commands::media::media_server_add,
+            commands::media::media_server_test,
+            commands::media::media_server_remove,
+            commands::media::media_server_list,
+            commands::media::media_server_browse,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Marquee");
