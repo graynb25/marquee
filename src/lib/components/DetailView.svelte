@@ -1,10 +1,12 @@
 <script lang="ts">
   import {
-    breakingBadEpisodes,
-    providerById,
-    titleById,
-    titles,
-  } from "../data/demo";
+    describeApiError,
+    seasonDetail,
+    toCatalogueProvider,
+    type ApiEpisode,
+    type CatalogueDetail,
+  } from "../api";
+  import { providerById } from "../data/demo";
   import { backdropUrl, detailPosterUrl, posterUrl, thumbUrl } from "../data/tmdb";
   import {
     formatCount,
@@ -17,53 +19,108 @@
     pluralize,
   } from "../format";
   import { app } from "../state/app.svelte";
-  import type { Availability, Episode, ProviderId, Title } from "../types";
+  import type { AvailabilityType, Episode, Provider, ProviderId } from "../types";
   import Artwork from "./Artwork.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
 
   let {
-    title,
+    detail,
   }: {
-    title: Title;
+    detail: CatalogueDetail;
   } = $props();
 
-  const seriesEpisodes = $derived(
-    title.id === "breaking-bad" ? breakingBadEpisodes : [],
-  );
+  interface WatchItem {
+    provider: Provider;
+    type: AvailabilityType;
+  }
+
   const isSeries = $derived(
-    title.seasonCount !== undefined && title.episodeCount !== undefined,
+    detail.kind !== "film" &&
+      (detail.seasonCount !== undefined || detail.seasons.length > 0),
   );
-  const seasonCount = $derived(title.seasonCount ?? 1);
-  let selectedSeason = $state(5);
+  const seasonNumbers = $derived.by(() => {
+    const numbered = detail.seasons
+      .filter((season) => season.seasonNumber > 0)
+      .map((season) => season.seasonNumber);
+    if (numbered.length > 0) return numbered;
+    const count = detail.seasonCount ?? 1;
+    return Array.from({ length: count }, (_, index) => index + 1);
+  });
+  const seasonCount = $derived(seasonNumbers.length);
+  let selectedSeason = $state(0);
+
+  let episodes = $state<Episode[]>([]);
+  let episodeStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let episodeError = $state("");
+  let loadedSeason = $state<number | null>(null);
+  let failedSeason = $state<number | null>(null);
+  let episodeSeq = 0;
 
   $effect(() => {
-    title.id;
-    selectedSeason = title.seasonCount ?? 1;
+    const next =
+      detail.nextUp?.season ??
+      seasonNumbers[seasonNumbers.length - 1] ??
+      1;
+    selectedSeason = next;
+  });
+
+  $effect(() => {
+    if (!isSeries) return;
+    const season = selectedSeason;
+    if (season <= 0) return;
+    if (loadedSeason === season || episodeStatus === "loading") return;
+    if (failedSeason === season) return;
+    void loadSeason(season);
   });
 
   const episodesForSeason = $derived(
-    seriesEpisodes.filter((episode) => episode.season === selectedSeason),
+    episodes.filter((episode) => episode.season === selectedSeason),
   );
-  const totalEpisodes = $derived(title.episodeCount ?? seriesEpisodes.length);
-  const watchedCount = $derived(app.watchedCount(title.id));
+  const totalEpisodes = $derived.by(() => {
+    if (detail.episodeCount !== undefined) return detail.episodeCount;
+    const counted = detail.seasons.reduce(
+      (total, season) => total + season.episodeCount,
+      0,
+    );
+    return counted > 0 ? counted : episodes.length;
+  });
+  const watchedCount = $derived(app.watchedCount(detail.id));
   const watchedPercent = $derived(
     positionPercent(watchedCount, totalEpisodes),
   );
-  const nextEpisode = $derived(
-    seriesEpisodes
-      .filter((episode) => episode.season === seasonCount)
-      .find(
-        (episode) =>
-          !app.isEpisodeWatched(title.id, episode.season, episode.number),
-      ),
-  );
+  const nextEpisode = $derived.by(() => {
+    if (!isSeries) return undefined;
+    if (detail.nextUp && detail.nextUp.season === selectedSeason) {
+      const highlighted = episodesForSeason.find(
+        (episode) => episode.number === detail.nextUp?.episode,
+      );
+      if (highlighted) return highlighted;
+    }
+    return episodesForSeason.find(
+      (episode) =>
+        !app.isEpisodeWatched(detail.id, episode.season, episode.number),
+    );
+  });
   const seasonWatched = $derived(
-    app.markedSeasonWatched(title.id, selectedSeason, seriesEpisodes),
+    app.markedSeasonWatched(detail.id, selectedSeason, episodesForSeason),
   );
-  const filmProgress = $derived(app.getProgress(title.id));
-  const inList = $derived(app.isInMyList(title.id));
+  const filmProgress = $derived.by(() => {
+    if (isSeries) return undefined;
+    const local = app.getProgress(detail.id);
+    if (local) return local;
+    const summary = detail.progress ?? detail.library?.progress;
+    if (summary && summary.durationSec > 0) {
+      return {
+        positionMin: Math.round(summary.positionSec / 60),
+        totalMin: Math.round(summary.durationSec / 60),
+      };
+    }
+    return undefined;
+  });
+  const inList = $derived(app.isInMyList(detail.id));
 
   const primaryLabel = $derived.by(() => {
     if (nextEpisode) {
@@ -72,45 +129,119 @@
     return "Where to watch";
   });
 
+  const watchItems = $derived.by((): WatchItem[] => {
+    const items: WatchItem[] = [];
+    const seen = new Set<string>();
+    for (const offer of detail.offers) {
+      const provider = toCatalogueProvider(offer.provider);
+      if (!provider) continue;
+      const type: AvailabilityType =
+        offer.monetization === "rent"
+          ? "rent"
+          : offer.monetization === "buy"
+            ? "buy"
+            : "stream";
+      const key = `${provider.id}:${type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ provider, type });
+    }
+    if (items.length === 0) {
+      for (const item of detail.availability) {
+        const provider = providerById(item.providerId);
+        const key = `${provider.id}:${item.type}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ provider, type: item.type });
+      }
+    }
+    return items;
+  });
+
   const bestProviderId = $derived.by((): ProviderId | undefined => {
-    const subscribedStream = title.availability.find(
+    const subscribedStream = watchItems.find(
       (item) =>
-        item.type === "stream" && app.sourceState(item.providerId) !== "none",
+        item.type === "stream" && app.sourceState(item.provider.id) !== "none",
     );
     return (
-      subscribedStream?.providerId ??
-      title.availability.find((item) => item.type === "stream")?.providerId ??
-      title.availability[0]?.providerId
+      subscribedStream?.provider.id ??
+      watchItems.find((item) => item.type === "stream")?.provider.id ??
+      watchItems[0]?.provider.id
     );
   });
 
-  const moreMap: Record<string, string[]> = {
-    "breaking-bad": ["the-shawshank-redemption", "fight-club", "the-matrix"],
-    "dune-part-two": ["blade-runner-2049", "interstellar", "the-dark-knight"],
-    "dune-2021": ["dune-part-two", "blade-runner-2049", "interstellar"],
-    severance: ["andor", "the-bear", "arcane"],
-    andor: ["severance", "the-matrix", "the-bear"],
-    "the-bear": ["severance", "andor", "fight-club"],
-    arcane: ["spirited-away", "frieren", "the-matrix"],
-  };
+  const moreTitles = $derived(detail.recommendations);
+  const creators = $derived(
+    detail.creators.length > 0
+      ? detail.creators
+      : detail.credits
+          .filter((credit) => {
+            const role = credit.role.toLowerCase();
+            return role.includes("creator") || role.includes("director");
+          })
+          .map((credit) => credit.name),
+  );
+  const cast = $derived(
+    detail.cast.length > 0
+      ? detail.cast
+      : detail.credits
+          .filter((credit) => credit.role === "Actor")
+          .map((credit) => credit.name),
+  );
+  const externalLabel = $derived(
+    detail.externalIds
+      .filter((external) => external.primary || external.source === "imdb")
+      .map((external) => `${external.source.toUpperCase()} ${external.id}`)
+      .join(" · "),
+  );
+  const trailer = $derived(
+    detail.videos.find(
+      (video) =>
+        video.site === "YouTube" &&
+        video.official &&
+        (video.type === "Trailer" || video.type === "Teaser"),
+    ) ?? detail.videos.find((video) => video.site === "YouTube"),
+  );
 
-  const moreTitles = $derived.by(() => {
-    const mapped = moreMap[title.id];
-    if (mapped) {
-      return mapped.flatMap((id) => {
-        const item = titleById(id);
-        return item ? [item] : [];
+  async function loadSeason(season: number): Promise<void> {
+    const current = ++episodeSeq;
+    episodeStatus = "loading";
+    episodeError = "";
+    episodes = [];
+    try {
+      const payload = await seasonDetail({
+        titleId: detail.id,
+        season,
       });
+      if (current !== episodeSeq) return;
+      const mapped: Episode[] = payload.episodes.map((episode: ApiEpisode) => ({
+        id: episode.id,
+        titleId: episode.titleId,
+        season: episode.season,
+        number: episode.number,
+        title: episode.name,
+        airDate: episode.airDate ?? undefined,
+        runtimeMin: episode.runtimeMin ?? undefined,
+        stillPath: episode.stillPath ?? undefined,
+        watched: episode.watched,
+      }));
+      episodes = mapped;
+      loadedSeason = season;
+      failedSeason = null;
+      episodeStatus = "ready";
+      app.syncEpisodeWatchState(detail.id, season, mapped);
+    } catch (error) {
+      if (current !== episodeSeq) return;
+      episodeError = describeApiError(error);
+      failedSeason = season;
+      episodeStatus = "error";
     }
-    return titles
-      .filter((item) => item.id !== title.id)
-      .sort((a, b) => {
-        const sharedA = a.genres.filter((genre) => title.genres.includes(genre)).length;
-        const sharedB = b.genres.filter((genre) => title.genres.includes(genre)).length;
-        return sharedB - sharedA || b.score - a.score;
-      })
-      .slice(0, 3);
-  });
+  }
+
+  function retrySeason(): void {
+    failedSeason = null;
+    void loadSeason(selectedSeason);
+  }
 
   function scrollToSection(id: string): void {
     const target = document.getElementById(id);
@@ -122,11 +253,11 @@
     });
   }
 
-  function availabilityLabel(item: Availability): string {
+  function availabilityLabel(item: WatchItem): string {
     if (item.type === "local") return "Local server";
     if (item.type === "rent") return "Rent";
     if (item.type === "buy") return "Buy";
-    return app.sourceState(item.providerId) === "subscribed"
+    return app.sourceState(item.provider.id) === "subscribed"
       ? "Stream · subscribed"
       : "Stream";
   }
@@ -139,20 +270,25 @@
   }
 
   function mediaMeta(): string {
-    if (title.kind !== "film" && title.seasonCount !== undefined) {
+    if (isSeries) {
       return `${seasonCount} ${pluralize(seasonCount, "season", "seasons")} · ${totalEpisodes} episodes`;
     }
-    return title.runtimeMin ? formatRuntime(title.runtimeMin) : "Runtime TBA";
+    return detail.runtimeMin ? formatRuntime(detail.runtimeMin) : "Runtime TBA";
+  }
+
+  function episodeStill(episode: Episode): string {
+    if (episode.stillPath) return thumbUrl(episode.stillPath);
+    return detail.backdropPath ? thumbUrl(detail.backdropPath) : "";
   }
 </script>
 
 <article class="detail-page">
   <div class="banner">
     <Artwork
-      src={title.backdropPath ? backdropUrl(title.backdropPath) : ""}
+      src={detail.backdropPath ? backdropUrl(detail.backdropPath) : ""}
       alt=""
-      title={title.title}
-      accent={title.accent}
+      title={detail.title}
+      accent={detail.accent}
       loading="eager"
       objectPosition="center 32%"
       showFallbackTitle={false}
@@ -164,28 +300,36 @@
     <header class="top">
       <div class="poster">
         <Artwork
-          src={detailPosterUrl(title.posterPath)}
-          alt={`${title.title} poster`}
-          title={title.title}
-          accent={title.accent}
+          src={detailPosterUrl(detail.posterPath)}
+          alt={`${detail.title} poster`}
+          title={detail.title}
+          accent={detail.accent}
           loading="eager"
         />
       </div>
 
       <div class="title-block">
         <p class="eyebrow">
-          {title.network} · {formatYearRange(title.year, title.endYear)} · {title.genres.join(" · ")}
+          {detail.network || "Independent"} · {formatYearRange(detail.year, detail.endYear)} · {detail.genres.join(" · ")}
         </p>
-        <h1>{title.title}</h1>
+        <h1>{detail.title}</h1>
+        {#if detail.tagline}
+          <p class="tagline">{detail.tagline}</p>
+        {/if}
         <div class="meta">
-          <span class="num">TMDB {title.score.toFixed(1)}</span>
+          <span class="num">TMDB {detail.score.toFixed(1)}</span>
           <span class="sep" aria-hidden="true">·</span>
           <span class="num">{mediaMeta()}</span>
-          <span class="pill">{title.certification}</span>
-          {#if isSeries && title.avgEpisodeMin}
-            <span class="num">{formatRuntime(title.avgEpisodeMin)} / ep</span>
+          {#if detail.certification}
+            <span class="pill">{detail.certification}</span>
+          {/if}
+          {#if isSeries && detail.avgEpisodeMin}
+            <span class="num">{formatRuntime(detail.avgEpisodeMin)} / ep</span>
           {:else}
-            <span class="kind">{kindLabel(title.kind)}</span>
+            <span class="kind">{kindLabel(detail.kind)}</span>
+          {/if}
+          {#if detail.stale}
+            <span class="stale">Stale cache</span>
           {/if}
         </div>
 
@@ -201,9 +345,9 @@
           <button
             class="button-glass detail-list"
             aria-pressed={inList}
-            aria-label={inList ? `Remove ${title.title} from My List` : `Add ${title.title} to My List`}
+            aria-label={inList ? `Remove ${detail.title} from My List` : `Add ${detail.title} to My List`}
             title={inList ? "In My List" : "Add to My List"}
-            onclick={() => app.toggleMyList(title)}
+            onclick={() => void app.toggleMyList(detail)}
           >
             <Icon name="bookmark" size={19} />
           </button>
@@ -215,24 +359,24 @@
       <div class="left">
         <section aria-labelledby="story-title">
           <h2 class="sec" id="story-title">Story</h2>
-          <p class="synopsis">{title.synopsis}</p>
+          <p class="synopsis">{detail.synopsis}</p>
           <div class="credits">
             <div>
               <b>{isSeries ? "Created by" : "Director"}</b>
-              <span>{title.creators.join(", ")}</span>
+              <span>{creators.join(", ") || "Not listed"}</span>
             </div>
             <div>
               <b>Starring</b>
-              <span>{title.cast.join(", ")}</span>
+              <span>{cast.join(", ") || "Not listed"}</span>
             </div>
             <div>
               <b>{isSeries ? "Network" : "Studio"}</b>
-              <span>{title.network}</span>
+              <span>{detail.network || "Not listed"}</span>
             </div>
           </div>
         </section>
 
-        {#if seriesEpisodes.length > 0}
+        {#if isSeries}
           <section class="progress-panel" aria-labelledby="progress-title">
             <div class="progress-head">
               <h2 id="progress-title">Your progress</h2>
@@ -255,17 +399,21 @@
                   Mark {formatEpisodeCode(nextEpisode.season, nextEpisode.number)} watched
                 </button>
               {/if}
-              <button
-                class="button-line"
-                onclick={() =>
-                  app.markSeason(title.id, selectedSeason, seriesEpisodes, !seasonWatched)}
-              >
-                {seasonWatched ? `Mark season ${selectedSeason} unwatched` : `Mark season ${selectedSeason} watched`}
-              </button>
+              {#if episodesForSeason.length > 0}
+                <button
+                  class="button-line"
+                  onclick={() =>
+                    app.markSeason(detail.id, selectedSeason, episodesForSeason, !seasonWatched)}
+                >
+                  {seasonWatched ? `Mark season ${selectedSeason} unwatched` : `Mark season ${selectedSeason} watched`}
+                </button>
+              {/if}
             </div>
             <p class="panel-note">
-              Watched state is manual in this demo. Jellyfin and Plex sync
-              arrives with the source clients.
+              {detail.demo
+                ? "Watched state is kept by this demo session."
+                : "Watched state is saved on this device."}
+              Jellyfin and Plex sync arrives with the source clients.
             </p>
           </section>
         {:else if filmProgress}
@@ -285,13 +433,13 @@
             </div>
             <div class="progress-actions">
               {#if filmProgress.positionMin < filmProgress.totalMin}
-                <button class="button-line" onclick={() => app.markFilmWatched(title)}>
+                <button class="button-line" onclick={() => app.markFilmWatched(detail)}>
                   <Icon name="check" size={14} />
                   Mark watched
                 </button>
                 <button
                   class="button-line"
-                  onclick={() => app.setProgress(title.id, 0, filmProgress.totalMin)}
+                  onclick={() => app.setProgress(detail.id, 0, filmProgress.totalMin)}
                 >
                   Clear progress
                 </button>
@@ -301,7 +449,7 @@
               {:else}
                 <button
                   class="button-line"
-                  onclick={() => app.setProgress(title.id, 0, filmProgress.totalMin)}
+                  onclick={() => app.setProgress(detail.id, 0, filmProgress.totalMin)}
                 >
                   Mark unwatched
                 </button>
@@ -313,34 +461,59 @@
         {#if isSeries}
           <section id="episodes" class="episodes" aria-labelledby="episodes-title">
             <h2 class="sec" id="episodes-title">Episodes</h2>
-            {#if seriesEpisodes.length > 0}
+            {#if episodeStatus === "loading"}
+              <p class="sec-sub" role="status">
+                Loading season {selectedSeason} episodes...
+              </p>
+            {:else if episodeStatus === "error"}
+              <p class="sec-sub">Season {selectedSeason} could not load.</p>
+            {:else if episodesForSeason.length > 0}
               <p class="sec-sub">
                 Season {selectedSeason} · {episodesForSeason.length} episodes ·
-                watched state is manual in this demo
+                {detail.demo ? "watched state is kept by this demo" : "watched state is saved locally"}
               </p>
-              <div class="seasons" role="group" aria-label="Season">
-                {#each Array.from({ length: seasonCount }, (_, index) => index + 1) as season}
-                  <button
-                    aria-pressed={selectedSeason === season}
-                    onclick={() => {
-                      selectedSeason = season;
-                    }}
-                  >
-                    S{season}
-                  </button>
-                {/each}
+            {:else}
+              <p class="sec-sub">Season {selectedSeason} episodes.</p>
+            {/if}
+
+            <div class="seasons" role="group" aria-label="Season">
+              {#each seasonNumbers as season (season)}
+                <button
+                  aria-pressed={selectedSeason === season}
+                  onclick={() => {
+                    selectedSeason = season;
+                  }}
+                >
+                  S{season}
+                </button>
+              {/each}
+            </div>
+
+            {#if episodeStatus === "error"}
+              <DataNotice
+                title="Episodes could not load"
+                body={episodeError}
+                actionLabel="Try again"
+                onAction={retrySeason}
+              />
+            {:else if episodeStatus === "loading"}
+              <div class="episode-loading" role="status">
+                <span class="episode-skeleton"></span>
+                <span class="episode-skeleton"></span>
+                <span class="episode-skeleton"></span>
               </div>
+            {:else if episodesForSeason.length > 0}
               <div class="episode-list">
                 {#each episodesForSeason as episode (episode.number)}
-                  {@const watched = app.isEpisodeWatched(title.id, episode.season, episode.number)}
+                  {@const watched = app.isEpisodeWatched(detail.id, episode.season, episode.number)}
                   {@const isNext = isNextEpisode(episode)}
                   <div class="episode" class:next={isNext}>
                     <span class="still">
                       <Artwork
-                        src={title.backdropPath ? thumbUrl(title.backdropPath) : ""}
+                        src={episodeStill(episode)}
                         alt=""
                         title={episode.title}
-                        accent={title.accent}
+                        accent={detail.accent}
                         objectPosition="center 42%"
                       />
                       <span class="ep-code num">
@@ -381,15 +554,14 @@
                 {/each}
               </div>
             {:else}
-              <p class="sec-sub">Season and episode metadata for this title.</p>
               <div class="episode-empty">
                 <span class="empty-icon"><Icon name="info" size={20} /></span>
                 <div>
-                  <h3>Episode list is not indexed in this demo</h3>
+                  <h3>No episodes for this season</h3>
                   <p>
-                    Breaking Bad is the full series example. The layout supports
-                    season tabs, watched state and manual marking for any series
-                    once the catalogue index arrives.
+                    {detail.demo
+                      ? "This demo title has no episode index. Breaking Bad is the full series example."
+                      : "TMDB has no episode list for this season yet."}
                   </p>
                 </div>
               </div>
@@ -402,13 +574,12 @@
           <p class="sec-sub">
             Availability by JustWatch · types only, no prices or quality tags
           </p>
-          {#if title.availability.length > 0}
+          {#if watchItems.length > 0}
             <div class="watch-row">
-              {#each title.availability as item}
-                {@const provider = providerById(item.providerId)}
-                <div class="watch-tile" class:best={item.providerId === bestProviderId}>
+              {#each watchItems as item (item.provider.id + item.type)}
+                <div class="watch-tile" class:best={item.provider.id === bestProviderId}>
                   <span class="watch-box">
-                    <ProviderMark provider={provider} height={24} />
+                    <ProviderMark provider={item.provider} height={24} />
                   </span>
                   <span class="watch-label">
                     <b>{availabilityLabel(item).split(" · ")[0]}</b>
@@ -423,8 +594,8 @@
             <div class="episode-empty">
               <span class="empty-icon"><Icon name="info" size={20} /></span>
               <div>
-                <h3>No availability in this demo region</h3>
-                <p>Switch region in Settings when the TMDB client is wired.</p>
+                <h3>No availability in this region</h3>
+                <p>Switch region in Settings to check another country.</p>
               </div>
             </div>
           {/if}
@@ -434,45 +605,55 @@
       <aside class="right" aria-label="Title facts">
         <section class="fact-panel">
           <h2>Details</h2>
-          <div class="fact"><span>Status</span><span>{title.status}</span></div>
+          <div class="fact"><span>Status</span><span>{detail.status || "Unknown"}</span></div>
           <div class="fact">
             <span>{isSeries ? "Seasons" : "Runtime"}</span>
             <span class="num">
               {#if isSeries}
                 {seasonCount} · {totalEpisodes} episodes
               {:else}
-                {title.runtimeMin ? formatRuntime(title.runtimeMin) : "TBA"}
+                {detail.runtimeMin ? formatRuntime(detail.runtimeMin) : "TBA"}
               {/if}
             </span>
           </div>
-          <div class="fact"><span>Genres</span><span>{title.genres.join(" · ")}</span></div>
+          <div class="fact"><span>Genres</span><span>{detail.genres.join(" · ") || "Not listed"}</span></div>
           <div class="fact">
             <span>TMDB</span>
-            <span class="num">{title.score.toFixed(1)} · {formatCount(title.votes)} votes</span>
+            <span class="num">{detail.score.toFixed(1)} · {formatCount(detail.votes)} votes</span>
           </div>
+          {#if externalLabel}
+            <div class="fact"><span>External ids</span><span>{externalLabel}</span></div>
+          {/if}
+          {#if trailer}
+            <div class="fact"><span>Trailer</span><span>{trailer.name}</span></div>
+          {/if}
           <div class="fact">
             <span>Tracking</span>
-            <span>{inList ? "My List" : "Not in My List"}{#if seriesEpisodes.length > 0} · {watchedCount}/{totalEpisodes}{/if}</span>
+            <span>{inList ? "My List" : "Not in My List"}{#if isSeries} · {watchedCount}/{totalEpisodes}{/if}</span>
           </div>
         </section>
 
         <section class="fact-panel">
           <h2>More like this</h2>
-          <div class="more-row">
-            {#each moreTitles as item (item.id)}
-              <a class="more-card" href={`#/detail/${item.id}`}>
-                <span class="more-art">
-                  <Artwork
-                    src={posterUrl(item.posterPath)}
-                    alt={`${item.title} poster`}
-                    title={item.title}
-                    accent={item.accent}
-                  />
-                </span>
-                <span class="more-name">{item.title}</span>
-              </a>
-            {/each}
-          </div>
+          {#if moreTitles.length > 0}
+            <div class="more-row">
+              {#each moreTitles as item (item.id)}
+                <a class="more-card" href={`#/detail/${encodeURIComponent(item.id)}`}>
+                  <span class="more-art">
+                    <Artwork
+                      src={posterUrl(item.posterPath)}
+                      alt={`${item.title} poster`}
+                      title={item.title}
+                      accent={item.accent}
+                    />
+                  </span>
+                  <span class="more-name">{item.title}</span>
+                </a>
+              {/each}
+            </div>
+          {:else}
+            <p class="more-empty">No recommendations yet.</p>
+          {/if}
         </section>
       </aside>
     </div>
@@ -546,6 +727,14 @@
     text-wrap: balance;
   }
 
+  .tagline {
+    max-width: 620px;
+    margin-bottom: 8px;
+    color: var(--ink-2);
+    font-size: 15px;
+    font-style: italic;
+  }
+
   .meta {
     display: flex;
     flex-wrap: wrap;
@@ -569,6 +758,16 @@
 
   .kind {
     color: var(--muted);
+  }
+
+  .stale {
+    padding: 2px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
   }
 
   .actions {
@@ -884,6 +1083,21 @@
     line-height: 1.55;
   }
 
+  .episode-loading {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .episode-skeleton {
+    display: block;
+    height: 64px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+  }
+
   .watch-row {
     display: flex;
     flex-wrap: wrap;
@@ -1002,6 +1216,11 @@
     font-size: 13px;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .more-empty {
+    color: var(--muted);
+    font-size: 13px;
   }
 
   @media (max-width: 1240px) {
