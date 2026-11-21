@@ -3,9 +3,28 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.70.0` is the 70th commit. It contains the three Plex browsing commits below
-plus this release commit. The 0.66.0 section records the image cache, 0.62.0 the
-sideload flow, and 0.55.0 the 54 commits before the first release.
+`0.72.0` is the 72nd commit. It contains the My List fix below plus this release
+commit. The 0.70.0 section records Plex browsing, 0.66.0 the image cache, 0.62.0
+the sideload flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.72.0 - 2026-11-21
+
+### Fixed
+
+- The sidebar My List count no longer shows the six demo titles when the app is
+  in live mode. The count stays at zero until bootstrap and the live library
+  state are ready, then reflects the SQLite library.
+- The live library now loads at startup instead of waiting for the My List page,
+  so the sidebar count and My List pills are consistent from the first paint.
+- Switching between demo and live modes now clears the right bookmarks, keeps
+  demo mode's six sample titles, and ignores stale in-flight library responses.
+- Demo mode still shows its six sample titles.
+
+### Commit trail
+
+- `cbafe01` fix: keep My List count aligned with live library
+
+The release commit adds this section and the version and README changes.
 
 ## 0.70.0 - 2026-11-21
 

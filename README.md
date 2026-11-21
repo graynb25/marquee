@@ -4,7 +4,7 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Current build: **0.70.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+Current build: **0.72.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Screens
 
