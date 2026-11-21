@@ -397,6 +397,12 @@ export interface CatalogueHistoryEntry extends Omit<ApiHistoryEntry, "title"> {
 
 const DEMO_NOW = Math.floor(Date.now() / 1000);
 
+let demoCatalogueOverride = false;
+
+export function setDemoCatalogueOverride(value: boolean): void {
+  demoCatalogueOverride = value;
+}
+
 const PROVIDER_IDS: readonly ProviderId[] = [
   "netflix",
   "prime-video",
@@ -536,6 +542,28 @@ export async function tmdbClearKey(): Promise<TmdbKeyResult> {
   return call<TmdbKeyResult>("tmdb_clear_key", {});
 }
 
+export function describeApiError(error: unknown): string {
+  if (error instanceof ApiCallError) {
+    const retry =
+      error.retryAfterSec !== undefined
+        ? ` Try again in ${error.retryAfterSec} seconds.`
+        : "";
+    return `${error.message}${retry}`;
+  }
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return "The request could not finish. Try again.";
+}
+
+export function apiErrorCode(error: unknown): ApiErrorCode | null {
+  return error instanceof ApiCallError ? error.code : null;
+}
+
+export function isOfflineError(error: unknown): boolean {
+  return apiErrorCode(error) === "NETWORK_OFFLINE";
+}
+
 export function toCatalogueTitle(title: ApiTitleSummary): CatalogueTitle {
   const providers = title.providers.filter(isProviderId);
   const availability = title.availability.filter(isKnownAvailability);
@@ -610,7 +638,7 @@ async function call<T>(command: string, args: Record<string, unknown>): Promise<
 }
 
 async function withDemo<T>(runner: () => Promise<T>, fallback: () => T): Promise<T> {
-  if (!isTauri()) return fallback();
+  if (demoCatalogueOverride || !isTauri()) return fallback();
   try {
     return await runner();
   } catch (error) {

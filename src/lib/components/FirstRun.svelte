@@ -28,7 +28,7 @@
       </button>
       <button class="button-line" onclick={useDemo}>Use the demo catalogue</button>
     </div>
-    <p class="demo-note">Demo build. Sources stay in memory for this session.</p>
+    <p class="demo-note">Sources are saved on this device. The demo catalogue needs no TMDB key.</p>
   </div>
 
   <div class="steps">
@@ -54,8 +54,8 @@
       <span class="step-icon"><Icon name="key" size={20} /></span>
       <h2>Metadata</h2>
       <p>
-        TMDB fills in artwork, scores and availability. The metadata client
-        lands next, with your own key.
+        TMDB fills in artwork, scores and availability. Add your own key in
+        Settings, or keep browsing the demo catalogue.
       </p>
       <span class="step-state">KEY</span>
     </article>

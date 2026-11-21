@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import {
+    describeApiError,
+    tmdbClearKey,
+    tmdbSetKey,
+    tmdbTestKey,
+  } from "../api";
   import { providers } from "../data/demo";
-  import { getAppInfo, type AppInfo } from "../ipc";
+  import { getAppInfo, isTauri, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
@@ -9,12 +15,18 @@
   import ProviderMark from "./ProviderMark.svelte";
 
   let appInfo = $state<AppInfo | null>(null);
+  let keyInput = $state("");
   let keyMessage = $state("");
+  let keyTone = $state<"info" | "success" | "error">("info");
+  let keyBusy = $state<"save" | "test" | "clear" | null>(null);
 
   const streaming = $derived(providers.filter((provider) => !provider.local));
   const local = $derived(providers.filter((provider) => provider.local));
+  const desktop = $derived(isTauri());
+  const live = $derived(!app.demo);
 
   onMount(() => {
+    void app.initRuntime();
     void getAppInfo()
       .then((info) => {
         appInfo = info;
@@ -24,26 +36,80 @@
       });
   });
 
-  function saveKey(): void {
-    if (!app.tmdbKey.trim()) {
-      keyMessage = "Enter a key first. This demo does not validate it.";
-      return;
-    }
-    keyMessage = "Key held for this session only. TMDB validation arrives with the client.";
+  function keyKindLabel(kind: string): string {
+    if (kind === "api_key") return "v3 API key";
+    if (kind === "read_token") return "v4 read token";
+    return "none";
   }
 
-  function clearKey(): void {
-    app.tmdbKey = "";
-    keyMessage = "Key cleared. Nothing was persisted.";
+  async function saveKey(): Promise<void> {
+    const candidate = keyInput.trim();
+    if (candidate.length === 0) {
+      keyMessage = "Enter a TMDB key first.";
+      keyTone = "error";
+      return;
+    }
+    keyBusy = "save";
+    keyMessage = "";
+    try {
+      const result = await tmdbSetKey(candidate);
+      keyInput = "";
+      app.applyKeyResult(result);
+      keyMessage = result.demoMode
+        ? "The key was saved, but TMDB is not usable yet. Check the key and try Test."
+        : "Key saved. Live data is now on.";
+      keyTone = result.demoMode ? "error" : "success";
+    } catch (error) {
+      keyMessage = describeApiError(error);
+      keyTone = "error";
+    } finally {
+      keyBusy = null;
+    }
+  }
+
+  async function testKey(): Promise<void> {
+    const candidate = keyInput.trim();
+    keyBusy = "test";
+    keyMessage = "";
+    try {
+      const result = await tmdbTestKey(candidate.length > 0 ? candidate : undefined);
+      keyMessage = result.ok
+        ? `TMDB accepted the ${keyKindLabel(result.keyKind)}.`
+        : result.message;
+      keyTone = result.ok ? "success" : "error";
+    } catch (error) {
+      keyMessage = describeApiError(error);
+      keyTone = "error";
+    } finally {
+      keyBusy = null;
+    }
+  }
+
+  async function clearKey(): Promise<void> {
+    keyBusy = "clear";
+    keyMessage = "";
+    try {
+      const result = await tmdbClearKey();
+      keyInput = "";
+      app.applyKeyResult(result);
+      keyMessage = "Key cleared. Using the demo catalogue.";
+      keyTone = "info";
+    } catch (error) {
+      keyMessage = describeApiError(error);
+      keyTone = "error";
+    } finally {
+      keyBusy = null;
+    }
   }
 
   function resetDemo(): void {
     app.resetDemo();
     keyMessage = "";
+    keyTone = "info";
   }
 
-  function previewFirstRun(): void {
-    app.clearSources();
+  async function previewFirstRun(): Promise<void> {
+    await app.previewFirstRun();
     router.navigate("/home");
   }
 </script>
@@ -53,10 +119,15 @@
     <div>
       <div class="eyebrow-row">
         <p class="eyebrow">App</p>
-        <span class="demo-chip"><Icon name="info" size={13} /> Demo catalogue</span>
+        <span class="demo-chip" class:live>
+          <Icon name="info" size={13} />
+          {app.demo ? "Demo catalogue" : "Live data"}
+        </span>
       </div>
       <h1 class="page-title">Settings</h1>
-      <p class="subtitle">Sources, region, metadata and the shape of this demo build.</p>
+      <p class="subtitle">
+        Sources, region, metadata and the shape of this build.
+      </p>
     </div>
   </header>
 
@@ -103,23 +174,31 @@
         <div class="panel-head">
           <div>
             <h2 id="region-title">Region</h2>
-            <p>Where availability is checked when the TMDB client lands.</p>
+            <p>Where availability is checked for offers and Home.</p>
           </div>
         </div>
         <label class="field">
           <span class="field-icon"><Icon name="globe" size={17} /></span>
           <span class="field-label">Availability region</span>
-          <select bind:value={app.region}>
+          <select
+            value={app.region}
+            onchange={(event) => {
+              const target = event.currentTarget;
+              if (target instanceof HTMLSelectElement) {
+                void app.setRegion(target.value);
+              }
+            }}
+          >
             <option value="US">United States</option>
-            <option value="UK">United Kingdom</option>
+            <option value="GB">United Kingdom</option>
             <option value="CA">Canada</option>
             <option value="AU">Australia</option>
             <option value="DE">Germany</option>
           </select>
         </label>
         <p class="panel-note">
-          Region is kept in memory for this session. The demo availability does
-          not change with it yet.
+          Region is saved on this device. Home refreshes the catalogue after a
+          change.
         </p>
       </section>
 
@@ -178,7 +257,8 @@
             </div>
           {/each}
           <p class="panel-note">
-            Demo connection only. No Jellyfin or Plex server is contacted.
+            The toggle is saved on this device. No Jellyfin or Plex server is
+            contacted in this slice.
           </p>
         </div>
       </section>
@@ -189,6 +269,11 @@
             <h2 id="metadata-title">Metadata</h2>
             <p>TMDB supplies artwork, scores and availability.</p>
           </div>
+          <span class="key-status">
+            {app.keyPresent
+              ? `Key present · ${keyKindLabel(app.keyKind)}`
+              : "No key stored"}
+          </span>
         </div>
         <label class="field key-field" for="tmdb-key">
           <span class="field-icon"><Icon name="key" size={17} /></span>
@@ -196,45 +281,94 @@
           <input
             id="tmdb-key"
             type="password"
-            placeholder="Paste your TMDB API key"
+            placeholder={app.keyPresent ? "Enter a new key to replace it" : "Paste your TMDB API key"}
             autocomplete="off"
             spellcheck="false"
-            bind:value={app.tmdbKey}
+            bind:value={keyInput}
+            disabled={keyBusy !== null}
           />
         </label>
         <div class="key-actions">
-          <button class="button-line" onclick={saveKey}>Save for session</button>
-          <button class="text-button" onclick={clearKey}>Clear</button>
+          <button
+            class="button-line"
+            onclick={() => void saveKey()}
+            disabled={keyBusy !== null}
+          >
+            {keyBusy === "save" ? "Saving..." : "Save key"}
+          </button>
+          <button
+            class="text-button"
+            onclick={() => void testKey()}
+            disabled={keyBusy !== null}
+          >
+            {keyBusy === "test" ? "Testing..." : "Test"}
+          </button>
+          <button
+            class="text-button"
+            onclick={() => void clearKey()}
+            disabled={keyBusy !== null || !app.keyPresent}
+          >
+            {keyBusy === "clear" ? "Clearing..." : "Clear"}
+          </button>
         </div>
         {#if keyMessage}
-          <p class="key-message" role="status">{keyMessage}</p>
+          <p class="key-message" class:error={keyTone === "error"} class:success={keyTone === "success"} role="status">
+            {keyMessage}
+          </p>
         {/if}
         <p class="panel-note">
-          The key is not persisted. This build never sends it anywhere, and the
-          real TMDB client is not wired yet.
+          {desktop
+            ? "The key is stored in Windows Credential Manager. It is never written to the database, the page store or logs."
+            : "Keys are stored by the desktop app. This browser preview reports a clear validation error and keeps using the demo catalogue."}
         </p>
       </section>
 
-      <section class="panel" aria-labelledby="demo-title">
+      <section class="panel" aria-labelledby="setup-title">
         <div class="panel-head">
           <div>
-            <h2 id="demo-title">Demo controls</h2>
-            <p>Reset the catalogue state or preview the first run.</p>
+            <h2 id="setup-title">Setup and demo</h2>
+            <p>Onboarding state, the demo catalogue and the first-run preview.</p>
           </div>
         </div>
+        <div class="source-row">
+          <span class="source-name">Onboarding complete</span>
+          <span class="source-state" class:on={app.onboardingComplete}>
+            {app.onboardingComplete ? "DONE" : "OPEN"}
+          </span>
+          <button
+            class="switch"
+            role="switch"
+            aria-checked={app.onboardingComplete}
+            aria-label="Mark onboarding complete"
+            onclick={() => void app.setOnboardingComplete(!app.onboardingComplete)}
+          >
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
         <div class="demo-actions">
+          {#if app.liveData}
+            <button class="button-line" onclick={() => app.useDemoCatalogue()}>
+              <Icon name="layers" size={15} />
+              Use demo catalogue
+            </button>
+          {:else if app.keyPresent}
+            <button class="button-line" onclick={() => app.useLiveCatalogue()}>
+              <Icon name="refresh" size={15} />
+              Use live TMDB data
+            </button>
+          {/if}
           <button class="button-line" onclick={resetDemo}>
             <Icon name="refresh" size={15} />
             Reset demo data
           </button>
-          <button class="button-line" onclick={previewFirstRun}>
+          <button class="button-line" onclick={() => void previewFirstRun()}>
             <Icon name="layers" size={15} />
             Preview first run
           </button>
         </div>
         <p class="panel-note">
           Preview first run clears subscriptions and local servers, then opens
-          the zero-sources Home. Reset brings the demo catalogue back.
+          the zero-sources Home. Reset brings the demo catalogue state back.
         </p>
       </section>
     </div>
@@ -247,13 +381,13 @@
             <p>A local-first cinema shelf for Windows.</p>
           </div>
         </div>
-        <div class="fact"><span>Version</span><span class="num">{appInfo?.version ?? "0.1.0"}</span></div>
+        <div class="fact"><span>Version</span><span class="num">{app.appVersion || appInfo?.version || "0.1.0"}</span></div>
         <div class="fact"><span>Shell</span><span>{appInfo?.platform ?? "browser preview"}</span></div>
-        <div class="fact"><span>Build</span><span>Demo catalogue</span></div>
+        <div class="fact"><span>Build</span><span>{app.demo ? "Demo catalogue" : "Live TMDB data"}</span></div>
         <div class="fact"><span>Stack</span><span>Tauri 2 · Rust · Svelte 5</span></div>
         <p class="panel-note about-note">
-          The extension host, player, TMDB client and Jellyfin / Plex clients
-          are intentionally not in this scaffold.
+          The extension host, player, Jellyfin and Plex clients and provider
+          deep links are intentionally not in this slice.
         </p>
       </section>
 
@@ -272,8 +406,9 @@
           </p>
         </div>
         <p class="panel-note">
-          Demo metadata lives in the frontend. No TMDB request is made in this
-          build, and no key ships with the repository.
+          {app.demo
+            ? "Demo metadata lives in the frontend. No TMDB request is made in demo mode."
+            : "TMDB requests run in the desktop process. The key stays in Windows Credential Manager."}
         </p>
       </section>
     </aside>
@@ -303,6 +438,11 @@
     color: var(--ink-2);
     font-size: 11px;
     font-weight: 600;
+  }
+
+  .demo-chip.live {
+    border-color: var(--ink-2);
+    color: var(--ink);
   }
 
   .subtitle {
@@ -362,10 +502,12 @@
     font-size: 13px;
   }
 
-  .state-summary {
+  .state-summary,
+  .key-status {
     flex: none;
     color: var(--muted);
     font-size: 13px;
+    text-align: right;
   }
 
   .panel-note {
@@ -504,13 +646,18 @@
     margin-top: 10px;
   }
 
+  .key-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
   .text-button {
     color: var(--muted);
     font-size: 13px;
     font-weight: 500;
   }
 
-  .text-button:hover {
+  .text-button:hover:not(:disabled) {
     color: var(--ink);
   }
 
@@ -518,6 +665,15 @@
     margin-top: 8px;
     color: var(--ink-2);
     font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .key-message.error {
+    color: #e7a08b;
+  }
+
+  .key-message.success {
+    color: #b7d6a8;
   }
 
   .source-group h3 {
@@ -619,6 +775,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
+    margin-top: 12px;
   }
 
   .fact {

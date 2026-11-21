@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { catalogue } from "./lib/data/catalogue.svelte";
   import { titleById } from "./lib/data/demo";
   import { router } from "./lib/router.svelte";
   import { app } from "./lib/state/app.svelte";
@@ -25,8 +26,10 @@
 
   const documentTitle = $derived.by(() => {
     if (route.name === "detail") {
-      const title = titleById(route.id);
-      return title ? `${title.title} · Marquee` : "Not found · Marquee";
+      const title =
+        titleById(route.id) ??
+        catalogue.titles.find((item) => item.id === route.id);
+      return title ? `${title.title} · Marquee` : "Title · Marquee";
     }
     const labels: Record<string, string> = {
       home: "Marquee",
@@ -76,6 +79,7 @@
   }
 
   onMount(() => {
+    void app.initRuntime();
     const stopRouter = router.start();
     window.addEventListener("keydown", onGlobalKeydown);
     return () => {

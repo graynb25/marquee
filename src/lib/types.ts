@@ -74,12 +74,15 @@ export interface ResumeSeed {
 }
 
 export interface Episode {
+  id?: string;
   titleId: string;
   season: number;
   number: number;
   title: string;
   airDate?: string;
   runtimeMin?: number;
+  stillPath?: string;
+  watched?: boolean;
 }
 
 export interface UpNextSeed {
