@@ -113,6 +113,10 @@
     <path d="m12 3 9 5-9 5-9-5 9-5Z" />
     <path d="m3 13 9 5 9-5" />
     <path d="m3 17.5 9 5 9-5" />
+  {:else if name === "external"}
+    <path d="M14 4h6v6" />
+    <path d="M20 4 11 13" />
+    <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
   {:else if name === "refresh"}
     <path d="M20 11a8 8 0 0 0-14-4L3 10" />
     <path d="M3 5v5h5" />

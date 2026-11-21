@@ -28,4 +28,5 @@ export type IconName =
   | "key"
   | "server"
   | "layers"
+  | "external"
   | "refresh";

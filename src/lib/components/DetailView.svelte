@@ -2,11 +2,9 @@
   import {
     describeApiError,
     seasonDetail,
-    toCatalogueProvider,
     type ApiEpisode,
     type CatalogueDetail,
   } from "../api";
-  import { providerById } from "../data/demo";
   import { backdropUrl, detailPosterUrl, posterUrl, thumbUrl } from "../data/tmdb";
   import {
     formatCount,
@@ -18,8 +16,17 @@
     positionPercent,
     pluralize,
   } from "../format";
+  import {
+    firstActionableTile,
+    groupWatchOffers,
+    providerDisplayName,
+    resolveProviderTarget,
+    watchTileLabel,
+    type WatchTile,
+  } from "../offers";
   import { app } from "../state/app.svelte";
-  import type { AvailabilityType, Episode, Provider, ProviderId } from "../types";
+  import { openOfferTarget } from "../state/offer-actions";
+  import type { Episode } from "../types";
   import Artwork from "./Artwork.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -31,11 +38,6 @@
   }: {
     detail: CatalogueDetail;
   } = $props();
-
-  interface WatchItem {
-    provider: Provider;
-    type: AvailabilityType;
-  }
 
   const isSeries = $derived(
     detail.kind !== "film" &&
@@ -122,53 +124,54 @@
   });
   const inList = $derived(app.isInMyList(detail.id));
 
-  const primaryLabel = $derived.by(() => {
-    if (nextEpisode) {
-      return `Next · ${formatEpisodeCode(nextEpisode.season, nextEpisode.number)} ${nextEpisode.title}`;
-    }
-    return "Where to watch";
+  const watchGroups = $derived(groupWatchOffers(detail, app.region));
+  const primaryTile = $derived(
+    firstActionableTile(watchGroups, app.subscribed),
+  );
+  const bestTileId = $derived(primaryTile?.id);
+  const primaryTarget = $derived.by(() => {
+    if (!primaryTile) return null;
+    return resolveProviderTarget(
+      primaryTile.provider.id,
+      detail.title,
+      app.region,
+      primaryTile.offer?.deepLink,
+    );
   });
-
-  const watchItems = $derived.by((): WatchItem[] => {
-    const items: WatchItem[] = [];
-    const seen = new Set<string>();
-    for (const offer of detail.offers) {
-      const provider = toCatalogueProvider(offer.provider);
-      if (!provider) continue;
-      const type: AvailabilityType =
-        offer.monetization === "rent"
-          ? "rent"
-          : offer.monetization === "buy"
-            ? "buy"
-            : "stream";
-      const key = `${provider.id}:${type}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      items.push({ provider, type });
-    }
-    if (items.length === 0) {
-      for (const item of detail.availability) {
-        const provider = providerById(item.providerId);
-        const key = `${provider.id}:${item.type}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        items.push({ provider, type: item.type });
+  const remainingLabel = $derived.by(() => {
+    if (isSeries) {
+      const summary = detail.progress ?? detail.library?.progress;
+      if (
+        summary &&
+        summary.positionSec > 0 &&
+        summary.durationSec > summary.positionSec
+      ) {
+        return formatRemaining(
+          Math.round((summary.durationSec - summary.positionSec) / 60),
+        );
       }
+      return undefined;
     }
-    return items;
+    if (filmProgress) {
+      const left = filmProgress.totalMin - filmProgress.positionMin;
+      return left > 0 ? formatRemaining(left) : undefined;
+    }
+    return undefined;
   });
-
-  const bestProviderId = $derived.by((): ProviderId | undefined => {
-    const subscribedStream = watchItems.find(
-      (item) =>
-        item.type === "stream" && app.sourceState(item.provider.id) !== "none",
-    );
-    return (
-      subscribedStream?.provider.id ??
-      watchItems.find((item) => item.type === "stream")?.provider.id ??
-      watchItems[0]?.provider.id
-    );
+  const primaryLabel = $derived.by(() => {
+    if (!primaryTarget) return "Where to watch";
+    if (remainingLabel) {
+      return primaryTarget.providerNamed
+        ? `Continue on ${providerDisplayName(primaryTarget.provider)} · ${remainingLabel}`
+        : `Where to watch · ${remainingLabel}`;
+    }
+    return primaryTarget.label;
   });
+  const primaryAria = $derived(
+    primaryTarget
+      ? `${detail.title}: ${primaryLabel}. Opens in your browser.`
+      : `Where to watch ${detail.title}`,
+  );
 
   const moreTitles = $derived(detail.recommendations);
   const creators = $derived(
@@ -253,13 +256,24 @@
     });
   }
 
-  function availabilityLabel(item: WatchItem): string {
-    if (item.type === "local") return "Local server";
-    if (item.type === "rent") return "Rent";
-    if (item.type === "buy") return "Buy";
-    return app.sourceState(item.provider.id) === "subscribed"
-      ? "Stream · subscribed"
-      : "Stream";
+  function activatePrimary(): void {
+    if (primaryTarget) {
+      void openOfferTarget(primaryTarget, detail.id);
+      return;
+    }
+    scrollToSection("where-to-watch");
+  }
+
+  function openTile(tile: WatchTile): void {
+    if (tile.target) {
+      void openOfferTarget(tile.target, detail.id);
+    }
+  }
+
+  function tileTitle(tile: WatchTile): string {
+    return tile.target
+      ? `${tile.target.label} (opens in your browser)`
+      : tile.disabledNote ?? "No browser link yet.";
   }
 
   function isNextEpisode(episode: Episode): boolean {
@@ -336,12 +350,26 @@
         <div class="actions">
           <button
             class="button-paper"
-            onclick={() => scrollToSection(nextEpisode ? "episodes" : "where-to-watch")}
-            title={nextEpisode ? "Jump to episodes" : "Jump to sources"}
+            onclick={activatePrimary}
+            title={primaryTarget
+              ? `${primaryLabel} (opens in your browser)`
+              : "Jump to availability"}
+            aria-label={primaryAria}
           >
-            <Icon name="play" size={17} />
+            <Icon name={primaryTarget ? "external" : "info"} size={17} />
             <span>{primaryLabel}</span>
           </button>
+          {#if nextEpisode}
+            <button
+              class="button-line next-shortcut"
+              onclick={() => scrollToSection("episodes")}
+              title={`Jump to ${formatEpisodeCode(nextEpisode.season, nextEpisode.number)}`}
+              aria-label={`Jump to ${formatEpisodeCode(nextEpisode.season, nextEpisode.number)} ${nextEpisode.title}`}
+            >
+              <Icon name="arrow-right" size={15} />
+              <span class="num">Next · {formatEpisodeCode(nextEpisode.season, nextEpisode.number)}</span>
+            </button>
+          {/if}
           <button
             class="button-glass detail-list"
             aria-pressed={inList}
@@ -572,24 +600,54 @@
         <section id="where-to-watch" class="watch" aria-labelledby="watch-title">
           <h2 class="sec" id="watch-title">Where to watch</h2>
           <p class="sec-sub">
-            Availability by JustWatch · types only, no prices or quality tags
+            {#if detail.demo}
+              Demo availability. Tiles open the JustWatch watch page; no account, price or quality is implied.
+            {:else}
+              Availability by JustWatch. Tiles open a provider page or watch page in your browser; Marquee never plays paid services.
+            {/if}
           </p>
-          {#if watchItems.length > 0}
-            <div class="watch-row">
-              {#each watchItems as item (item.provider.id + item.type)}
-                <div class="watch-tile" class:best={item.provider.id === bestProviderId}>
-                  <span class="watch-box">
-                    <ProviderMark provider={item.provider} height={24} />
-                  </span>
-                  <span class="watch-label">
-                    <b>{availabilityLabel(item).split(" · ")[0]}</b>
-                    {#if availabilityLabel(item).includes(" · ")}
-                      <span>· {availabilityLabel(item).split(" · ")[1]}</span>
-                    {/if}
-                  </span>
+          {#if watchGroups.length > 0}
+            <div class="watch-groups">
+              {#each watchGroups as group (group.key)}
+                <div class="watch-group">
+                  <h3 class="watch-group-title">{group.label}</h3>
+                  <div class="watch-row">
+                    {#each group.tiles as tile (tile.id)}
+                      <button
+                        class="watch-tile"
+                        class:best={tile.id === bestTileId}
+                        type="button"
+                        disabled={!tile.target}
+                        aria-label={watchTileLabel(tile, detail.title)}
+                        title={tileTitle(tile)}
+                        onclick={() => openTile(tile)}
+                      >
+                        <span class="watch-box">
+                          <ProviderMark provider={tile.provider} height={24} />
+                          {#if tile.target}
+                            <span class="watch-open" aria-hidden="true">
+                              <Icon name="external" size={12} />
+                            </span>
+                          {/if}
+                        </span>
+                        <span class="watch-label">
+                          <b>{tile.typeLabel}</b>
+                          {#if tile.priceLabel}<span>{tile.priceLabel}</span>{/if}
+                          {#if tile.quality}<span>{tile.quality}</span>{/if}
+                          {#if tile.demo}<span class="demo-tag">Demo</span>{/if}
+                        </span>
+                        {#if !tile.target && tile.disabledNote}
+                          <span class="watch-note">{tile.disabledNote}</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
                 </div>
               {/each}
             </div>
+            <p class="panel-note watch-footnote">
+              Links open in your browser. This is a handoff, not playback.
+            </p>
           {:else}
             <div class="episode-empty">
               <span class="empty-icon"><Icon name="info" size={20} /></span>
@@ -772,9 +830,15 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 12px;
     align-items: center;
     margin-top: 16px;
+  }
+
+  .next-shortcut {
+    min-height: 44px;
+    border-radius: 12px;
   }
 
   .detail-list[aria-pressed="true"] {
@@ -1098,6 +1162,26 @@
     background: var(--panel);
   }
 
+  .watch-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .watch-group-title {
+    margin: 12px 0 8px;
+    color: var(--muted);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .watch-group:first-child .watch-group-title {
+    margin-top: 0;
+  }
+
   .watch-row {
     display: flex;
     flex-wrap: wrap;
@@ -1105,10 +1189,23 @@
   }
 
   .watch-tile {
-    width: 124px;
+    width: 132px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .watch-tile:disabled {
+    cursor: default;
+    opacity: 0.62;
   }
 
   .watch-box {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1120,10 +1217,31 @@
     --provider-filter: none;
     --provider-opacity: 1;
     --provider-label: var(--ink-2);
+    transition:
+      border-color 150ms ease-out,
+      background-color 150ms ease-out;
+  }
+
+  .watch-tile:not(:disabled):hover .watch-box {
+    border-color: var(--ink-2);
+    background: rgb(247 239 227 / 0.05);
   }
 
   .watch-tile.best .watch-box {
-    border-color: var(--ink-2);
+    border-color: var(--ember);
+  }
+
+  .watch-open {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+  }
+
+  .watch-tile:not(:disabled):hover .watch-open {
+    color: var(--ink);
   }
 
   .watch-label {
@@ -1131,11 +1249,44 @@
     margin-top: 6px;
     color: var(--muted);
     font-size: 13px;
+    line-height: 1.35;
   }
 
   .watch-label b {
+    display: block;
     color: var(--ink-2);
     font-weight: 600;
+  }
+
+  .watch-label > span {
+    display: block;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .watch-label .demo-tag {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 0 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .watch-note {
+    display: block;
+    margin-top: 5px;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .watch-footnote {
+    margin-top: 12px;
   }
 
   .right {
@@ -1229,7 +1380,7 @@
     }
 
     .watch-tile {
-      width: 112px;
+      width: 120px;
     }
 
     h1 {

@@ -66,9 +66,19 @@
     })[0];
   });
 
-  const heroProgress = $derived(
-    heroTitle ? app.getProgress(heroTitle.id) : undefined,
-  );
+  const heroProgress = $derived.by(() => {
+    if (!heroTitle) return undefined;
+    const local = app.getProgress(heroTitle.id);
+    if (local) return local;
+    const summary = (heroTitle as CatalogueTitle).progress;
+    if (summary && summary.durationSec > 0) {
+      return {
+        positionMin: Math.round(summary.positionSec / 60),
+        totalMin: Math.round(summary.durationSec / 60),
+      };
+    }
+    return undefined;
+  });
 
   const resumeItems = $derived(
     home.resume.filter(
@@ -163,7 +173,7 @@
     <p class="sr-only" role="status">Refreshing the catalogue</p>
   {/if}
 
-  <Rail title="Resume" subtitle="Pick up where you left off" seeAllPath="/history">
+  <Rail title="Continue watching" subtitle="Pick up where you left off" seeAllPath="/history">
     {#if showSkeleton}
       <SkeletonRail variant="wide" count={4} />
     {:else if resumeItems.length === 0}

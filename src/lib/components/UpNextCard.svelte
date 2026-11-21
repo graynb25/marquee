@@ -2,7 +2,9 @@
   import { providerById } from "../data/demo";
   import { thumbUrl } from "../data/tmdb";
   import { formatEpisodeCode } from "../format";
+  import { resolveProviderTarget } from "../offers";
   import { app } from "../state/app.svelte";
+  import { openOfferTarget } from "../state/offer-actions";
   import type { UpNextView } from "../state/home.svelte";
   import Artwork from "./Artwork.svelte";
   import Icon from "./Icon.svelte";
@@ -15,6 +17,11 @@
 
   const provider = $derived(
     item.providerId ? providerById(item.providerId) : undefined,
+  );
+  const target = $derived(
+    item.providerId
+      ? resolveProviderTarget(item.providerId, item.title.title, app.region)
+      : null,
   );
   const inList = $derived(app.isInMyList(item.title.id));
   const meta = $derived(
@@ -29,7 +36,11 @@
 </script>
 
 <article class="up-card" class:watched={item.watched}>
-  <a class="card-link" href={`#/detail/${encodeURIComponent(item.title.id)}`}>
+  <a
+    class="card-link"
+    href={`#/detail/${encodeURIComponent(item.title.id)}`}
+    aria-label={`Open ${item.title.title} details for ${formatEpisodeCode(item.season, item.number)} ${item.episodeTitle}`}
+  >
     <span class="thumb">
       <Artwork
         src={item.stillPath ? thumbUrl(item.stillPath) : ""}
@@ -60,6 +71,19 @@
         <span>Unwatched</span>
       {/if}
     </span>
+    {#if target}
+      <button
+        class="handoff-pill"
+        aria-label={`${target.label} for ${item.title.title} ${formatEpisodeCode(item.season, item.number)}. Opens in your browser.`}
+        title={`${target.label} (opens in your browser)`}
+        onclick={() => {
+          void openOfferTarget(target, item.title.id);
+        }}
+      >
+        <Icon name="external" size={12} />
+        <span>{target.label}</span>
+      </button>
+    {/if}
     <button
       class="list-pill"
       aria-pressed={inList}
@@ -180,6 +204,7 @@
 
   .track-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin-top: 6px;
@@ -225,6 +250,23 @@
       color 150ms ease-out;
   }
 
+  .handoff-pill {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 600;
+    transition:
+      border-color 150ms ease-out,
+      color 150ms ease-out;
+  }
+
+  .handoff-pill:hover,
   .list-pill:hover,
   .list-pill[aria-pressed="true"] {
     border-color: var(--ink-2);

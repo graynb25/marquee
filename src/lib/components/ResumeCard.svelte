@@ -6,8 +6,15 @@
     formatRemaining,
     positionPercent,
   } from "../format";
+  import {
+    providerDisplayName,
+    resolveProviderTarget,
+  } from "../offers";
+  import { app } from "../state/app.svelte";
+  import { openOfferTarget } from "../state/offer-actions";
   import type { PlaybackProgress, ProviderId, Title } from "../types";
   import Artwork from "./Artwork.svelte";
+  import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
 
   let {
@@ -27,6 +34,11 @@
   const provider = $derived(
     providerId ? providerById(providerId) : undefined,
   );
+  const target = $derived(
+    providerId
+      ? resolveProviderTarget(providerId, title.title, app.region)
+      : null,
+  );
   const remaining = $derived(Math.max(0, progress.totalMin - progress.positionMin));
   const percent = $derived(positionPercent(progress.positionMin, progress.totalMin));
   const meta = $derived(
@@ -34,9 +46,27 @@
       ? `${formatEpisodeCode(season, episode)} · ${progress.positionMin} of ${progress.totalMin} min`
       : `Film · ${progress.positionMin} of ${progress.totalMin} min`,
   );
+  const actionLabel = $derived.by(() => {
+    if (!target) return `Open ${title.title} details`;
+    if (target.providerNamed) {
+      return `Continue on ${providerDisplayName(target.provider)}`;
+    }
+    return target.label;
+  });
+  const ariaLabel = $derived(
+    target
+      ? `${actionLabel} for ${title.title}. ${formatRemaining(remaining)}. Opens in your browser.`
+      : `Open ${title.title} details. ${formatRemaining(remaining)}.`,
+  );
+
+  function activate(): void {
+    if (target) {
+      void openOfferTarget(target, title.id);
+    }
+  }
 </script>
 
-<a class="resume-card" href={`#/detail/${encodeURIComponent(title.id)}`} aria-label={`Resume ${title.title}, ${formatRemaining(remaining)}`}>
+{#snippet cardBody()}
   <span class="thumb">
     <Artwork
       src={title.backdropPath ? thumbUrl(title.backdropPath) : ""}
@@ -50,21 +80,52 @@
         <ProviderMark provider={provider} height={13} showLocalName={false} />
       </span>
     {/if}
-    <span class="remain num">{formatRemaining(remaining)}</span>
+    <span class="remain num">
+      {formatRemaining(remaining)}
+      {#if target}
+        <Icon name="external" size={11} />
+      {/if}
+    </span>
     <span class="bar" aria-hidden="true"><i style:width="{percent}%"></i></span>
   </span>
   <span class="copy">
     <span class="name">{title.title}</span>
     <span class="meta num">{meta}</span>
   </span>
-</a>
+{/snippet}
+
+{#if target}
+  <button
+    class="resume-card"
+    type="button"
+    aria-label={ariaLabel}
+    onclick={activate}
+  >
+    {@render cardBody()}
+  </button>
+{:else}
+  <a
+    class="resume-card"
+    href={`#/detail/${encodeURIComponent(title.id)}`}
+    aria-label={ariaLabel}
+  >
+    {@render cardBody()}
+  </a>
+{/if}
 
 <style>
   .resume-card {
     display: block;
     flex: none;
     width: 264px;
+    padding: 0;
+    border: 0;
     border-radius: var(--radius-art);
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
 
   .thumb {
@@ -121,6 +182,9 @@
     bottom: 11px;
     left: 10px;
     z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 3px 9px;
     border-radius: 7px;
     background: rgb(8 5 2 / 0.74);

@@ -21,7 +21,7 @@ export const searchActions: SearchAction[] = [
   {
     id: "go-home",
     label: "Go to Home",
-    hint: "Spotlight, resume and trending",
+    hint: "Spotlight, continue and trending",
     path: "/home",
     keywords: "home start browse spotlight",
   },

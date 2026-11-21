@@ -107,8 +107,8 @@
       icon="clock"
       title="History is clear"
       body={app.demo
-        ? "Resume or mark something watched and it will show up here. This demo keeps history in memory only."
-        : "Resume or mark something watched and it will show up here. History stays on this device."}
+        ? "Continue or mark something watched and it will show up here. This demo keeps history in memory only."
+        : "Continue or mark something watched and it will show up here. History stays on this device."}
       primaryLabel="Browse Home"
       onPrimary={() => router.navigate("/home")}
     />

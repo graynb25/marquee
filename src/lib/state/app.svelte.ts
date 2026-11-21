@@ -75,6 +75,12 @@ function libraryStatusFor(title: Title): LibraryStatus {
   return progressFromTitle(title) ? "watching" : "planned";
 }
 
+export interface AppNotice {
+  title: string;
+  body: string;
+  tone: "info" | "warning" | "error";
+}
+
 class AppStore {
   myList = $state<string[]>([...demoProfile.myList]);
   subscribed = $state<ProviderId[]>([...demoProfile.subscribed]);
@@ -89,6 +95,7 @@ class AppStore {
   sidebarPromoDismissed = $state(false);
   paletteOpen = $state(false);
   announcement = $state("");
+  notice = $state<AppNotice | null>(null);
 
   bootstrapState = $state<"idle" | "loading" | "ready" | "error">("idle");
   demo = $state(true);
@@ -112,6 +119,7 @@ class AppStore {
   private historyPromise: Promise<void> | null = null;
   private sourcesQueue: Promise<void> = Promise.resolve();
   private demoOverride = false;
+  private noticeTimer: number | null = null;
 
   get myListCount(): number {
     return this.myList.length;
@@ -608,6 +616,25 @@ class AppStore {
 
   announce(message: string): void {
     this.announcement = message;
+  }
+
+  showNotice(notice: AppNotice): void {
+    if (this.noticeTimer !== null) {
+      window.clearTimeout(this.noticeTimer);
+    }
+    this.notice = notice;
+    this.noticeTimer = window.setTimeout(() => {
+      this.notice = null;
+      this.noticeTimer = null;
+    }, 7000);
+  }
+
+  dismissNotice(): void {
+    if (this.noticeTimer !== null) {
+      window.clearTimeout(this.noticeTimer);
+      this.noticeTimer = null;
+    }
+    this.notice = null;
   }
 
   private async loadBootstrap(): Promise<void> {

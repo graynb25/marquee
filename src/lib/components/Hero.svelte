@@ -11,6 +11,11 @@
   } from "../format";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import { openOfferTarget } from "../state/offer-actions";
+  import {
+    providerDisplayName,
+    resolveTitleHandoff,
+  } from "../offers";
   import type { PlaybackProgress, Title } from "../types";
   import Artwork from "./Artwork.svelte";
   import Icon from "./Icon.svelte";
@@ -37,10 +42,23 @@
   const started = $derived(
     progress !== undefined && progress.positionMin > 0 && remaining > 0,
   );
-  const actionLabel = $derived(
-    started && progress
-      ? `Resume · ${formatRemaining(remaining)}`
-      : "Where to watch",
+  const target = $derived(
+    resolveTitleHandoff(title, app.region, app.subscribed),
+  );
+  const actionLabel = $derived.by(() => {
+    if (!target) return "Where to watch";
+    if (started && progress) {
+      const left = formatRemaining(remaining);
+      return target.providerNamed
+        ? `Continue on ${providerDisplayName(target.provider)} · ${left}`
+        : `Where to watch · ${left}`;
+    }
+    return target.label;
+  });
+  const actionAria = $derived(
+    target
+      ? `${title.title}: ${actionLabel}. Opens in your browser.`
+      : `Where to watch ${title.title}`,
   );
   const progressWidth = $derived(
     progress ? positionPercent(progress.positionMin, progress.totalMin) : 0,
@@ -145,12 +163,19 @@
     <div class="actions">
       <button
         class="button-paper hero-primary"
-        onclick={() => router.navigate(`/detail/${title.id}`)}
-        aria-label={started && progress
-          ? `Resume ${title.title}, ${formatRemaining(remaining)}`
-          : `Where to watch ${title.title}`}
+        onclick={() => {
+          if (target) {
+            void openOfferTarget(target, title.id);
+          } else {
+            router.navigate(`/detail/${title.id}`);
+          }
+        }}
+        title={target
+          ? `${actionLabel} (opens in your browser)`
+          : `Open ${title.title} details`}
+        aria-label={actionAria}
       >
-        <Icon name="play" size={17} />
+        <Icon name={target ? "external" : "info"} size={17} />
         <span>{actionLabel}</span>
       </button>
       <button

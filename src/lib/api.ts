@@ -41,6 +41,9 @@ export type ApiErrorCode =
   | "DB_CORRUPT"
   | "DB_ERROR"
   | "NOT_FOUND"
+  | "OFFER_URL_REJECTED"
+  | "OFFER_UNAVAILABLE"
+  | "OPENER_ERROR"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -314,6 +317,23 @@ export interface HistoryClearResult {
   cleared: number;
 }
 
+export type OfferLinkKind = "search" | "watch-page";
+
+export interface OfferOpenInput {
+  titleId: string;
+  providerId: string;
+  offerLink?: string | null;
+  kind?: OfferLinkKind | null;
+}
+
+export interface OfferOpenResult {
+  url: string;
+  displayHost: string;
+  provider: string;
+  providerName: string;
+  kind: OfferLinkKind;
+}
+
 export interface AppSettings {
   region: string;
   language: string;
@@ -515,6 +535,18 @@ export async function historyList(input?: HistoryListInput): Promise<ApiHistoryE
 export async function historyClear(): Promise<HistoryClearResult> {
   if (!isTauri()) return { cleared: demoProfile.history.length };
   return call<HistoryClearResult>("history_clear", {});
+}
+
+export async function offerOpen(input: OfferOpenInput): Promise<OfferOpenResult> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "OPENER_ERROR",
+      message:
+        "Offer links open through the desktop app. This browser preview handles them directly.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<OfferOpenResult>("offer_open", { input });
 }
 
 export async function settingsGet(): Promise<AppSettings> {
@@ -894,7 +926,7 @@ function demoOfferAvailability(
     monetization,
     quality: null,
     price: null,
-    deepLink: null,
+    deepLink: `https://www.justwatch.com/us/search?q=${encodeURIComponent(title.title)}`,
     source: "demo",
     confidence: 1,
     observedAt: DEMO_NOW,

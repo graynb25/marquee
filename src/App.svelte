@@ -5,7 +5,9 @@
   import { router } from "./lib/router.svelte";
   import { app } from "./lib/state/app.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
+  import DataNotice from "./lib/components/DataNotice.svelte";
   import ErrorState from "./lib/components/ErrorState.svelte";
+  import Icon from "./lib/components/Icon.svelte";
   import RouteView from "./lib/components/RouteView.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
@@ -115,6 +117,24 @@
 
   <CommandPalette />
 
+  {#if app.notice}
+    <div class="notice-toast">
+      <DataNotice
+        title={app.notice.title}
+        body={app.notice.body}
+        tone={app.notice.tone}
+      />
+      <button
+        class="notice-dismiss"
+        aria-label="Dismiss notice"
+        title="Dismiss"
+        onclick={() => app.dismissNotice()}
+      >
+        <Icon name="close" size={14} />
+      </button>
+    </div>
+  {/if}
+
   <div class="sr-only" aria-live="polite" aria-atomic="true">
     {app.announcement}
   </div>
@@ -133,5 +153,34 @@
     flex: 1;
     min-width: 0;
     height: 100vh;
+  }
+
+  .notice-toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 60;
+    width: min(440px, calc(100vw - 48px));
+    box-shadow: var(--shadow-soft);
+  }
+
+  .notice-toast :global(.notice) {
+    padding-right: 46px;
+  }
+
+  .notice-dismiss {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    color: var(--muted);
+  }
+
+  .notice-dismiss:hover {
+    color: var(--ink);
   }
 </style>
