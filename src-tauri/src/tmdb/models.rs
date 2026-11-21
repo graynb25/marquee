@@ -235,6 +235,24 @@ pub struct SeasonDetailRaw {
     pub episodes: Vec<EpisodeRaw>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EpisodeAirRaw {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub still_path: Option<String>,
+    #[serde(default)]
+    pub air_date: Option<String>,
+    #[serde(default)]
+    pub season_number: i64,
+    #[serde(default)]
+    pub episode_number: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MovieDetailRaw {
     pub id: i64,
@@ -339,6 +357,10 @@ pub struct TvDetailRaw {
     pub recommendations: Option<Paged<MediaItem>>,
     #[serde(default)]
     pub images: Option<Images>,
+    #[serde(default)]
+    pub next_episode_to_air: Option<EpisodeAirRaw>,
+    #[serde(default)]
+    pub last_episode_to_air: Option<EpisodeAirRaw>,
 }
 
 fn optional_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>

@@ -1,4 +1,6 @@
 mod availability;
+mod browse;
+mod calendar;
 mod commands;
 mod db;
 mod domain;
@@ -53,6 +55,7 @@ pub fn run() {
             commands::app::tmdb_test_key,
             commands::app::tmdb_clear_key,
             commands::catalog::catalog_home,
+            commands::catalog::catalog_browse,
             commands::catalog::catalog_search,
             commands::catalog::title_detail,
             commands::catalog::season_detail,
@@ -61,9 +64,11 @@ pub fn run() {
             commands::library::library_list,
             commands::library::library_upsert,
             commands::library::library_remove,
+            commands::library::continue_list,
             commands::library::progress_set,
             commands::library::history_list,
             commands::library::history_clear,
+            commands::calendar::calendar,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Marquee");

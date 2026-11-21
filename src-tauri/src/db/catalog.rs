@@ -693,6 +693,34 @@ pub fn load_detail(
     }))
 }
 
+pub fn library_series_refs(conn: &Connection, limit: usize) -> AppResult<Vec<(i64, i64)>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT l.title_id, e.external_id
+         FROM library l
+         JOIN titles t ON t.id = l.title_id
+         JOIN external_ids e
+           ON e.title_id = l.title_id AND e.source = 'tmdb' AND e.kind = 'tv' AND e.is_primary = 1
+         WHERE t.kind IN ('series', 'anime')
+         ORDER BY COALESCE(l.last_activity_at, l.updated_at) DESC, l.title_id ASC
+         LIMIT ?1",
+    )?;
+    let rows = statement
+        .query_map([limit.clamp(1, 100) as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(title_id, external_id)| {
+            external_id
+                .parse::<i64>()
+                .ok()
+                .map(|tmdb_id| (title_id, tmdb_id))
+        })
+        .collect())
+}
+
 pub fn providers_list(conn: &Connection, subscribed: &[String]) -> AppResult<Vec<ProviderDto>> {
     let mut statement = conn.prepare(
         "SELECT id, slug, name, tmdb_provider_id, logo_path, display_priority, kind

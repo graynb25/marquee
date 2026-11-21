@@ -109,7 +109,7 @@ pub struct ProgressSummary {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TitleSummary {
     pub id: String,
@@ -368,6 +368,95 @@ pub struct SearchPage {
     pub total_results: i64,
     pub items: Vec<TitleSummary>,
     pub local_only: bool,
+    pub stale: bool,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowseInput {
+    pub kind: String,
+    pub region: Option<String>,
+    pub language: Option<String>,
+    pub service: Option<String>,
+    pub genre: Option<i64>,
+    pub year: Option<i64>,
+    pub sort: Option<String>,
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsePage {
+    pub items: Vec<TitleSummary>,
+    pub page: i64,
+    pub total_pages: i64,
+    pub total_results: i64,
+    pub has_next: bool,
+    pub per_page: i64,
+    pub kind: String,
+    pub region: String,
+    pub source: String,
+    pub stale: bool,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContinueListInput {
+    pub include_completed: Option<bool>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueEntryDto {
+    pub title: TitleSummary,
+    pub progress: Option<ProgressSummary>,
+    pub next_episode: Option<NextUpDto>,
+    pub total_episodes: i64,
+    pub last_source: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CalendarInput {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub days: Option<i64>,
+    pub timezone_offset_minutes: Option<i64>,
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEntryDto {
+    pub id: String,
+    pub title: TitleSummary,
+    pub season: i64,
+    pub episode: i64,
+    pub name: String,
+    pub overview: String,
+    pub still_path: Option<String>,
+    pub air_date: String,
+    pub airs_at: i64,
+    pub kind: String,
+    pub beyond_window: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarPayload {
+    pub entries: Vec<CalendarEntryDto>,
+    pub window_start: i64,
+    pub window_end: i64,
+    pub from_date: String,
+    pub to_date: String,
+    pub region: String,
+    pub timezone_offset: i64,
+    pub source: String,
     pub stale: bool,
     pub demo: bool,
 }

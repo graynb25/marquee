@@ -1,10 +1,14 @@
 use serde::Deserialize;
 use tauri::State;
 
+use crate::browse::{validate_browse, BrowseRequest};
 use crate::db::catalog;
 use crate::db::now_secs;
 use crate::db::settings;
-use crate::domain::{HomePayload, ProviderDto, SearchPage, Section, TitleDetail, TitleSummary};
+use crate::domain::{
+    BrowseInput, BrowsePage, HomePayload, ProviderDto, SearchPage, Section, TitleDetail,
+    TitleSummary,
+};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
@@ -263,6 +267,79 @@ pub async fn catalog_search(
         items: merged,
         local_only: false,
         stale: remote_stale,
+        demo: false,
+    })
+}
+
+#[tauri::command]
+pub async fn catalog_browse(
+    input: BrowseInput,
+    state: State<'_, AppState>,
+) -> AppResult<BrowsePage> {
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state.db.run(|conn| settings::load(conn)).await?;
+    let mut request: BrowseRequest = validate_browse(&input, &settings.region, &settings.language)?;
+    let provider = state
+        .db
+        .run({
+            let service = input.service.clone();
+            move |conn| crate::browse::resolve_provider(conn, service.as_deref())
+        })
+        .await?;
+    request.provider_id = provider;
+
+    let fetched = state
+        .tmdb
+        .discover_filtered(
+            &request.media_type,
+            request.page,
+            &request.language,
+            &request.region,
+            request.provider_id,
+            request.genre.as_deref(),
+            request.year,
+            &request.sort_by,
+            request.origin_country.as_deref(),
+        )
+        .await?;
+
+    let stale = fetched.stale;
+    let total_pages = fetched.value.total_pages;
+    let total_results = fetched.value.total_results;
+    let mut items = fetched.value.items;
+    if request.db_kind == "anime" {
+        for item in &mut items {
+            item.db_kind = "anime".to_string();
+        }
+    }
+    items.truncate(request.per_page as usize);
+
+    let region = request.region.clone();
+    let summaries = state
+        .db
+        .run(move |conn| {
+            let mut ids = Vec::new();
+            for item in &items {
+                ids.push(catalog::upsert_title(conn, item)?);
+            }
+            catalog::load_summaries(conn, &ids, &region)
+        })
+        .await?;
+
+    Ok(BrowsePage {
+        items: summaries,
+        page: request.page,
+        total_pages,
+        total_results,
+        has_next: request.page < total_pages,
+        per_page: request.per_page,
+        kind: request.kind,
+        region: request.region,
+        source: request.source,
+        stale,
         demo: false,
     })
 }

@@ -3,8 +3,8 @@ use tauri::State;
 use crate::db::library;
 use crate::db::settings;
 use crate::domain::{
-    HistoryClearResult, HistoryEntryDto, HistoryListInput, LibraryEntryDto, LibraryListInput,
-    LibraryUpsertInput, ProgressSetInput, ProgressSummary,
+    ContinueEntryDto, ContinueListInput, HistoryClearResult, HistoryEntryDto, HistoryListInput,
+    LibraryEntryDto, LibraryListInput, LibraryUpsertInput, ProgressSetInput, ProgressSummary,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
@@ -51,6 +51,19 @@ pub async fn progress_set(
     state
         .db
         .run(move |conn| library::progress_set(conn, &settings, input))
+        .await
+}
+
+#[tauri::command]
+pub async fn continue_list(
+    input: Option<ContinueListInput>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<ContinueEntryDto>> {
+    let settings = state.db.run(|conn| settings::load(conn)).await?;
+    let input = input.unwrap_or_default();
+    state
+        .db
+        .run(move |conn| library::continue_list(conn, &settings, input))
         .await
 }
 

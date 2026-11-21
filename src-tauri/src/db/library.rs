@@ -10,8 +10,9 @@ use crate::db::now_secs;
 use crate::db::settings::AppSettings;
 use crate::domain::{
     completion_threshold, episode_boundary_id, is_complete, percent, valid_library_status,
-    EpisodeRefDto, HistoryClearResult, HistoryEntryDto, HistoryListInput, LibraryEntryDto,
-    LibraryListInput, LibraryUpsertInput, ProgressSetInput, ProgressSummary, TitleSummary,
+    ContinueEntryDto, ContinueListInput, EpisodeRefDto, HistoryClearResult, HistoryEntryDto,
+    HistoryListInput, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, NextUpDto,
+    ProgressSetInput, ProgressSummary, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 
@@ -133,6 +134,200 @@ pub fn library_list(
     }
 
     Ok(entries)
+}
+
+pub fn continue_list(
+    conn: &Connection,
+    settings: &AppSettings,
+    input: ContinueListInput,
+) -> AppResult<Vec<ContinueEntryDto>> {
+    let include_completed = input.include_completed.unwrap_or(false);
+    let limit = input.limit.unwrap_or(20).clamp(1, 20) as usize;
+
+    let mut statement = conn.prepare(
+        "SELECT l.title_id, t.kind, l.status, ps.episode_id, ps.position_sec, ps.duration_sec,
+                ps.completed, ps.origin, ps.updated_at, e.season_number, e.episode_number
+         FROM (
+           SELECT title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY title_id ORDER BY updated_at DESC, episode_id DESC
+                  ) AS rn
+           FROM playback_state
+         ) ps
+         JOIN library l ON l.title_id = ps.title_id
+         JOIN titles t ON t.id = ps.title_id
+         LEFT JOIN episodes e ON e.id = ps.episode_id
+         WHERE ps.rn = 1
+         ORDER BY ps.updated_at DESC, l.title_id ASC",
+    )?;
+
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)? == 1,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let title_ids = rows.iter().map(|row| row.0).collect::<Vec<_>>();
+    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> =
+        title_ids.iter().copied().zip(summaries).collect();
+
+    let mut entries = Vec::new();
+    for (
+        title_id,
+        kind,
+        status,
+        episode_id,
+        position_sec,
+        duration_sec,
+        completed,
+        origin,
+        updated_at,
+        season,
+        number,
+    ) in rows
+    {
+        if entries.len() >= limit {
+            break;
+        }
+        if !include_completed && status == "completed" {
+            continue;
+        }
+        let Some(title) = summary_map.get(&title_id).cloned() else {
+            continue;
+        };
+        let is_series = kind == "series" || kind == "anime";
+        let next_episode = if is_series {
+            next_episode_for(conn, title_id, episode_id, completed)?
+        } else {
+            None
+        };
+        if !include_completed && completed && next_episode.is_none() {
+            continue;
+        }
+        if position_sec <= 0 && next_episode.is_none() {
+            continue;
+        }
+
+        let total_episodes = title
+            .episode_count
+            .unwrap_or(0)
+            .max(count_episodes(conn, title_id)?);
+        entries.push(ContinueEntryDto {
+            title,
+            progress: Some(ProgressSummary {
+                episode_id: (episode_id > 0).then(|| episode_boundary_id(episode_id)),
+                season,
+                episode: number,
+                position_sec,
+                duration_sec,
+                percent: percent(position_sec, duration_sec),
+                updated_at,
+            }),
+            next_episode,
+            total_episodes,
+            last_source: origin,
+            updated_at,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn count_episodes(conn: &Connection, title_id: i64) -> AppResult<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE title_id = ?1",
+        [title_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn next_episode_for(
+    conn: &Connection,
+    title_id: i64,
+    episode_id: i64,
+    completed: bool,
+) -> AppResult<Option<NextUpDto>> {
+    if episode_id <= 0 {
+        return first_episode(conn, title_id);
+    }
+    if !completed {
+        return episode_at(conn, title_id, episode_id);
+    }
+
+    let after: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT season_number, episode_number FROM episodes WHERE id = ?1",
+            [episode_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((season, number)) = after else {
+        return first_episode(conn, title_id);
+    };
+
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes
+         WHERE title_id = ?1 AND special = 0
+           AND (season_number > ?2 OR (season_number = ?2 AND episode_number > ?3))
+         ORDER BY season_number ASC, episode_number ASC LIMIT 1",
+        rusqlite::params![title_id, season, number],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn episode_at(conn: &Connection, title_id: i64, episode_id: i64) -> AppResult<Option<NextUpDto>> {
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes WHERE title_id = ?1 AND id = ?2",
+        rusqlite::params![title_id, episode_id],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn first_episode(conn: &Connection, title_id: i64) -> AppResult<Option<NextUpDto>> {
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes WHERE title_id = ?1 AND special = 0
+         ORDER BY season_number ASC, episode_number ASC LIMIT 1",
+        [title_id],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn next_up_from_row(row: &rusqlite::Row<'_>) -> NextUpDto {
+    let id: i64 = row.get(0).unwrap_or(0);
+    NextUpDto {
+        episode_id: episode_boundary_id(id),
+        season: row.get(1).unwrap_or(0),
+        episode: row.get(2).unwrap_or(0),
+        name: row
+            .get::<_, Option<String>>(3)
+            .unwrap_or_default()
+            .unwrap_or_default(),
+        still_path: row.get(4).unwrap_or_default(),
+        air_date: row.get(5).unwrap_or_default(),
+    }
 }
 
 pub fn progress_set(
@@ -478,6 +673,158 @@ mod tests {
             Ok(())
         })
         .expect("progress test");
+    }
+
+    fn seed_series(db: &Db) -> (i64, String) {
+        db.with_conn(|conn| {
+            let now = now_secs();
+            conn.execute(
+                "INSERT INTO titles
+                   (kind, title, sort_title, year, runtime_min, status, metadata_json, fetched_at,
+                    updated_at)
+                 VALUES ('series', 'Test Show', 'test show', 2024, 45, 'Returning series',
+                         '{\"episodeCount\":2}', ?1, ?1)",
+                [now],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_ids
+                   (title_id, source, external_id, kind, is_primary, confidence, season_offset,
+                    episode_offset, updated_at)
+                 VALUES (?1, 'tmdb', '900', 'tv', 1, 1.0, 0, 0, ?2)",
+                rusqlite::params![id, now],
+            )?;
+            for number in 1..=2 {
+                conn.execute(
+                    "INSERT INTO episodes
+                       (title_id, season_number, episode_number, name, updated_at)
+                     VALUES (?1, 1, ?2, ?3, ?4)",
+                    rusqlite::params![id, number, format!("Episode {number}"), now],
+                )?;
+            }
+            Ok((id, "tmdb:tv:900".to_string()))
+        })
+        .expect("series seed")
+    }
+
+    #[test]
+    fn continue_list_keeps_one_row_per_title_and_advances() {
+        let db = Db::open_in_memory().expect("db");
+        let (id, boundary) = seed_series(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            let episodes = conn
+                .prepare(
+                    "SELECT id FROM episodes WHERE title_id = ?1 ORDER BY season_number, episode_number",
+                )?
+                .query_map([id], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(episodes.len(), 2);
+
+            progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary.clone(),
+                    episode_id: Some(format!("episode:{}", episodes[0])),
+                    position_sec: 100,
+                    duration_sec: 100,
+                    completed: None,
+                },
+            )?;
+
+            let entries = continue_list(conn, &settings, ContinueListInput::default())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].title.id, boundary);
+            assert_eq!(entries[0].total_episodes, 2);
+            assert_eq!(entries[0].last_source, "manual");
+            assert_eq!(
+                entries[0].next_episode.as_ref().map(|next| next.episode),
+                Some(2)
+            );
+
+            progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary,
+                    episode_id: Some(format!("episode:{}", episodes[1])),
+                    position_sec: 10,
+                    duration_sec: 100,
+                    completed: Some(false),
+                },
+            )?;
+
+            let entries = continue_list(conn, &settings, ContinueListInput::default())?;
+            assert_eq!(entries.len(), 1, "one card per title");
+            assert_eq!(
+                entries[0].progress.as_ref().and_then(|progress| progress.episode),
+                Some(2)
+            );
+            assert_eq!(
+                entries[0].next_episode.as_ref().map(|next| next.episode),
+                Some(2)
+            );
+            Ok(())
+        })
+        .expect("continue test");
+    }
+
+    #[test]
+    fn continue_list_excludes_completed_titles_by_default() {
+        let db = Db::open_in_memory().expect("db");
+        let (_id, boundary) = seed(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            progress_set(
+                conn,
+                &settings,
+                ProgressSetInput {
+                    title_id: boundary,
+                    episode_id: None,
+                    position_sec: 100,
+                    duration_sec: 100,
+                    completed: Some(true),
+                },
+            )?;
+
+            assert!(continue_list(conn, &settings, ContinueListInput::default())?.is_empty());
+            let included = continue_list(
+                conn,
+                &settings,
+                ContinueListInput {
+                    include_completed: Some(true),
+                    limit: None,
+                },
+            )?;
+            assert_eq!(included.len(), 1);
+            Ok(())
+        })
+        .expect("completion test");
     }
 
     #[test]

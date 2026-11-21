@@ -7,7 +7,7 @@ use crate::error::{AppError, AppResult};
 use crate::security::keyring::{Credential, KeyKind};
 use crate::tmdb::client::TmdbClient;
 use crate::tmdb::models::{
-    MediaItem, MovieDetailRaw, Paged, SeasonDetailRaw, TvDetailRaw, WatchProviders,
+    EpisodeAirRaw, MediaItem, MovieDetailRaw, Paged, SeasonDetailRaw, TvDetailRaw, WatchProviders,
 };
 use crate::tmdb::normalize::{
     normalize_media_items, normalize_movie_detail, normalize_season_detail, normalize_tv_detail,
@@ -19,11 +19,15 @@ pub const TRENDING_TTL_SECS: i64 = 60 * 60;
 pub const DETAIL_TTL_SECS: i64 = 24 * 60 * 60;
 pub const PROVIDERS_TTL_SECS: i64 = 6 * 60 * 60;
 pub const SEARCH_TTL_SECS: i64 = 10 * 60;
+pub const BROWSE_TTL_SECS: i64 = 15 * 60;
+pub const CALENDAR_TTL_SECS: i64 = 30 * 60;
 
 const TRENDING_STALE_SECS: i64 = 7 * 24 * 60 * 60;
 const DETAIL_STALE_SECS: i64 = 90 * 24 * 60 * 60;
 const PROVIDERS_STALE_SECS: i64 = 14 * 24 * 60 * 60;
 const SEARCH_STALE_SECS: i64 = 24 * 60 * 60;
+const BROWSE_STALE_SECS: i64 = 7 * 24 * 60 * 60;
+const CALENDAR_STALE_SECS: i64 = 3 * 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct Fetched<T> {
@@ -37,6 +41,30 @@ pub struct SearchBatch {
     pub items: Vec<NormalizedTitle>,
     pub total_pages: i64,
     pub total_results: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowseBatch {
+    pub items: Vec<NormalizedTitle>,
+    pub total_pages: i64,
+    pub total_results: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AirEpisode {
+    pub tmdb_episode_id: Option<i64>,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub name: String,
+    pub overview: String,
+    pub still_path: Option<String>,
+    pub air_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AirDates {
+    pub next: Option<AirEpisode>,
+    pub last: Option<AirEpisode>,
 }
 
 pub struct TmdbService {
@@ -141,6 +169,102 @@ impl TmdbService {
         let items = normalize_media_items(&page.results, Some(media_type), fetched.fetched_at);
         Ok(Fetched {
             value: items,
+            stale: fetched.stale,
+            fetched_at: fetched.fetched_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn discover_filtered(
+        &self,
+        media_type: &str,
+        page: i64,
+        language: &str,
+        region: &str,
+        provider_id: Option<i64>,
+        genre: Option<&str>,
+        year: Option<i64>,
+        sort_by: &str,
+        origin_country: Option<&str>,
+    ) -> AppResult<Fetched<BrowseBatch>> {
+        let path = match media_type {
+            "movie" => "discover/movie",
+            "tv" => "discover/tv",
+            _ => return Err(AppError::validation("Unknown TMDB media type.")),
+        };
+
+        let mut params = vec![
+            ("language".to_string(), language.to_string()),
+            ("page".to_string(), page.to_string()),
+            ("sort_by".to_string(), sort_by.to_string()),
+            ("include_adult".to_string(), "false".to_string()),
+            (
+                "vote_count.gte".to_string(),
+                if sort_by == "vote_average.desc" {
+                    "200".to_string()
+                } else {
+                    "50".to_string()
+                },
+            ),
+        ];
+        if let Some(provider_id) = provider_id {
+            params.push(("watch_region".to_string(), region.to_string()));
+            params.push(("with_watch_providers".to_string(), provider_id.to_string()));
+        }
+        if let Some(genre) = genre.filter(|value| !value.is_empty()) {
+            params.push(("with_genres".to_string(), genre.to_string()));
+        }
+        if let Some(year) = year {
+            params.push((
+                if media_type == "movie" {
+                    "primary_release_year".to_string()
+                } else {
+                    "first_air_date_year".to_string()
+                },
+                year.to_string(),
+            ));
+        }
+        if let Some(origin_country) = origin_country {
+            params.push((
+                "with_origin_country".to_string(),
+                origin_country.to_string(),
+            ));
+        }
+
+        let fetched = self
+            .get_json("browse", BROWSE_TTL_SECS, BROWSE_STALE_SECS, path, &params)
+            .await?;
+        let page: Paged<MediaItem> = parse(fetched.value)?;
+        let items = normalize_media_items(&page.results, Some(media_type), fetched.fetched_at);
+        Ok(Fetched {
+            value: BrowseBatch {
+                items,
+                total_pages: page.total_pages.max(1),
+                total_results: page.total_results,
+            },
+            stale: fetched.stale,
+            fetched_at: fetched.fetched_at,
+        })
+    }
+
+    pub async fn air_dates(&self, tmdb_tv_id: i64, language: &str) -> AppResult<Fetched<AirDates>> {
+        let path = format!("tv/{tmdb_tv_id}");
+        let params = vec![("language".to_string(), language.to_string())];
+        let fetched = self
+            .get_json(
+                "calendar",
+                CALENDAR_TTL_SECS,
+                CALENDAR_STALE_SECS,
+                &path,
+                &params,
+            )
+            .await?;
+        let raw: TvDetailRaw = parse(fetched.value)?;
+        Ok(Fetched {
+            value: AirDates {
+                next: raw.next_episode_to_air.as_ref().map(normalize_air_episode),
+                last: raw.last_episode_to_air.as_ref().map(normalize_air_episode),
+            },
             stale: fetched.stale,
             fetched_at: fetched.fetched_at,
         })
@@ -412,6 +536,18 @@ impl TmdbService {
             stale: false,
             fetched_at: now,
         })
+    }
+}
+
+fn normalize_air_episode(raw: &EpisodeAirRaw) -> AirEpisode {
+    AirEpisode {
+        tmdb_episode_id: raw.id,
+        season_number: raw.season_number,
+        episode_number: raw.episode_number,
+        name: raw.name.clone().unwrap_or_default(),
+        overview: raw.overview.clone().unwrap_or_default(),
+        still_path: raw.still_path.clone(),
+        air_date: raw.air_date.clone(),
     }
 }
 
