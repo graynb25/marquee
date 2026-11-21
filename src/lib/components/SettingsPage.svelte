@@ -375,7 +375,7 @@
             {@const active = app.sourceState(provider.id) === "local"}
             <div class="source-row">
               <span class="source-logo local">
-                <ProviderMark provider={provider} height={18} />
+                <ProviderMark provider={provider} height={18} showLocalName={false} />
               </span>
               <span class="source-name">{provider.name}</span>
               <span class="source-state" class:on={active}>{active ? "LOCAL" : "OFF"}</span>
@@ -1160,7 +1160,7 @@
 
   .source-group h3 {
     margin: 6px 0 4px;
-    color: var(--muted);
+    color: var(--ink-2);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.12em;
@@ -1183,14 +1183,32 @@
     display: flex;
     flex: none;
     align-items: center;
-    width: 92px;
+    justify-content: center;
+    width: 112px;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgb(247 239 227 / 0.04);
+    --provider-filter: brightness(0) invert(1);
+    --provider-opacity: 0.9;
+    --provider-label: var(--ink-2);
+    transition:
+      background-color 150ms ease-out,
+      border-color 150ms ease-out;
+  }
+
+  .source-row:hover .source-logo,
+  .source-row:focus-within .source-logo {
+    border-color: var(--line-strong);
+    background: rgb(247 239 227 / 0.08);
     --provider-filter: none;
     --provider-opacity: 1;
-    --provider-label: var(--ink-2);
   }
 
   .source-logo.local {
-    width: 26px;
+    width: 34px;
+    padding: 0;
   }
 
   .source-name {
