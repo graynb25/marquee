@@ -1,10 +1,10 @@
 # Marquee IPC v1: data, catalog and settings
 
 Status: implemented in the vertical slice on `master`. This is the contract for
-the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. Home, Search,
-Detail, My List, History and Settings call these functions. The browser preview
-and a desktop app without a TMDB key still use the demo payloads in
-`src/lib/data/demo.ts`.
+the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. Home, Browse,
+Search, Calendar, Detail, My List, History and Settings call these functions.
+The browser preview and a desktop app without a TMDB key still use the demo
+payloads in `src/lib/data/demo.ts`.
 
 ## 1. Rules
 
@@ -32,6 +32,7 @@ and a desktop app without a TMDB key still use the demo payloads in
 | `tmdb_test_key` | `{ key?: string \| null }` | `TmdbTestResult` |
 | `tmdb_clear_key` | none | `TmdbKeyResult` |
 | `catalog_home` | none | `HomePayload` |
+| `catalog_browse` | `{ input: BrowseInput }` | `BrowsePage` |
 | `catalog_search` | `{ input: SearchInput }` | `SearchPage` |
 | `title_detail` | `{ input: { id: string } }` | `TitleDetail` |
 | `season_detail` | `{ input: { titleId: string; season: number } }` | `SeasonDetail` |
@@ -40,9 +41,11 @@ and a desktop app without a TMDB key still use the demo payloads in
 | `library_list` | `{ input: LibraryListInput \| null }` | `LibraryEntry[]` |
 | `library_upsert` | `{ input: LibraryUpsertInput }` | `LibraryEntry` |
 | `library_remove` | `{ titleId: string }` | `void` |
+| `continue_list` | `{ input?: ContinueListInput \| null }` | `ContinueEntry[]` |
 | `progress_set` | `{ input: ProgressSetInput }` | `ProgressSummary` |
 | `history_list` | `{ input: HistoryListInput \| null }` | `HistoryEntry[]` |
 | `history_clear` | none | `{ cleared: number }` |
+| `calendar` | `{ input: CalendarInput }` | `CalendarPayload` |
 
 `catalog_home` and `catalog_search` return `NO_TMDB_KEY` when no key is stored.
 The TypeScript wrapper turns that into the demo payload described in section 8.
@@ -169,6 +172,114 @@ cache row is omitted; the payload is marked stale if any section failed.
 TMDB results are appended by id. If the remote call fails and local matches
 exist, the local page is returned with `localOnly=true` and `stale=true`.
 
+### 4.1 Browse
+
+```ts
+type BrowseInput = {
+  kind: "movie" | "series" | "anime";
+  region?: string;            // defaults to settings.region
+  language?: string;          // defaults to settings.language
+  service?: string | null;    // provider slug or TMDB provider id
+  genre?: number | null;      // TMDB genre id
+  year?: number | null;       // 1870 to 2100
+  sort?: "popular" | "rating" | "recent" | "title";
+  page?: number;              // clamped to 1..500
+  perPage?: number;           // clamped to 6..20
+};
+
+type BrowsePage = {
+  items: TitleSummary[];
+  page: number;
+  totalPages: number;
+  totalResults: number;
+  hasNext: boolean;
+  perPage: number;
+  kind: "movie" | "series" | "anime";
+  region: string;
+  source: string;             // "TMDB" or "TMDB anime"
+  stale: boolean;
+  demo: boolean;
+};
+```
+
+`catalog_browse` uses TMDB discover with `watch_region`, `with_watch_providers`,
+`with_genres`, the year field and the sort key. A service is a curated provider
+slug or a TMDB provider id from the registry. Jellyfin and Plex have no TMDB
+provider id, so they are rejected as a discovery filter. Anime uses TV discover
+with genre 16 and `with_origin_country=JP`; it is labelled `TMDB anime` and is
+not AniList data. Results are cached for 15 minutes with a 7 day stale fallback.
+
+### 4.2 Continue list
+
+```ts
+type ContinueListInput = {
+  includeCompleted?: boolean; // default false
+  limit?: number;             // clamped to 1..20, default 20
+};
+
+type ContinueEntry = {
+  title: TitleSummary;
+  progress: ProgressSummary | null;
+  nextEpisode: NextUp | null;
+  totalEpisodes: number;
+  lastSource: string;         // playback_state.origin
+  updatedAt: number;
+};
+```
+
+`continue_list` joins `library`, the newest `playback_state` row per title and
+`titles`. It returns one card per title. A completed movie and a completed
+series with no following episode are excluded unless `includeCompleted` is true.
+A completed episode with a following episode returns that next episode. The
+list is ordered by the newest progress write.
+
+### 4.3 Calendar
+
+```ts
+type CalendarInput = {
+  from?: string;                  // YYYY-MM-DD local date
+  to?: string;                    // YYYY-MM-DD local date
+  days?: number;                  // 1..31, default 7 when from/to are absent
+  timezoneOffsetMinutes?: number; // minutes east of UTC, -840..840
+  region?: string;                // defaults to settings.region
+};
+
+type CalendarEntry = {
+  id: string;
+  title: TitleSummary;
+  season: number;
+  episode: number;
+  name: string;
+  overview: string;
+  stillPath: string | null;
+  airDate: string;                // YYYY-MM-DD from TMDB
+  airsAt: number;                 // UTC seconds at 00:00 for that date
+  kind: "next" | "last";
+  beyondWindow: boolean;
+};
+
+type CalendarPayload = {
+  entries: CalendarEntry[];
+  windowStart: number;
+  windowEnd: number;
+  fromDate: string;
+  toDate: string;
+  region: string;
+  timezoneOffset: number;
+  source: string;                 // "TMDB"
+  stale: boolean;
+  demo: boolean;
+};
+```
+
+`calendar` reads the library series and anime titles, requests TMDB TV detail
+for `next_episode_to_air` and `last_episode_to_air`, and keeps entries in the
+local date window plus future `next` entries beyond it. A missing or invalid
+TMDB air date is skipped; no date or clock time is invented. TMDB supplies a
+date, not a broadcast time, so the UI groups by the local date and shows a
+countdown instead of a false time. Air dates are cached for 30 minutes with a
+3 day stale fallback.
+
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
 `tmdbKeyKind`, `providers` and `sources`. `sources` contains `tmdbEnabled`,
@@ -265,10 +376,12 @@ credential. TTLs:
 
 | Data | Fresh for | Stale fallback for |
 |---|---|---|
-| Trending and discover | 1 hour | 7 days |
+| Trending and home discover | 1 hour | 7 days |
+| Browse discovery | 15 minutes | 7 days |
 | Detail (credits, videos, external ids, recommendations, images) | 24 hours | 90 days |
 | Watch providers | 6 hours | 14 days |
 | Search | 10 minutes | 1 day |
+| Calendar air dates | 30 minutes | 3 days |
 
 A fresh row is served without network. An expired row is revalidated with
 `If-None-Match` when an ETag exists; a `304` refreshes the timestamps. If the
@@ -321,15 +434,17 @@ failures become `INTERNAL` with `diagnosticsId: "ipc-unknown"`.
 There are two demo paths:
 
 1. **Browser preview.** `isTauri()` is false. `getAppInfo`, `bootstrap`, home,
-   search, detail, seasons, providers, library, history and settings return
-   values built from `src/lib/data/demo.ts`. Write commands are no-ops or return
-   the matching demo object. Setting or testing a key throws a clear validation
-   error because keys require the desktop process.
+   browse, search, calendar, detail, seasons, providers, library, history and
+   settings return values built from `src/lib/data/demo.ts`. Write commands are
+   no-ops or return the matching demo object. Setting or testing a key throws a
+   clear validation error because keys require the desktop process.
 2. **Tauri without a key.** The Rust commands for `catalog_home`,
-   `catalog_search`, `title_detail` and `season_detail` return `NO_TMDB_KEY`.
-   `src/lib/api.ts` catches exactly that code and returns the same demo payload
-   with `demo: true`. Local library, progress, history, settings and the seeded
-   provider list still work in Rust without a key.
+   `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
+   `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
+   and returns the same demo payload with `demo: true`. Continue uses the local
+   library and playback rows in Rust, and falls back to the demo progress seeds
+   when the app is in demo mode. Local library, progress, history, settings and
+   the seeded provider list still work in Rust without a key.
 
 No fallback invents live data and no fallback hides the demo flag. A caller that
 needs to distinguish real and demo data reads `demo` from the payload or
@@ -388,8 +503,10 @@ JustWatch notices stay in the Home/detail footers and Settings/About.
 
 Offline unit tests cover key type detection, credential redaction, TMDB URL and
 auth building, provider normalization from fixtures, cache keys, completion
-math, migration idempotence, provider search URL construction and offer URL
-allowlist rejection. No live key is needed.
+math, migration idempotence, provider search URL construction, offer URL
+allowlist rejection, browse validation and page bounds, provider id resolution,
+continue dedupe and completion exclusion, and calendar window and grouping
+input. No live key is needed.
 
 An ignored smoke test runs only when `TMDB_API_KEY` is set:
 

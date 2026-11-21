@@ -1,11 +1,13 @@
 # Marquee implementation status
 
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
-integration vertical slice and the offer handoff slice on `master`. Home,
-Search, Detail, My List, History and Settings call the typed commands in
-`src/lib/api.ts`. The demo catalogue remains the fallback in the browser preview
-and whenever no TMDB key is stored. Paid offers now open a validated browser
-link; no paid service is played or embedded in Marquee.
+integration vertical slice, the offer handoff slice, and the discovery and
+calendar slice on `master`. Home, Browse, Search, Calendar, Detail, My List,
+History and Settings call the typed commands in `src/lib/api.ts`. Browse has
+real filters and paging, Continue has one card per title and Calendar groups
+TMDB air dates by local day. The demo catalogue remains the fallback in the
+browser preview and whenever no TMDB key is stored. Paid offers open a
+validated browser link; no paid service is played or embedded in Marquee.
 
 ## Verified
 
@@ -14,9 +16,18 @@ link; no paid service is played or embedded in Marquee.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 50 passed, 1 ignored live TMDB smoke test
-- Browser preview at 1440 by 900: Home, Search, Detail, My List, History and
-  Settings render from the demo catalogue with 0 console errors
+- `cargo test` in `src-tauri`: 61 passed, 1 ignored live TMDB smoke test
+- Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
+  My List, History and Settings render from the demo catalogue with 0 console
+  errors
+- Browser preview: Browse Movies filters by service, genre, year, sort and
+  region, shows a single filtered title, a designed empty state after a
+  zero-result filter set, and the demo and reset controls
+- Browser preview: Calendar shows the next-up card, seven day chips with count
+  dots, the selected day list, poster rows, episode badges, countdowns and the
+  Beyond this week group
+- Browser preview: Home Continue renders six title cards and Up next renders
+  three episode cards with no duplicated title across the two rows
 - Browser preview: Home hero says "Continue on Max · 94 min left", the Continue
   watching cards open a provider search or the title detail, and Up next cards
   expose the same handoff labels
@@ -43,6 +54,10 @@ Reference screenshots live in `docs/screenshots/`:
 - `home-handoff-1440x900.png`
 - `home-loading-1440x900.png`
 - `home-filter-empty-1440x900.png`
+- `continue-1440x900.png`
+- `browse-filters-1440x900.png`
+- `browse-empty-1440x900.png`
+- `calendar-1440x900.png`
 - `command-palette-1440x900.png`
 - `detail-breaking-bad-1440x900.png`
 - `detail-dune-1440x900.png`
@@ -115,6 +130,48 @@ Reference screenshots live in `docs/screenshots/`:
   panel offers a retry and, when live, a switch to the demo catalogue.
 - No duplicate Continue card is rendered for the same title.
 
+### Browse
+
+- Calls `catalogBrowse()` for Movies, Shows and Anime instead of filtering the
+  titles already loaded on Home.
+- Filters cover service, genre, year, sort and region, plus a clear reset. The
+  sidebar source filter is the same service filter and re-fetches the page.
+- Paging uses a Load more button with page, total pages and an end-of-shelf
+  state. Pages are bounded in Rust.
+- Loading uses poster skeletons. Empty, error, offline, stale and demo states
+  have explicit panels or badges. The demo notice names the sample catalogue.
+- Anime uses TMDB TV discover with genre 16 and origin country JP and is
+  labelled `TMDB anime`; no AniList data is implied.
+- Loaded browse titles are remembered in a small pool for the Ctrl K palette.
+  The palette still uses local matching and does not duplicate the Search page.
+
+### Continue list
+
+- `continueList()` returns one entry per title with progress, next episode,
+  total episodes, last source and update time.
+- Home Continue uses entries with partial progress. Home Up next uses the next
+  episode for titles not already shown in Continue, so no title appears twice.
+- The existing progress bar and time chip are unchanged. Resume actions still
+  open a provider handoff or the title detail, never a fake player.
+- Completed titles are excluded by default; an explicitly completed episode
+  with a following episode becomes an Up next card.
+
+### Calendar
+
+- Lives under Library in the sidebar at `/calendar`.
+- Uses `calendar()` for library series and anime titles. The default window is
+  seven local days plus future next episodes beyond the week.
+- The page has a next-up card, seven selectable day chips with count dots, the
+  selected day list, poster rows, episode badges, local-date countdowns, and a
+  Beyond this week group.
+- Dates use tabular Inter. TMDB supplies a date without a broadcast time, so
+  the page shows the local date and a countdown and says that no clock time is
+  invented.
+- Region changes re-fetch the calendar. The active service filter hides
+  episodes whose title is not on that service, except for local servers, which
+  have no calendar feed yet and show all titles with a note.
+- Loading, empty, error, offline, stale and demo states are designed.
+
 ### Search
 
 - Demo mode keeps the local title, genre, year and action search.
@@ -178,8 +235,20 @@ Reference screenshots live in `docs/screenshots/`:
   handling with `Retry-After`.
 - TMDB trending, discover, search, movie and TV detail, credits, videos,
   external ids, recommendations, images, watch providers and season detail.
-- `api_cache` TTLs: 1 hour trending, 24 hours detail, 6 hours providers, 10
-  minutes search, with ETag revalidation and stale fallback.
+- `catalog_browse` with TMDB discover filters for region, watch provider,
+  genre, year and sort. Provider slugs resolve to TMDB ids from the registry;
+  local sources are rejected as discovery filters. Anime is TV discover with
+  genre 16 and origin country JP.
+- `continue_list` reads the newest playback row per library title, returns one
+  card per title, excludes completed titles by default, and exposes the next
+  episode, total episodes and last playback source.
+- `calendar` reads library series and anime, fetches TMDB
+  `next_episode_to_air` and `last_episode_to_air`, and returns UTC timestamps
+  plus YYYY-MM-DD air dates. The pure window and grouping code is unit tested
+  around timezone offsets, invalid dates and beyond-week entries.
+- `api_cache` TTLs: 1 hour trending, 15 minutes browse, 24 hours detail, 6 hours
+  providers, 10 minutes search, 30 minutes calendar, with ETag revalidation and
+  stale fallback.
 - Provider normalization for `flatrate`, `free`, `ads`, `rent` and `buy`. No
   prices, quality tags or per-service deep links are invented; the TMDB/JustWatch
   watch page is stored as the fallback.
@@ -201,10 +270,10 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Stubbed or absent
 
-- `catalog_browse` and a Continue list command. Browse shows the titles loaded
-  on Home, filtered by kind; it is not a full discovery shelf yet.
-- Live TMDB verification in this pass. No key was available in the environment.
-  The provider search links and `offer_open` validation are unit-tested offline.
+- Live TMDB verification for browse, continue and calendar. No key was
+  available in the environment. The filters, provider ids, page bounds,
+  continue dedupe and completion rules, and calendar date windows are unit
+  tested offline.
 - Full watched counts across seasons that have not been loaded. Detail counts
   the watched marks known from loaded seasons, the local watched state and the
   server flags.
@@ -215,11 +284,16 @@ Reference screenshots live in `docs/screenshots/`:
 - Exact provider title deep links. Marquee uses a verified provider search or
   the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
   remote page rendering.
-- Extension host, Trakt, AniList, sync, calendar, stats, backup and updater.
+- Extension host, Trakt, AniList, sync, stats, backup and updater.
+- Calendar broadcast times. TMDB gives a date only, so the calendar shows a
+  local date and countdown and never invents a clock time.
+- Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
+  matches for library series and anime, capped at 40 titles per request.
 - Content ratings. `certification` is empty until release-date or content-rating
   calls are added. Title year `0` is the honest sentinel when TMDB has no date.
-- Anime identity and AniList mapping. TMDB TV results are `series`, never
-  `anime`, until the AniList mapping work lands.
+- Anime identity and AniList mapping. Anime browse labels TMDB TV results as
+  `anime` with genre 16 and origin country JP, but there is no AniList score,
+  relation or episode offset mapping yet.
 - Manual title links and merges. The external id table is ready for offsets and
   confidence, but the UI does not expose them.
 - Light and system themes. They are visible as disabled notes in Settings.
@@ -228,10 +302,11 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Add `catalog_browse`, a Continue list command and a calendar command, then
-   move Browse off the Home section cache.
-2. Verify one live Home load, one live search and one live detail load with a
-   real TMDB key, including 429 retry and stale cache behavior.
+1. Verify one live Browse filter set, one live Continue row and one live
+   Calendar week with a real TMDB key, including browse paging and region
+   changes.
+2. Verify one live Home load, one live search and one live detail load with the
+   same key, including 429 retry and stale cache behavior.
 3. Add the Rust image cache and asset scope, then use TMDB logos, stills and
    provider logos end to end.
 4. Add the player/source contract and the first local or media-server source,

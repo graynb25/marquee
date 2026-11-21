@@ -1,7 +1,7 @@
 # Parking lot
 
-Updated 2026-11-21. UI integration and offer handoff slices are on `master`. No
-sessions or dev servers are running.
+Updated 2026-11-21. UI integration, offer handoff, and discovery and calendar
+slices are on `master`. No sessions or dev servers are running.
 
 ## Last verified state
 
@@ -18,6 +18,17 @@ sessions or dev servers are running.
   `tmdbClearKey`. Region, sources and onboarding persist with `settingsUpdate`.
 - My List, progress, episode marks and history use the library, progress and
   history commands with optimistic rollback and announcements.
+- Browse Movies, Shows and Anime use `catalog_browse` with service, genre,
+  year, sort and region filters, a reset, Load more paging, skeletons, empty,
+  error, offline, stale and demo states. Anime is TMDB anime, not AniList.
+- `continue_list` returns one card per title with progress, next episode, total
+  episodes and last source. Home Continue and Up next share it and do not show
+  the same title twice.
+- Calendar is under Library at `/calendar`. It uses TMDB next and last air
+  dates for library series, a seven day local window, day chips with count
+  dots, a next-up card, local-date countdowns, and a Beyond this week group.
+- Region changes re-fetch Home, Browse and Calendar. The sidebar service filter
+  applies to Browse on the server and to Home and Calendar in the view.
 - Paid offers hand off to a browser. `offer_open` validates the URL and opens
   it through `tauri-plugin-opener`; the WebView cannot call the opener command
   directly. Nine curated providers have a link registry. Disney+ has no verified
@@ -30,8 +41,13 @@ sessions or dev servers are running.
 - Demo catalogue remains the fallback in the browser preview, without a key and
   from the Settings switch. Demo offers open JustWatch and carry a Demo tag.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (50 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
-  a 1440 by 900 browser preview over Home and Detail with 0 console errors.
+  `cargo test` (61 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
+  a 1440 by 900 browser preview over Home, Browse, Calendar and Detail with 0
+  console errors.
+- Browser preview checked Browse service, genre, year, sort and region filters,
+  the reset control, the filtered shelf, the zero-result empty state, the
+  Calendar next-up card, seven day chips, selected day list and Beyond this
+  week group, and Home Continue and Up next with no duplicated title.
 - Browser preview checked the availability groups, the external-link buttons,
   the disabled Jellyfin tile and its note, the demo JustWatch links, the
   `Continue on Max · 94 min left` label, and the provider search URLs opened by
@@ -55,23 +71,26 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify one live Home load, one live search and one live detail load with a
-   real TMDB key, including 429 retry and stale cache behavior.
-2. Check live TMDB provider offers in a few regions: the search link, the
+1. Verify one live Browse filter set with paging, one live Continue row and one
+   live Calendar week with a real TMDB key, including a region change.
+2. Verify one live Home load, one live search and one live detail load with the
+   same key, including 429 retry and stale cache behavior.
+3. Check live TMDB provider offers in a few regions: the search link, the
    Disney+ TMDB/JustWatch fallback and the region-specific JustWatch search.
-3. Add the image cache and asset scope, then use TMDB and provider logos end to
+4. Add the image cache and asset scope, then use TMDB and provider logos end to
    end.
-4. Add `catalog_browse`, a Continue list command and a calendar command, then
-   move Browse off the Home section cache.
 5. Add the player/source contract and the first local or media-server source,
    then Jellyfin and Plex. Keep paid services on the handoff path. Add the
    QuickJS extension host after that.
 
 ## Known gaps
 
-- No full discovery browse command. Browse uses the Home sections.
-- No Continue list or calendar command. Continue watching derives from
-  `libraryList`.
+- Live TMDB verification of Browse, Continue and Calendar. The offline tests
+  cover filters, provider ids, page bounds, dedupe, completion and date windows.
+- Calendar has air dates only, because TMDB does not supply a broadcast time.
+  No clock time is shown and no date is invented.
+- Calendar covers TMDB-matched library series and anime, capped at 40 titles
+  per request. Jellyfin and Plex calendar feeds are not wired.
 - Watched counts cover loaded seasons and known local marks, not every unloaded
   season.
 - No image cache, blurhash or asset protocol scope.
@@ -80,7 +99,8 @@ otherwise.
   pages or the TMDB/JustWatch watch page; no affiliate parameters and no
   embedded remote pages.
 - No Trakt, AniList, sync, stats, backup or updater.
-- Anime titles are TMDB series until the AniList mapping lands.
+- Anime browse labels TMDB TV results as `TMDB anime` with genre 16 and origin
+  country JP. There is no AniList identity, score or numbering map yet.
 - Light and system themes are disabled.
 
 ## References
