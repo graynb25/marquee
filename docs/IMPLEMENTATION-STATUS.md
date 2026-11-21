@@ -19,8 +19,12 @@ between them without losing position or play state, and Settings stores a
 default quality that bootstrap restores. A user can also add a Plex server with
 a pasted Plex token, test it, browse movie and show libraries, open a title and
 read its seasons and episodes. Plex artwork uses the same loopback proxy with
-`X-Plex-Token`, and Plex playback is disabled with an honest "Playback arrives
-with the Plex player" note. TMDB posters, backdrops, stills and provider marks
+`X-Plex-Token`. On a Plex movie or episode, Play and Resume resolve the first
+browser-compatible direct-play part, stream it through the proxy, save the
+position locally and report to the Plex timeline and scrobble. A file that
+needs transcoding shows the same "This file needs transcoding" panel with an
+Open in Plex button. Plex PIN/JWT sign-in, Plex search and transcoding stay
+deferred. TMDB posters, backdrops, stills and provider marks
 resolve through a Rust disk cache, are resized and written as WebP, and load
 through the Tauri asset protocol on repeat views. Settings shows the cache
 count, size, 512 MB limit and oldest entry.
@@ -53,16 +57,23 @@ step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 215 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 229 passed, 1 ignored live TMDB smoke test
 - Plex client and service: token header, client id, root and identity info,
   section listing, movie items, season children, show `allLeaves`, TEXT rating
   keys, JSON and XML parsing, bad token, redirect and server error mapping,
   token-free images, section counts and page caching all pass offline
+- Plex playback: MP4 and MKV metadata mapping, first compatible Media/Part
+  selection, MP4/H.264/AAC and WebM/VP9/Opus acceptance, HEVC/AC3/MKV and
+  unsafe part rejection, the typed `PLEX_TRANSCODE_REQUIRED` error with a
+  token-free web link, proxy stream URLs, resume merge with local and Plex
+  timestamps, completed rows starting at zero, and timeline and scrobble
+  query values with the token only in the header
 - Plex URL policy: public HTTPS, LAN grant, credentials and query rejection,
   token shape, and token redaction pass offline
-- Proxy: Jellyfin and Plex header injection, Plex image path validation, Plex
-  Range and content headers, wrong path token, POST, foreign Host, path escape,
-  non-media path, image Content-Type and cross-origin redirect rejection pass
+- Proxy: Jellyfin and Plex header injection, Plex image and media part path
+  validation, Plex Range and content headers, percent-encoded filenames, wrong
+  path token, POST, foreign Host, path escape, non-media path, image Content-Type
+  and cross-origin redirect rejection pass
 - Migration 6: an old Jellyfin server, cached item and playback row survive the
   `media_servers` rebuild, and a `plex` row inserts cleanly
 - Extension host: manifest and zip safety, capability denial, ambient API
@@ -108,9 +119,16 @@ step.
   900 with 0 console errors, the sidebar shows Plex CONNECTED or SETUP NEEDED
   from the same media-server state, the Movies and Shows tabs switch, and the
   Plex detail shows poster, backdrop, overview, season tabs and episodes with
-  Play disabled and "Playback arrives with the Plex player." Captures
-  `plex-library-1440x900.png`, `plex-setup-1440x900.png`,
-  `plex-empty-1440x900.png` and `plex-detail-1440x900.png`.
+  Play and Resume enabled. Captures `plex-library-1440x900.png`,
+  `plex-setup-1440x900.png`, `plex-empty-1440x900.png`,
+  `plex-detail-1440x900.png`, `plex-play-1440x900.png`,
+  `plex-resume-1440x900.png` and `plex-shows-1440x900.png`.
+- Browser preview: the Plex player branch shows the labelled `Plex preview
+  sample`, the one `Source` quality option with "This source has one quality.",
+  the resume chip and the same Ember glass controls at 1440 by 900 with 0
+  console errors. Interstellar shows the `PLEX_TRANSCODE_REQUIRED` panel with
+  Open in Plex, and the action opens the token-free Plex web item URL. Captures
+  `plex-player-1440x900.png` and `plex-transcode-1440x900.png`.
 - Browser preview: the Plex settings panel shows server URL, a password token
   field, the token help copy, the LAN grant and the three preview states. Connect
   is disabled until the URL, token and LAN grant are present; Connect clears the
@@ -204,6 +222,11 @@ Reference screenshots live in `docs/screenshots/`:
 - `plex-setup-1440x900.png`
 - `plex-empty-1440x900.png`
 - `plex-detail-1440x900.png`
+- `plex-play-1440x900.png`
+- `plex-resume-1440x900.png`
+- `plex-shows-1440x900.png`
+- `plex-player-1440x900.png`
+- `plex-transcode-1440x900.png`
 - `plex-library-1100x720.png`
 - `plex-detail-1100x720.png`
 - `home-jellyfin-rail-1440x900.png`
@@ -542,12 +565,36 @@ Reference screenshots live in `docs/screenshots/`:
   a PosterCard grid, server status with section counts, and loading, empty,
   error and setup states.
 - `/plex/:serverId/:itemId` shows the Plex poster, backdrop, overview, facts and
-  the series episode list by season. Play is disabled with "Playback arrives
-  with the Plex player." No Plex stream, progress report or fake Play exists.
+  the series episode list by season. Play and Resume are enabled for a movie and
+  for the next series episode, and every episode row has a Play control.
+- `media_playback_plan` for Plex reads `/library/metadata/{ratingKey}` and picks
+  the first direct-play Media/Part where the container is MP4, M4V or WebM, the
+  video is H.264 or VP9 and the audio is AAC or Opus. The plan is one `Source`
+  variant with a loopback proxy URL, duration, title, year, proxied poster,
+  server id, rating key and resume position. Rating keys and part ids stay TEXT,
+  and no variant carries the Plex token.
+- Plex resume takes the newer of the local `media_playback` row and the Plex
+  `viewOffset` using `lastViewedAt`. A completed local row, or a Plex item with
+  `viewCount > 0`, starts at zero. The same `resumePositionSec` drives the player
+  bar and time chip, and it survives a restart.
+- A part outside the direct-play matrix returns `PLEX_TRANSCODE_REQUIRED` with a
+  token-free Plex web item link. The player shows "This file needs transcoding"
+  and an Open in Plex button. No transcode URL, HLS manifest or fake Play exists.
+- Plex progress saves to `media_playback` first, then reports `playing`,
+  `progress` and `stopped` to `/:/timeline` with `ratingKey`, state, time and
+  duration in milliseconds, the token header and
+  `X-Plex-Client-Identifier`. A completed stop calls `/:/scrobble` with the
+  library identifier. The token stays in the header and never enters a URL.
+- The loopback proxy accepts only the Plex image shape and
+  `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts,
+  preserves Range, 206 headers and percent-encoded filenames, injects
+  `X-Plex-Token`, and rejects another host, path escape, query string or file
+  extension.
 - The browser preview keeps a sample Plex server with Movies and Shows,
   season and episode data, plus Setup needed and Empty library states from the
-  Settings panel. Every Plex screen carries a Preview data notice that says no
-  Plex server was contacted.
+  Settings panel. A Plex Play opens a labelled `Plex preview sample` with one
+  Source variant, and Interstellar shows the transcode panel. Every Plex screen
+  carries a Preview data notice that says no Plex server was contacted.
 
 ### Extensions
 
@@ -709,12 +756,15 @@ Reference screenshots live in `docs/screenshots/`:
   and episode numbers, played percentage, playback position ticks and media
   streams.
 - Plex client with server info from the root or `/identity`, sections, section
-  items, metadata, children and `allLeaves`. It sends `X-Plex-Token`,
-  `X-Plex-Client-Identifier: marquee-desktop`, `X-Plex-Product: Marquee` and
-  `X-Plex-Version`. JSON is preferred and XML is parsed with `roxmltree`; every
-  rating key stays TEXT. Typed mapping covers movie, show, season and episode,
-  runtime milliseconds, parent and show keys, season and episode numbers,
-  watched percentage and section type.
+  items, metadata, children, `allLeaves`, playback metadata, timeline and
+  scrobble. It sends `X-Plex-Token`, `X-Plex-Client-Identifier:
+  marquee-desktop`, `X-Plex-Product: Marquee` and `X-Plex-Version`. JSON is
+  preferred and XML is parsed with `roxmltree`; every rating key and part id
+  stays TEXT. Typed mapping covers movie, show, season and episode, runtime
+  milliseconds, parent and show keys, season and episode numbers, watched
+  percentage, Media/Part/Stream trees and section type. Direct play accepts MP4,
+  M4V or WebM with H.264 or VP9 video and AAC or Opus audio; no source is
+  transcoded.
 - Plex server and item cache in the shared `media_servers` and `media_items`
   tables. A 30 second in-memory page and section cache keeps clicks fast without
   hiding a network failure as live data. Removing a Plex server deletes its
@@ -728,10 +778,17 @@ Reference screenshots live in `docs/screenshots/`:
   per-kind token header injection (`X-Emby-Token` or `X-Plex-Token`), same-origin
   redirect limit, request and body caps, Range and 206 preservation, graceful
   shutdown and no token logging. A Plex session accepts only
-  `/library/metadata/<key>/thumb` or `/art` paths.
+  `/library/metadata/<key>/thumb` or `/art` images and
+  `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts.
 - Jellyfin direct-play plan and transcode error in the Jellyfin service, with a
   90 percent played flag and a local `media_playback` row for resume across
   restarts.
+- Plex direct-play plan, resume merge and transcode error in the Plex service.
+  The first compatible part becomes one `Source` variant over the proxy. The
+  newer of the Plex `viewOffset` and local `media_playback` wins, completed rows
+  start at zero, and a part outside the matrix returns `PLEX_TRANSCODE_REQUIRED`
+  with a token-free web link. Timeline and scrobble requests use the token
+  header; a completed stop is scrobbled once.
 - Local mock Jellyfin HTTP server for offline tests: auth success and failure,
   public info, views, items, runtime mapping, cache hits, image URLs, private
   host policy, PlaybackInfo, raw image and MP4 bytes with Range replies, and
@@ -762,11 +819,11 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Blurhash and dominant-colour paint. The disk cache stores WebP after the
   first fetch, but the UI does not paint a blurhash placeholder yet.
-- Jellyfin transcoding, HLS and subtitle burn-in. A file outside the direct-play
-  matrix opens in Jellyfin. Plex playback, Plex progress and the Plex PIN/JWT
-  account flow are not implemented; Plex detail shows a disabled Play control
-  with "Playback arrives with the Plex player." No paid service is played or
-  embedded.
+- Jellyfin and Plex transcoding, HLS and subtitle burn-in. A file outside the
+  direct-play matrix opens in Jellyfin or Plex. Plex PIN/JWT sign-in and Plex
+  search are not implemented. Plex text subtitle tracks are not wired yet; a
+  Plex plan with none simply shows no subtitle menu. No paid service is played
+  or embedded.
 - HLS playback and hls.js. The plan type and UI branch are typed, but no HLS
   source ships. MP4 is the first target.
 - Built-in subtitle tracks. The plan and player menu support them, but the
@@ -792,9 +849,9 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
-- Plex search, Plex progress reporting and Plex next-up. Plex browse does not
-  accept a query yet; the command returns a typed message that Plex search
-  arrives with the Plex player.
+- Plex search, Plex next-up and Plex text subtitle tracks. Plex browse does not
+  accept a query yet; the command returns a typed message that Plex search is
+  not wired yet.
 - Jellyfin and Plex image caching. Server posters and stills use the loopback
   proxy and are fetched again on each view. Only TMDB artwork is written to the
   disk cache, and a proxy failure falls back to the designed title artwork.
@@ -813,13 +870,12 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Add the Plex player and Plex progress: direct play or the documented Plex
-   transcode path, timeline and scrobble reporting, resume from `viewOffset`,
-   and the same quality and subtitle controls where the Plex source supports
-   them.
-2. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback and
-   a restart against a real Plex server. Keep the PIN/JWT flow deferred until
-   the token path is proven.
+1. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback,
+   direct play, resume, timeline, scrobble and a restart against a real Plex
+   server. Keep the PIN/JWT flow deferred until the token path is proven.
+2. Verify Jellyfin play, resume, progress, proxied images and the transcode panel
+   against a real Jellyfin server, including several direct sources and every
+   quality switch.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
    permission sheet, install, update with an added host, toggle, health, logs and
    remove, then confirm the community sample catalog appears in the host.

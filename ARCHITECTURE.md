@@ -28,10 +28,10 @@ streaming client.
 | Extensions | QuickJS through rquickjs |
 | Frontend | Svelte 5 with runes, TypeScript, Vite |
 | Styling | Tailwind CSS 4 with the Ember token set |
-| Player | HTML5 video for MP4 and WebM, direct Jellyfin streams |
+| Player | HTML5 video for MP4 and WebM, direct Jellyfin and Plex streams |
 | Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
-| Media server | Jellyfin and Plex (Plex browsing only) |
+| Media server | Jellyfin and Plex, library browsing and direct playback |
 
 ## System map
 
@@ -44,8 +44,10 @@ Rust core (Tauri)
   |-- TMDB client: metadata, discover, search, offers
   |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
   |-- Jellyfin client: auth, views, items, playback info, progress
-  |-- Plex client: token auth, sections, movies, shows, seasons, episodes
-  |-- Loopback proxy (axum): authenticated server images and Jellyfin streams
+  |-- Plex client: token auth, sections, movies, shows, seasons, episodes,
+  |                 direct playback plans, timeline and scrobble
+  |-- Loopback proxy (axum): authenticated server images, Jellyfin streams and
+  |                 Plex media parts
   |-- QuickJS host (rquickjs): built-in, community and future provider packages
   |-- Windows Credential Manager: TMDB key, Jellyfin and Plex tokens
   |-- DPAPI: extension storage values
@@ -61,7 +63,7 @@ HTML5 player (WebView) or system browser
 - Svelte owns layout, animation, optimistic UI and keyboard interaction.
 - The WebView never receives a TMDB key or a Jellyfin or Plex token.
 - The WebView cannot supply a playback URL. A playback plan is resolved from a
-  title id or a stored Jellyfin item id.
+  title id or a stored Jellyfin or Plex item id.
 - Any change to a shipped migration is a schema reset, not an edit.
 
 ## Frontend
@@ -119,7 +121,7 @@ Schema version 6 adds:
 - `api_cache`
 
 Ids are TEXT on every boundary. A title is canonicalized by external id, not by
-title alone. A playback plan is per title or per Jellyfin item. History is
+title alone. A playback plan is per title or per Jellyfin or Plex item. History is
 append-only and soft-deleted. `media_servers` holds either a `jellyfin` or a
 `plex` row, one row per server and account. `media_items` stores Jellyfin views
 and items and Plex sections, movies, shows, seasons and episodes; a Plex
@@ -216,8 +218,22 @@ completion rule marks the film watched at 90 percent.
    `/library/metadata/{key}/thumb` or `/art`. The loopback proxy injects
    `X-Plex-Token` upstream and accepts only that image path shape for a Plex
    session. The WebView never sees the token and never supplies an image URL.
-6. Plex playback, progress, search and the PIN/JWT account flow are deferred.
-   The detail page disables Play with "Playback arrives with the Plex player."
+6. `media_playback_plan` reads `/library/metadata/{key}` and chooses the first
+   direct-play Media/Part where the container is MP4, M4V or WebM, the video is
+   H.264 or VP9 and the audio is AAC or Opus. The plan is one `Source` variant
+   over the loopback proxy, with duration, title, year, proxied poster, server
+   id, rating key and a resume position. `viewOffset` is merged with the local
+   `media_playback` row: the newer position wins and a completed row starts at
+   zero. The token is never in the plan or URL.
+7. No compatible part returns `PLEX_TRANSCODE_REQUIRED` with a token-free Plex
+   web item link. Marquee does not build a transcode URL, HLS manifest or libmpv
+   session here.
+8. Progress saves locally first, then reports `playing`, `progress` and
+   `stopped` to `/:/timeline` with `ratingKey`, state, time and duration in
+   milliseconds, the token header and `X-Plex-Client-Identifier`. A completed
+   stop also calls `/:/scrobble` with the library identifier. Resume survives a
+   restart from `media_playback`. Paid services are never reported.
+9. Plex PIN/JWT sign-in and search remain deferred.
 
 ### Extensions
 
@@ -243,7 +259,8 @@ enabled state and shows a diff. No public registry exists.
 - Proxy: loopback only, per-server, random path token, exact origin, GET and
   HEAD, Range, no cross-origin redirects, no token logging. The upstream header
   is `X-Emby-Token` for Jellyfin and `X-Plex-Token` for Plex. A Plex session
-  accepts only `/library/metadata/<key>/thumb` or `/art` images.
+  accepts only `/library/metadata/<key>/thumb` or `/art` images and
+  `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts.
 - URL handoff: HTTPS, no userinfo, no private host, no non-default port, strict
   allowlist, system browser only.
 - Media server origins: public hosts need HTTPS, credentials and query strings
@@ -273,8 +290,9 @@ current commits, sets the version to the next commit count and syncs the files.
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
   Range forwarding, playback plans, quality selection, the Plex client and
-  section mapping, JSON and XML Plex parsing, Plex image paths, the image cache
-  and the QuickJS host.
+  section mapping, JSON and XML Plex parsing, Plex image and media part paths,
+  Plex direct-play selection, resume merge, timeline and scrobble payloads, the
+  image cache and the QuickJS host.
 - `pnpm check` runs svelte-check and TypeScript.
 - `pnpm build` runs the production Vite build.
 - Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
@@ -282,9 +300,10 @@ current commits, sets the version to the next commit count and syncs the files.
 
 ## Current limits
 
-- Jellyfin direct play only. Transcoding, HLS and libmpv are next.
-- Plex browsing is implemented. Plex playback, progress and the PIN/JWT account
-  flow are not. Plex search is not wired.
+- Jellyfin and Plex direct play only. Transcoding, HLS, richer subtitles and
+  libmpv are next. Plex text subtitle tracks are not wired yet; a plan with no
+  subtitle tracks simply shows no subtitle menu.
+- Plex PIN/JWT sign-in and Plex search are not wired.
 - No Trakt or AniList sync yet.
 - The TMDB image cache is implemented. Jellyfin and Plex images still come from
   the live proxy and are not stored on disk. No blurhash or dominant-color paint

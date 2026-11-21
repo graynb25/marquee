@@ -23,10 +23,10 @@ use the demo payloads in `src/lib/data/demo.ts`.
 - A media server access token never crosses the bridge except inside a Rust
   request header. It is not returned by any command, not written to SQLite and
   not put in an image URL or any other query string. Jellyfin and Plex images,
-  Jellyfin streams and Jellyfin subtitles travel through a loopback proxy with a
-  separate random path token. The Jellyfin token stays in Rust and is added as
-  `X-Emby-Token` on the upstream request; the Plex token is added as
-  `X-Plex-Token`.
+  Jellyfin streams, Jellyfin subtitles and Plex media parts travel through a
+  loopback proxy with a separate random path token. The Jellyfin token stays in
+  Rust and is added as `X-Emby-Token` on the upstream request; the Plex token is
+  added as `X-Plex-Token`.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -316,8 +316,8 @@ countdown instead of a false time. Air dates are cached for 30 minutes with a
 
 ### 4.4 Media servers
 
-Jellyfin and Plex share one server store and one browse command. Jellyfin can
-play direct streams. Plex is read-only in this slice; Plex playback is deferred.
+Jellyfin and Plex share one server store and one browse command. Both can play
+browser-compatible direct streams in the Marquee player.
 
 ```ts
 type MediaServerKind = "jellyfin" | "plex";
@@ -450,8 +450,8 @@ For Plex:
    `/library/metadata/{key}/allLeaves`, and return every episode with its season
    and episode number. A season returns its children; a movie returns no
    children.
-4. A query returns `MEDIA_SERVER_INVALID` with "Plex search arrives with the Plex
-   player." Plex search is deferred.
+4. A query returns `MEDIA_SERVER_INVALID` with "Plex search is not wired yet."
+   Plex search is deferred.
 
 Plex responses are read as JSON when the server returns it and as XML otherwise.
 One neutral node parser keeps every `ratingKey` as TEXT. Pages and section lists
@@ -467,14 +467,22 @@ use `/library/metadata/{ratingKey}/thumb` and `/art`. The client builds and
 stores the direct server URL, then `media_server_browse` returns a loopback proxy
 URL for every image after the page is persisted. The proxy URL has the form
 `http://127.0.0.1:<port>/<session-token>/...` and contains no server token. The
-proxy adds `X-Emby-Token` upstream for Jellyfin and `X-Plex-Token` for Plex, and
-a Plex session accepts only the image path shape. If the proxy cannot start, the
-direct URL is left in place and the designed artwork fallback still applies. The
-Tauri CSP allows `http://127.0.0.1:*` for media and `http` and `https` images.
+proxy adds `X-Emby-Token` upstream for Jellyfin and `X-Plex-Token` for Plex.
+A Plex session accepts the image path shape and the direct media part shape. If
+the proxy cannot start, the direct URL is left in place and the designed
+artwork fallback still applies. The Tauri CSP allows `http://127.0.0.1:*` for
+media and `http` and `https` images.
 
-`media_playback_plan` rejects a Plex server with `MEDIA_PLAYBACK_REJECTED` and
-"Plex playback arrives with the Plex player." No Plex stream, session or progress
-command is wired.
+`media_playback_plan` accepts a Jellyfin or Plex server and item. For Plex it
+reads the item metadata, chooses the first direct-play Media/Part where the
+container is MP4, M4V or WebM, the video is H.264 or VP9 and the audio is AAC or
+Opus. It returns one `Source` variant over the loopback proxy with duration,
+title, year, proxied poster, `serverId`, `itemId` and a resume position. Plex
+rating keys and part ids stay TEXT. Resume uses the newer of the Plex
+`viewOffset` and the local `media_playback` position; a completed row starts at
+zero. No compatible part returns `PLEX_TRANSCODE_REQUIRED` with a token-free
+Plex web item link. No transcode URL, HLS manifest or token is returned, and
+Plex search remains deferred.
 
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
@@ -575,14 +583,14 @@ shows a readable notice when the tab is blocked or the opener fails.
 ## 6. Playback
 
 `player_source` is the only path from a built-in title id to a plan, and
-`media_playback_plan` is the only path from a Jellyfin item to a plan. The
-frontend wrapper routes a `jellyfin:<serverId>:<itemId>` id to the Jellyfin
-command and every other id to the compiled-in records in
-`src-tauri/src/player.rs`. The WebView cannot supply a URL, headers or a source
-id of its own.
+`media_playback_plan` is the only path from a Jellyfin or Plex item to a plan.
+The frontend wrapper routes a `jellyfin:<serverId>:<itemId>` or
+`plex:<serverId>:<ratingKey>` id to the media server command and every other id
+to the compiled-in records in `src-tauri/src/player.rs`. The WebView cannot
+supply a URL, headers or a source id of its own.
 
 ```ts
-type PlaybackKind = "mp4" | "hls";
+type PlaybackKind = "mp4" | "webm" | "hls";
 
 type PlaybackSubtitle = {
   language: string;
@@ -621,9 +629,9 @@ type PlaybackPlan = {
   sourcePage: string;
   sourceName: string;
   playSessionId?: string;    // Jellyfin only
-  itemId?: string;           // Jellyfin only
-  serverId?: string;         // Jellyfin only
-  resumePositionSec?: number; // Jellyfin only
+  itemId?: string;           // Jellyfin item id or Plex rating key
+  serverId?: string;         // Jellyfin or Plex server id
+  resumePositionSec?: number; // Jellyfin or Plex resume position
 };
 
 type PlaybackSourceLink = {
@@ -693,29 +701,67 @@ transcoding" and an "Open in Jellyfin" button. `media_playback_open` validates
 the stored server and opens that link in the default browser. No transcoded
 stream, HLS manifest or token is returned.
 
-### 6.2 Loopback proxy
+### 6.2 Plex direct play
+
+`media_playback_plan` for a Plex server reads `/library/metadata/{ratingKey}`
+with the keyring token. It accepts the first Media/Part where the container is
+`mp4`, `m4v` or `webm`, the video codec is H.264 (`h264`, `avc`, `avc1`) or VP9
+(`vp9`, `vp09`), and the audio codec is AAC or Opus. A part with no audio stream
+is accepted. Other codecs, a container outside that set, an unsafe part path or
+a path that is not a direct media part is skipped.
+
+The plan carries one `PlaybackVariant` labelled `Source`. Its id is the Plex
+part id as TEXT and its URL is
+`http://127.0.0.1:<port>/<session-token>/library/parts/<id>/<timestamp>/<file>`.
+The plan also carries the rating key as `itemId`, the stored `serverId`, the
+title, year, duration, a proxied poster, the source page and the resume
+position. The Plex token is never copied into the plan or the URL. There is no
+Plex quality menu: the first compatible part is the one Source, and the player
+shows one option with "This source has one quality."
+
+Resume compares the local `media_playback.updated_at` with the Plex
+`lastViewedAt`. The newer position wins. A completed local row, or a Plex item
+with `viewCount > 0`, starts at zero. A position at or below 4 seconds or at or
+above 95 percent does not resume. The merged value is the single
+`resumePositionSec` used by the player bar and time chip.
+
+If no part is compatible, the command returns `PLEX_TRANSCODE_REQUIRED` with a
+readable message and `externalUrl` set to the item page on the stored Plex web
+app, for example
+`http://host:32400/web/index.html#!/server/<machineId>/details?key=%2Flibrary%2Fmetadata%2F<ratingKey>`.
+The player shows "This file needs transcoding" and an "Open in Plex" button.
+`media_playback_open` validates the stored server and opens that link. No
+transcoded stream, HLS manifest or token is returned. Plex PIN/JWT sign-in and
+Plex search remain deferred.
+
+### 6.3 Loopback proxy
 
 Each server gets one in-process HTTP server bound to `127.0.0.1` on a random
 port, with a random 32-byte path token. It forwards only `GET` and `HEAD` to the
 exact stored server origin. A Jellyfin session accepts only `Items/`, `Videos/`
 and `Audio/` paths and sends `X-Emby-Token`. A Plex session accepts only
-`/library/metadata/<ratingKey>/thumb` or `/art` image paths, with an optional
-timestamp segment, and sends `X-Plex-Token`. It rejects another `Host`, encoded
-or literal `..`, other schemes or ports, paths outside the allowed shape, more
-than eight concurrent requests and responses over 32 MiB for images or 512 MiB
-for streams. The server token is
-read in Rust and added only as the kind's header; the WebView cannot supply an
-auth header. Range, If-Range, status 206, Content-Type, Content-Length,
-Content-Range and Accept-Ranges are preserved. Up to three same-origin redirects
-are followed and any redirect outside the server origin is rejected.
+`/library/metadata/<ratingKey>/thumb` or `/art` images, with an optional
+timestamp segment, and `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or
+`.webm` media parts, and sends `X-Plex-Token`. A Plex path with another id, a
+query string, a literal or encoded `..`, a backslash or another file extension
+is rejected before an upstream request is built. The proxy rejects another
+`Host`, other schemes or ports, paths outside the allowed shape, more than eight
+concurrent requests and responses over 32 MiB for images or 512 MiB for streams.
+The server token is read in Rust and added only as the kind's header; the
+WebView cannot supply an auth header. Range, If-Range, status 206, Content-Type,
+Content-Length, Content-Range and Accept-Ranges are preserved, including a
+percent-encoded filename. Up to three same-origin redirects are followed and any
+redirect outside the server origin is rejected.
 
 The proxy writes no token or full URL to a log. Sessions stop on server removal
 and on app exit.
 
-### 6.3 Jellyfin progress
+### 6.4 Media server progress
 
 `media_progress_set` saves the position, duration and played flag to
-`media_playback` first, then reports to Jellyfin:
+`media_playback` first, then reports to Jellyfin or Plex:
+
+#### Jellyfin
 
 | Event | Endpoint | Notes |
 |---|---|---|
@@ -728,7 +774,24 @@ when the window is hidden. A failed report does not stop playback; the local row
 is already saved and the result has `reported: false`. Only a connected
 Jellyfin server can reach this command. No paid service reports progress.
 
-Built-in sources:
+#### Plex
+
+| Event | Endpoint | Notes |
+|---|---|---|
+| `playing` | `GET /:/timeline` | `ratingKey`, `state=playing`, `time` and `duration` in milliseconds |
+| `progress` | `GET /:/timeline` | `state=playing` or `state=paused` from the pause flag |
+| `stopped` | `GET /:/timeline` | `state=stopped` with the final position |
+| completion | `GET /:/scrobble` | `key=<ratingKey>` and `identifier=com.plexapp.plugins.library` |
+
+Every Plex request carries the token in `X-Plex-Token` and
+`X-Plex-Client-Identifier: marquee-desktop`, plus `X-Plex-Product` and
+`X-Plex-Version`. The timeline and scrobble query strings never contain the
+token. The local `media_playback` row is written before the network call, so a
+failed report keeps the position for the next resume. A completed stop records
+`played` locally and calls scrobble once. Only a connected Plex server can reach
+this path.
+
+#### Built-in sources
 
 | Title id | Source | License | Notes |
 |---|---|---|---|
@@ -748,7 +811,7 @@ leaves the media host allowlist (`archive.org`, `media.w3.org`,
 `http://127.0.0.1:*` origin for Jellyfin, and `img-src` for Internet Archive and
 Jellyfin artwork; no remote page is rendered or embedded.
 
-### 6.4 Extensions
+### 6.5 Extensions
 
 The QuickJS host is the only path from a provider package to catalog, metadata,
 availability or stream data. The contract and authoring guide are in
@@ -936,7 +999,7 @@ sample makes no network request. The manifest still lists its media origins:
 per extension and redacts token-like values before storage. The page loads the
 newest 50.
 
-### 6.5 Player quality selection
+### 6.6 Player quality selection
 
 The player starts on `defaultVariantId` and lists every variant in a glass
 popover next to subtitles and fullscreen. The current variant is checked. A
@@ -964,7 +1027,7 @@ Jellyfin files outside the direct-play matrix return
 libmpv remains the next advanced-format step for MKV, HDR, richer subtitles and
 DASH, per D-10.
 
-### 6.6 Image cache
+### 6.7 Image cache
 
 `image_cache_resolve` accepts only HTTPS sources on `image.tmdb.org` with a path
 under `/t/p/`. It rejects userinfo, an explicit port, a query, a fragment and a
@@ -1053,10 +1116,11 @@ Codes implemented by this slice:
 | `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
 | `OPENER_ERROR` | The default browser could not be opened |
 | `PLAYBACK_REJECTED` | The title has no built-in legal source, or the source URL failed the playback allowlist |
-| `MEDIA_PLAYBACK_REJECTED` | The Jellyfin item, event or media path is not valid, or Plex playback was requested before the Plex player |
-| `MEDIA_PLAYBACK_FAILED` | Jellyfin returned an incomplete item or media source |
+| `MEDIA_PLAYBACK_REJECTED` | The Jellyfin or Plex item, event or media path is not valid |
+| `MEDIA_PLAYBACK_FAILED` | Jellyfin or Plex returned an incomplete item or media source |
 | `MEDIA_PLAYBACK_PROXY` | The loopback proxy could not start or is unavailable |
 | `JELLYFIN_TRANSCODE_REQUIRED` | No browser-compatible direct-play source; `externalUrl` points at the Jellyfin web item page |
+| `PLEX_TRANSCODE_REQUIRED` | No browser-compatible direct-play part; `externalUrl` points at the Plex web item page |
 | `MEDIA_SERVER_UNREACHABLE` | A Jellyfin or Plex server could not be reached, timed out or returned a server error |
 | `MEDIA_SERVER_AUTH` | A server rejected the sign-in or the stored token is missing or belongs to another account |
 | `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid for that server |
@@ -1096,7 +1160,10 @@ There are three fallback paths:
    play without a Tauri bridge. A Jellyfin item in the preview returns a
    labelled `Jellyfin preview sample` plan that plays the CC-BY sample, and one
    sample item returns the transcode error so the incompatible-file panel can be
-   checked. No preview progress reaches a server.
+   checked. A Plex movie or episode returns a labelled `Plex preview sample` plan
+   with one `Source` variant and the same resume and keyboard behaviour. The
+   Interstellar sample returns `PLEX_TRANSCODE_REQUIRED` with a token-free Plex
+   web link. No preview progress reaches a server.
 2. **Browser preview extensions.** `extension_list`, `extension_inspect`,
    `extension_health`, `extension_run` and `extension_logs` return the bundled
    Public Domain package, a labelled preview row for the community sample, a
