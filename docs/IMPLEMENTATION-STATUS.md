@@ -1,19 +1,29 @@
 # Marquee implementation status
 
-Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path and the UI
-integration vertical slice on `master`. Home, Search, Detail, My List, History
-and Settings now call the typed commands in `src/lib/api.ts`. The demo
-catalogue remains the fallback in the browser preview and whenever no TMDB key
-is stored.
+Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
+integration vertical slice and the offer handoff slice on `master`. Home,
+Search, Detail, My List, History and Settings call the typed commands in
+`src/lib/api.ts`. The demo catalogue remains the fallback in the browser preview
+and whenever no TMDB key is stored. Paid offers now open a validated browser
+link; no paid service is played or embedded in Marquee.
 
 ## Verified
 
 - `pnpm install`
 - `pnpm check`: 0 errors, 0 warnings
 - `pnpm build`: production bundle succeeds
-- `cargo test` in `src-tauri`: 35 passed, 1 ignored live TMDB smoke test
+- `cargo fmt --check`
+- `cargo clippy --all-targets -- -D warnings`
+- `cargo test` in `src-tauri`: 48 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Search, Detail, My List, History and
   Settings render from the demo catalogue with 0 console errors
+- Browser preview: Home hero says "Continue on Max · 94 min left", the Continue
+  watching cards open a provider search or the title detail, and Up next cards
+  expose the same handoff labels
+- Browser preview: Detail groups availability into Included, Rent and Buy,
+  renders each offer as a button with an external-link mark, opens JustWatch
+  for demo tiles, disables the Jellyfin local tile with a readable note, and
+  shows "Continue on Max · 94 min left" as the primary action
 - Browser preview: My List add/remove, Search results and empty state, lazy
   season switching, film and series detail layouts, region change, onboarding
   switch, and a readable browser key validation error
@@ -30,11 +40,13 @@ without a component rewrite.
 Reference screenshots live in `docs/screenshots/`:
 
 - `home-1440x900.png`
+- `home-handoff-1440x900.png`
 - `home-loading-1440x900.png`
 - `home-filter-empty-1440x900.png`
 - `command-palette-1440x900.png`
 - `detail-breaking-bad-1440x900.png`
 - `detail-dune-1440x900.png`
+- `detail-where-to-watch-1440x900.png`
 - `settings-1440x900.png`
 - `first-run-1440x900.png`
 
@@ -82,14 +94,22 @@ Reference screenshots live in `docs/screenshots/`:
 ### Home
 
 - Calls `catalogHome()` and maps sections and titles with `toCatalogueTitle`.
-- Keeps the existing hero, Resume, Up next, Trending and Top 10 layout and
-  labels. The demo hero still anchors Dune: Part Two.
+- Keeps the existing hero, Continue watching, Up next, Trending and Top 10
+  layout. The demo hero still anchors Dune: Part Two.
+- The hero primary action is state-aware. With progress and a matching provider,
+  it says "Continue on Max · 94 min left" and opens the provider search in the
+  browser. Without progress it says "Search on Max" or "Open JustWatch"; with no
+  usable offer it opens the title detail instead of pretending to play.
 - Trending comes from `TMDB trending today`. Top 10 comes from
   `TMDB top rated this week`, truncated to ten cards.
-- Resume comes from `libraryList` progress when live, sorted by activity and
-  deduplicated by title. Demo progress seeds fill it otherwise.
+- Continue watching comes from `libraryList` progress when live, sorted by
+  activity and deduplicated by title. Demo progress seeds fill it otherwise.
+- Continue cards keep the progress chip and bar. The aria labels say what opens:
+  a provider search or the title detail. The word "Resume" is reserved for
+  future local and media-server playback.
 - Up next comes from `titleDetail().nextUp` for series in the library when live.
-  Demo seeds fill it otherwise.
+  Demo seeds fill it otherwise. Each card links to the detail and offers a
+  provider handoff button when a verified link exists.
 - Stale cache, offline and retry states render as panels or badges. The error
   panel offers a retry and, when live, a switch to the demo catalogue.
 - No duplicate Continue card is rendered for the same title.
@@ -109,9 +129,20 @@ Reference screenshots live in `docs/screenshots/`:
 - Movies keep the film layout, runtime, progress and availability.
 - Series use season tabs and lazy `seasonDetail()` loads per season. Watched
   marks from the server merge into the local watched state.
-- Offers drive Where to watch when present, with the existing availability
-  fallback. Credits, tagline, trailer name, external ids, recommendations and
-  next-up metadata map into the current layout.
+- Where to watch groups offers into Included, Free, Rent and Buy. Each tile is a
+  button with the provider mark, offer type, price or quality only when the
+  source supplies one, and an external-link mark. A provider without a usable
+  link is disabled with an honest note; Jellyfin and Plex say playback arrives
+  with the media server client.
+- The primary action is "Continue on [provider] · [time] left" when progress
+  exists, otherwise "Search on [provider]", "Open on [provider]" or
+  "Open JustWatch". With no usable offer it says "Where to watch" and scrolls to
+  the availability block. A separate "Next · S5 E15" shortcut keeps the episode
+  jump without implying playback.
+- Demo offers use the JustWatch watch page, carry a Demo tag and do not invent
+  prices or quality tags. The live note says Marquee never plays paid services.
+- Credits, tagline, trailer name, external ids, recommendations and next-up
+  metadata map into the current layout.
 - Loading, missing title, offline, stale and season errors have explicit states
   with retry. No panel renders blank.
 
@@ -151,6 +182,13 @@ Reference screenshots live in `docs/screenshots/`:
 - Provider normalization for `flatrate`, `free`, `ads`, `rent` and `buy`. No
   prices, quality tags or per-service deep links are invented; the TMDB/JustWatch
   watch page is stored as the fallback.
+- Provider link registry for Netflix, Prime Video, Disney+, Max, Hulu,
+  Paramount+, Apple TV+, Peacock and Crunchyroll. Verified https search URLs are
+  used where the pattern is confirmed; Disney+ uses the stored TMDB/JustWatch
+  watch page. `offer_open` validates scheme, userinfo, port, private hosts and
+  the allowlist, then opens the default browser through `tauri-plugin-opener`.
+  The WebView capability denies the opener command directly. Typed errors are
+  `OFFER_URL_REJECTED`, `OFFER_UNAVAILABLE` and `OPENER_ERROR`; no URL is logged.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional
@@ -163,15 +201,17 @@ Reference screenshots live in `docs/screenshots/`:
 - `catalog_browse` and a Continue list command. Browse shows the titles loaded
   on Home, filtered by kind; it is not a full discovery shelf yet.
 - Live TMDB verification in this pass. No key was available in the environment.
+  The provider search links and `offer_open` validation are unit-tested offline.
 - Full watched counts across seasons that have not been loaded. Detail counts
   the watched marks known from loaded seasons, the local watched state and the
   server flags.
 - Image cache. Posters and provider logos load from the TMDB CDN under the
   current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
-- Playback and provider handoff. Offers carry the TMDB/JustWatch fallback link
-  but nothing opens a browser or player. Detail actions still jump to episodes
-  or sources.
-- Jellyfin and Plex clients. Server toggles persist but no server is contacted.
+- Player, Jellyfin and Plex clients. No paid service is played or embedded.
+  Jellyfin/Plex tiles are disabled with a note until the server clients land.
+- Exact provider title deep links. Marquee uses a verified provider search or
+  the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
+  remote page rendering.
 - Extension host, Trakt, AniList, sync, calendar, stats, backup and updater.
 - Content ratings. `certification` is empty until release-date or content-rating
   calls are added. Title year `0` is the honest sentinel when TMDB has no date.
@@ -180,8 +220,6 @@ Reference screenshots live in `docs/screenshots/`:
 - Manual title links and merges. The external id table is ready for offsets and
   confidence, but the UI does not expose them.
 - Light and system themes. They are visible as disabled notes in Settings.
-- Provider deep-link opening. No `offer_open` or `deep_link_open` command exists
-  in this slice.
 - Remote image caching, blurhash and title logo selection. The backend returns
   logo paths when TMDB supplies them.
 
@@ -193,15 +231,17 @@ Reference screenshots live in `docs/screenshots/`:
    real TMDB key, including 429 retry and stale cache behavior.
 3. Add the Rust image cache and asset scope, then use TMDB logos, stills and
    provider logos end to end.
-4. Add offer opening and the player/source contract, then Jellyfin and Plex.
+4. Add the player/source contract and the first local or media-server source,
+   then Jellyfin and Plex. Keep paid services on the handoff path.
 5. Add the extension host, Trakt and AniList sync, then stats, backup and the
    updater.
 
 ## Demo data
 
 The catalogue is fictional user state over real TMDB artwork paths and real
-titles. Provider availability is illustrative. No prices, 4K badges or account
-claims are shown. Demo state resets from Settings or by reloading the window.
+titles. Provider availability is illustrative. Demo offers carry a JustWatch
+search link, render a Demo tag and do not invent prices, quality or account
+claims. Demo state resets from Settings or by reloading the window.
 `src/lib/api.ts` reuses this data for the browser preview and for a Tauri app
 without a TMDB key; it never presents the result as live data. Tracking writes
 in demo mode stay in memory and do not touch the live library tables.

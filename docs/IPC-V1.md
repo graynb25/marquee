@@ -12,8 +12,9 @@ and a desktop app without a TMDB key still use the demo payloads in
 - Field names are camelCase over IPC. Rust structs use snake_case internally.
 - External ids are TEXT on the boundary. Never parse a TMDB, IMDb, TVDB or
   AniList id as a JSON number.
-- No raw paths, URLs, tokens or stack traces cross the bridge. The one URL that
-  is returned is the TMDB/JustWatch watch page stored as an offer fallback.
+- No raw paths, tokens or stack traces cross the bridge. Offer URLs are returned
+  only by `offer_open`, after validation, as a normalized https URL with a
+  display host. The stored offer fallback is the TMDB/JustWatch watch page.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -35,6 +36,7 @@ and a desktop app without a TMDB key still use the demo payloads in
 | `title_detail` | `{ input: { id: string } }` | `TitleDetail` |
 | `season_detail` | `{ input: { titleId: string; season: number } }` | `SeasonDetail` |
 | `providers_list` | none | `Provider[]` |
+| `offer_open` | `{ input: OfferOpenInput }` | `OfferOpenResult` |
 | `library_list` | `{ input: LibraryListInput \| null }` | `LibraryEntry[]` |
 | `library_upsert` | `{ input: LibraryUpsertInput }` | `LibraryEntry` |
 | `library_remove` | `{ titleId: string }` | `void` |
@@ -204,6 +206,56 @@ remain available.
 The provider logo field is a TMDB path, not a URL. The frontend builds the image
 URL with `providerLogoUrl` from `src/lib/data/tmdb.ts`.
 
+### 5.1 Offer handoff and opener
+
+`offer_open` is the only way a paid-service link reaches a browser.
+
+```ts
+type OfferLinkKind = "search" | "watch-page";
+
+type OfferOpenInput = {
+  titleId: string;
+  providerId: string;
+  offerLink?: string | null;
+  kind?: OfferLinkKind | null;
+};
+
+type OfferOpenResult = {
+  url: string;            // normalized https URL
+  displayHost: string;    // host shown in the confirmation notice
+  provider: string;       // provider slug
+  providerName: string;   // registry display name
+  kind: OfferLinkKind;    // what was actually opened
+};
+```
+
+The registry covers Netflix, Prime Video, Disney+, Max, Hulu, Paramount+,
+Apple TV+, Peacock and Crunchyroll. Verified https search URLs exist for
+Netflix, Prime Video, Max, Hulu, Paramount+, Apple TV+, Peacock and Crunchyroll.
+Disney+ has no verified public search pattern, so it uses the stored
+TMDB/JustWatch watch page. Marquee never invents a title deep link and adds no
+affiliate parameters.
+
+Link order:
+
+1. A caller-provided URL, validated for its kind.
+2. A verified provider search URL.
+3. The stored TMDB/JustWatch watch page on the offer.
+4. A JustWatch search URL for the current region.
+
+Validation rejects anything that is not `https`, carries userinfo, uses a
+non-default port, points at localhost or a private IP, or leaves this host
+allowlist: the nine provider domains, `justwatch.com` and `themoviedb.org`.
+A `search` link must stay on the provider's own domain and search path.
+Failures return `OFFER_URL_REJECTED`, `OFFER_UNAVAILABLE` or `OPENER_ERROR`;
+the raw URL is never logged.
+
+The opener is `tauri-plugin-opener`, registered for Rust use only. The WebView
+capability denies `opener:open_url`, so the validated `offer_open` command is
+the only path. The CSP is unchanged because no remote page is rendered or
+embedded. A browser preview uses `window.open` for an allowed https URL and
+shows a readable notice when the tab is blocked or the opener fails.
+
 ## 6. Cache
 
 `api_cache` stores the raw TMDB JSON keyed by path and query without any
@@ -252,6 +304,9 @@ Codes implemented by this slice:
 | `DB_CORRUPT` | SQLite could not be read |
 | `DB_ERROR` | Another local database failure |
 | `NOT_FOUND` | Missing title, season or row |
+| `OFFER_URL_REJECTED` | The link failed scheme, host, port, userinfo or private-network checks |
+| `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
+| `OPENER_ERROR` | The default browser could not be opened |
 | `VALIDATION` | Invalid input such as region, theme or progress |
 | `INTERNAL` | Local failure; correlation id is in the log |
 
@@ -277,6 +332,16 @@ There are two demo paths:
 No fallback invents live data and no fallback hides the demo flag. A caller that
 needs to distinguish real and demo data reads `demo` from the payload or
 `demoMode` from `bootstrap`.
+
+Demo offers carry a JustWatch search link as their `deepLink`, are marked
+`source: "demo"` and render a `Demo` tag. Their tiles open JustWatch, not a
+provider account, and no price or quality is implied. The primary CTA can still
+name a provider search page because the provider is real and the link is
+verified; the offer tile stays the labelled demo fallback.
+
+The browser preview never calls `offer_open`. It validates the same https
+allowlist in `src/lib/offers.ts` and calls `window.open`. A blocked tab or an
+opener failure becomes a readable notice in the app.
 
 ## 9. TMDB key handling
 
@@ -321,7 +386,8 @@ JustWatch notices stay in the Home/detail footers and Settings/About.
 
 Offline unit tests cover key type detection, credential redaction, TMDB URL and
 auth building, provider normalization from fixtures, cache keys, completion
-math and migration idempotence. No live key is needed.
+math, migration idempotence, provider search URL construction and offer URL
+allowlist rejection. No live key is needed.
 
 An ignored smoke test runs only when `TMDB_API_KEY` is set:
 
