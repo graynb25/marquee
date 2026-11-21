@@ -1,0 +1,166 @@
+<script lang="ts">
+  import { posterUrl } from "../data/tmdb";
+  import { kindLabel } from "../format";
+  import { app } from "../state/app.svelte";
+  import type { Title } from "../types";
+  import Artwork from "./Artwork.svelte";
+  import Icon from "./Icon.svelte";
+
+  let {
+    title,
+    progressPercent,
+  }: {
+    title: Title;
+    progressPercent?: number;
+  } = $props();
+
+  const inList = $derived(app.isInMyList(title.id));
+</script>
+
+<article class="poster-card">
+  <a class="art-link" href={`#/detail/${title.id}`} aria-label={`Open ${title.title}`}>
+    <span class="art">
+      <Artwork
+        src={posterUrl(title.posterPath)}
+        alt={`${title.title} poster`}
+        title={title.title}
+        accent={title.accent}
+      />
+      <span class="score num">TMDB {title.score.toFixed(1)}</span>
+      {#if progressPercent !== undefined && progressPercent > 0}
+        <span class="bar" aria-hidden="true"><i style:width="{progressPercent}%"></i></span>
+      {/if}
+    </span>
+    <span class="name">{title.title}</span>
+    <span class="meta num">{title.year} · {kindLabel(title.kind)}</span>
+  </a>
+  <button
+    class="list-pill"
+    aria-pressed={inList}
+    aria-label={inList ? `Remove ${title.title} from My List` : `Add ${title.title} to My List`}
+    onclick={() => app.toggleMyList(title)}
+  >
+    <Icon name="bookmark" size={12} />
+    <span>{inList ? "In My List" : "My List"}</span>
+  </button>
+</article>
+
+<style>
+  .poster-card {
+    flex: none;
+    width: 148px;
+  }
+
+  .art-link {
+    display: block;
+    border-radius: var(--radius-art);
+  }
+
+  .art {
+    position: relative;
+    display: block;
+    aspect-ratio: 2 / 3;
+    overflow: hidden;
+    border-radius: var(--radius-art);
+    background: linear-gradient(160deg, #3a2b14, #1e1710);
+    --fallback-size: 18px;
+    --art-scale: 1;
+    transition: transform 150ms ease-out;
+  }
+
+  .art::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border-radius: inherit;
+    box-shadow: var(--shadow-soft);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease-out;
+  }
+
+  .art-link:hover .art,
+  .art-link:focus-visible .art {
+    transform: translateY(-3px);
+    --art-scale: 1.02;
+  }
+
+  .art-link:hover .art::after,
+  .art-link:focus-visible .art::after {
+    opacity: 1;
+  }
+
+  .score {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 1;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: rgb(8 5 2 / 0.76);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  .bar {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 3;
+    height: 3px;
+    background: rgb(247 239 227 / 0.22);
+  }
+
+  .bar i {
+    display: block;
+    height: 100%;
+    background: var(--ember);
+  }
+
+  .name {
+    display: block;
+    margin-top: 8px;
+    overflow: hidden;
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .meta {
+    display: block;
+    margin-top: 2px;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 13px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .list-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 6px;
+    padding: 3px 7px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    transition:
+      border-color 150ms ease-out,
+      color 150ms ease-out;
+  }
+
+  .list-pill:hover,
+  .list-pill[aria-pressed="true"] {
+    border-color: var(--ink-2);
+    color: var(--ink);
+  }
+</style>
