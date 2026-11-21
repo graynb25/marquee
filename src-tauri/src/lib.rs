@@ -7,6 +7,7 @@ mod domain;
 mod error;
 mod jellyfin;
 mod player;
+mod proxy;
 mod security;
 mod state;
 mod tmdb;
@@ -32,7 +33,7 @@ fn init_tracing() {
 pub fn run() {
     init_tracing();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -78,7 +79,18 @@ pub fn run() {
             commands::media::media_server_remove,
             commands::media::media_server_list,
             commands::media::media_server_browse,
+            commands::media::media_playback_plan,
+            commands::media::media_progress_set,
+            commands::media::media_playback_open,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Marquee");
+        .build(tauri::generate_context!())
+        .expect("failed to build Marquee");
+
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(state) = handle.try_state::<AppState>() {
+                state.proxy.shutdown_all();
+            }
+        }
+    });
 }

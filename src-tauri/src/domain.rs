@@ -607,6 +607,37 @@ pub struct MediaItemPage {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MediaProgressInput {
+    pub server_id: String,
+    pub item_id: String,
+    pub event: String,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub play_session_id: Option<String>,
+    #[serde(default)]
+    pub played: Option<bool>,
+    #[serde(default)]
+    pub media_source_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProgressResult {
+    pub server_id: String,
+    pub item_id: String,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub played: bool,
+    pub reported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LibraryUpsertInput {
     pub title_id: String,
     pub status: String,

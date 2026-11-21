@@ -28,6 +28,11 @@ pub enum ErrorCode {
     OfferUnavailable,
     OpenerError,
     PlaybackRejected,
+    MediaPlaybackRejected,
+    MediaPlaybackFailed,
+    MediaPlaybackProxy,
+    #[serde(rename = "JELLYFIN_TRANSCODE_REQUIRED")]
+    JellyfinTranscodeRequired,
     MediaServerUnreachable,
     MediaServerAuth,
     MediaServerInvalid,
@@ -55,6 +60,10 @@ impl ErrorCode {
             Self::OfferUnavailable => "OFFER_UNAVAILABLE",
             Self::OpenerError => "OPENER_ERROR",
             Self::PlaybackRejected => "PLAYBACK_REJECTED",
+            Self::MediaPlaybackRejected => "MEDIA_PLAYBACK_REJECTED",
+            Self::MediaPlaybackFailed => "MEDIA_PLAYBACK_FAILED",
+            Self::MediaPlaybackProxy => "MEDIA_PLAYBACK_PROXY",
+            Self::JellyfinTranscodeRequired => "JELLYFIN_TRANSCODE_REQUIRED",
             Self::MediaServerUnreachable => "MEDIA_SERVER_UNREACHABLE",
             Self::MediaServerAuth => "MEDIA_SERVER_AUTH",
             Self::MediaServerInvalid => "MEDIA_SERVER_INVALID",
@@ -78,6 +87,11 @@ pub struct AppError {
     pub diagnostics_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
+    /// A safe, validated browser link that gives the user a next step. Only the
+    /// transcode-required path uses it today: the item page on the Jellyfin web
+    /// app, without any token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
 }
 
 impl AppError {
@@ -87,11 +101,17 @@ impl AppError {
             message: message.into(),
             diagnostics_id: diagnostics_id(),
             retry_after_sec: None,
+            external_url: None,
         }
     }
 
     pub fn with_retry_after(mut self, seconds: u64) -> Self {
         self.retry_after_sec = Some(seconds);
+        self
+    }
+
+    pub fn with_external_url(mut self, url: impl Into<String>) -> Self {
+        self.external_url = Some(url.into());
         self
     }
 
@@ -121,6 +141,25 @@ impl AppError {
 
     pub fn playback_rejected(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PlaybackRejected, message)
+    }
+
+    pub fn media_playback_rejected(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaPlaybackRejected, message)
+    }
+
+    pub fn media_playback_failed(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaPlaybackFailed, message)
+    }
+
+    pub fn media_playback_proxy(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MediaPlaybackProxy, message)
+    }
+
+    pub fn jellyfin_transcode_required(
+        message: impl Into<String>,
+        external_url: impl Into<String>,
+    ) -> Self {
+        Self::new(ErrorCode::JellyfinTranscodeRequired, message).with_external_url(external_url)
     }
 
     pub fn media_server_unreachable(message: impl Into<String>) -> Self {
@@ -246,9 +285,24 @@ mod tests {
         assert_eq!(value["code"], "TMDB_429");
         assert_eq!(value["retryAfterSec"], 42);
         assert!(value.get("retry_after_sec").is_none());
+        assert!(value.get("externalUrl").is_none());
         assert!(value["diagnosticsId"]
             .as_str()
             .is_some_and(|id| id.starts_with("mdiag_")));
+    }
+
+    #[test]
+    fn transcode_error_carries_a_safe_external_url() {
+        let error = AppError::jellyfin_transcode_required(
+            "This file needs transcoding.",
+            "http://192.168.1.20:8096/web/#/details?id=movie-1",
+        );
+        let value = serde_json::to_value(error).expect("serializes");
+        assert_eq!(value["code"], "JELLYFIN_TRANSCODE_REQUIRED");
+        assert_eq!(
+            value["externalUrl"],
+            "http://192.168.1.20:8096/web/#/details?id=movie-1"
+        );
     }
 
     #[test]

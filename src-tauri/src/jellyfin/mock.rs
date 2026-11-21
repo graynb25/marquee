@@ -21,6 +21,12 @@ pub struct RecordedRequest {
 pub enum Reply {
     Json(u16, String),
     Status(u16),
+    Raw {
+        status: u16,
+        content_type: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    },
 }
 
 impl Reply {
@@ -30,6 +36,29 @@ impl Reply {
 
     pub fn status(status: u16) -> Self {
         Self::Status(status)
+    }
+
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self::Raw {
+            status,
+            content_type: content_type.to_string(),
+            body,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn bytes_with_headers(
+        status: u16,
+        content_type: &str,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        Self::Raw {
+            status,
+            content_type: content_type.to_string(),
+            body,
+            headers,
+        }
     }
 }
 
@@ -64,16 +93,32 @@ impl MockJellyfin {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if let Some(request) = read_request(stream.try_clone().expect("stream")) {
-                            let reply = handler(&request);
-                            thread_requests.lock().expect("request log").push(request);
-                            write_reply(stream, reply);
-                        }
+                        // Windows can inherit the listener's nonblocking mode on
+                        // an accepted socket. Each connection is read and written
+                        // with blocking calls and its own timeout.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let handler = Arc::clone(&handler);
+                        let thread_requests = Arc::clone(&thread_requests);
+                        thread::spawn(move || {
+                            if let Some(request) = read_request(stream.try_clone().expect("stream"))
+                            {
+                                let reply = handler(&request);
+                                let method = request.method.clone();
+                                thread_requests.lock().expect("request log").push(request);
+                                write_reply(stream, &method, reply);
+                            }
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
             }
         });
@@ -199,24 +244,52 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn write_reply(mut stream: TcpStream, reply: Reply) {
-    let (status, body) = match reply {
-        Reply::Json(status, body) => (status, body),
-        Reply::Status(status) => (status, String::new()),
+fn write_reply(mut stream: TcpStream, method: &str, reply: Reply) {
+    let (status, content_type, body, extra) = match reply {
+        Reply::Json(status, body) => (
+            status,
+            "application/json".to_string(),
+            body.into_bytes(),
+            Vec::new(),
+        ),
+        Reply::Status(status) => (
+            status,
+            "application/json".to_string(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Reply::Raw {
+            status,
+            content_type,
+            body,
+            headers,
+        } => (status, content_type, body, headers),
     };
     let reason = match status {
         200 => "OK",
+        206 => "Partial Content",
+        302 => "Found",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         _ => "Error",
     };
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(&body);
+    }
     let _ = stream.flush();
     // Give the client a moment to read the reply before the socket closes.
     thread::sleep(StdDuration::from_millis(10));

@@ -2,15 +2,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::State;
+use tauri_plugin_opener::OpenerExt;
 
-use crate::db::media::{self, MediaServerRecord};
+use crate::db::media::{self, MediaPlaybackRecord, MediaServerRecord};
 use crate::domain::{
-    MediaItemPage, MediaServerAddInput, MediaServerBrowseInput, MediaServerHealth,
-    MediaServerSummary,
+    MediaItemPage, MediaProgressInput, MediaProgressResult, MediaServerAddInput,
+    MediaServerBrowseInput, MediaServerHealth, MediaServerSummary,
 };
 use crate::error::{AppError, AppResult};
-use crate::jellyfin::service::page_items;
+use crate::jellyfin::client::{PlaybackReport, PlaybackReportEvent};
+use crate::jellyfin::service::{jellyfin_web_url, page_items, rewrite_page_image_urls};
 use crate::jellyfin::url::normalize_server_url;
+use crate::player::{PlaybackPlan, PlaybackSourceLink};
 use crate::security::keyring::{
     delete_media_server_token, media_server_token_present, read_media_server_token,
     write_media_server_token,
@@ -235,6 +238,7 @@ pub async fn media_server_remove(server_id: String, state: State<'_, AppState>) 
             move |conn| media::delete_server(conn, &id)
         })
         .await?;
+    state.proxy.shutdown(&server_id);
     state.jellyfin.invalidate(&server_id);
     tracing::info!(%server_id, "Jellyfin server removed");
     Ok(())
@@ -260,7 +264,7 @@ pub async fn media_server_browse(
         .ok_or_else(|| AppError::not_found("That Jellyfin server is not connected."))?;
 
     let token = read_token(&row.id).await?;
-    let page = state
+    let mut page = state
         .jellyfin
         .browse(&row, &token, &input, state.version)
         .await?;
@@ -276,7 +280,200 @@ pub async fn media_server_browse(
         })
         .await?;
 
+    // Direct URLs are stored first; the response carries proxy URLs so an
+    // authenticated image loads without a token in its query string.
+    match (
+        url::Url::parse(&row.base_url),
+        state.proxy.ensure(&row.id, &row.base_url, &token).await,
+    ) {
+        (Ok(base), Ok(proxy_base)) => rewrite_page_image_urls(&mut page, &base, &proxy_base),
+        (Err(_), _) => {}
+        (_, Err(error)) => {
+            tracing::warn!(code = error.code.as_str(), "media image proxy unavailable");
+        }
+    }
+
     Ok(page)
+}
+
+#[tauri::command]
+pub async fn media_playback_plan(
+    server_id: String,
+    item_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<PlaybackPlan> {
+    let item_id = item_id.trim();
+    if item_id.is_empty() || item_id.len() > 200 {
+        return Err(AppError::media_playback_rejected(
+            "Choose a Jellyfin item to play.",
+        ));
+    }
+    let row = connected_server(&state, &server_id).await?;
+    let item_id = crate::domain::parse_media_item_id(&row.id, item_id).to_string();
+    let token = read_token(&row.id).await?;
+    let proxy_base = state.proxy.ensure(&row.id, &row.base_url, &token).await?;
+    let local = load_playback(&state, &row.id, &item_id).await?;
+    state
+        .jellyfin
+        .playback_plan(
+            &row,
+            &token,
+            &item_id,
+            &proxy_base,
+            local.as_ref(),
+            state.version,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn media_progress_set(
+    input: MediaProgressInput,
+    state: State<'_, AppState>,
+) -> AppResult<MediaProgressResult> {
+    let event = match input.event.trim() {
+        "playing" => PlaybackReportEvent::Playing,
+        "progress" => PlaybackReportEvent::Progress,
+        "stopped" => PlaybackReportEvent::Stopped,
+        _ => {
+            return Err(AppError::media_playback_rejected(
+                "The playback event must be playing, progress or stopped.",
+            ))
+        }
+    };
+    let row = connected_server(&state, &input.server_id).await?;
+    let item_id = crate::domain::parse_media_item_id(&row.id, input.item_id.trim()).to_string();
+    if item_id.is_empty() || item_id.len() > 128 {
+        return Err(AppError::media_playback_rejected(
+            "The Jellyfin item id is not valid.",
+        ));
+    }
+    let duration_sec = input.duration_sec.clamp(0, 100 * 60 * 60);
+    let position_sec = if duration_sec > 0 {
+        input.position_sec.clamp(0, duration_sec)
+    } else {
+        input.position_sec.clamp(0, 100 * 60 * 60)
+    };
+    let played = input.played.unwrap_or(false)
+        || (duration_sec > 0
+            && position_sec.saturating_mul(100) >= duration_sec.saturating_mul(90));
+    let now = crate::db::now_secs();
+    let record = MediaPlaybackRecord {
+        server_id: row.id.clone(),
+        item_id: item_id.clone(),
+        position_sec,
+        duration_sec,
+        played,
+        play_session_id: input.play_session_id.clone(),
+        updated_at: now,
+    };
+    state
+        .db
+        .run({
+            let record = record.clone();
+            move |conn| media::save_playback(conn, &record)
+        })
+        .await?;
+
+    let token = read_token(&row.id).await?;
+    let report = PlaybackReport {
+        item_id: &item_id,
+        media_source_id: input.media_source_id.as_deref(),
+        play_session_id: input.play_session_id.as_deref(),
+        position_sec,
+        paused: input.paused && event != PlaybackReportEvent::Stopped,
+    };
+    let reported = match state
+        .jellyfin
+        .report_progress(&row, &token, event, &report, state.version)
+        .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                code = error.code.as_str(),
+                event = event.as_str(),
+                "Jellyfin progress report failed"
+            );
+            false
+        }
+    };
+
+    Ok(MediaProgressResult {
+        server_id: row.id,
+        item_id,
+        position_sec,
+        duration_sec,
+        played,
+        reported,
+        message: if reported {
+            None
+        } else {
+            Some(
+                "Playback continues; Jellyfin did not acknowledge the last progress report."
+                    .to_string(),
+            )
+        },
+    })
+}
+
+#[tauri::command]
+pub async fn media_playback_open(
+    server_id: String,
+    item_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<PlaybackSourceLink> {
+    let row = connected_server(&state, &server_id).await?;
+    let item_id = crate::domain::parse_media_item_id(&row.id, item_id.trim());
+    let url = jellyfin_web_url(&row.base_url, item_id)?;
+    let display_host = url::Url::parse(&url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "jellyfin".to_string());
+    app.opener()
+        .open_url(url.clone(), None::<&str>)
+        .map_err(|_| AppError::opener_error("Your default browser could not be opened."))?;
+    tracing::info!(server_id = %row.id, "opened the Jellyfin web item page");
+    Ok(PlaybackSourceLink { url, display_host })
+}
+
+async fn connected_server(state: &AppState, server_id: &str) -> AppResult<MediaServerRecord> {
+    let id = server_id.trim();
+    if id.is_empty() {
+        return Err(AppError::media_playback_rejected(
+            "Choose a connected Jellyfin server first.",
+        ));
+    }
+    let row = state
+        .db
+        .run({
+            let id = id.to_string();
+            move |conn| media::get_server(conn, &id)
+        })
+        .await?
+        .ok_or_else(|| AppError::not_found("That Jellyfin server is not connected."))?;
+    if row.kind != "jellyfin" {
+        return Err(AppError::media_playback_rejected(
+            "Only a Jellyfin library can play in this player.",
+        ));
+    }
+    Ok(row)
+}
+
+async fn load_playback(
+    state: &AppState,
+    server_id: &str,
+    item_id: &str,
+) -> AppResult<Option<MediaPlaybackRecord>> {
+    state
+        .db
+        .run({
+            let server_id = server_id.to_string();
+            let item_id = item_id.to_string();
+            move |conn| media::get_playback(conn, &server_id, &item_id)
+        })
+        .await
 }
 
 async fn read_token(server_id: &str) -> AppResult<String> {

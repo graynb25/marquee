@@ -57,6 +57,65 @@ pub struct RawItemPage {
     pub total: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaybackInfo {
+    pub media_sources: Vec<PlaybackMediaSource>,
+    pub play_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackMediaSource {
+    pub id: Option<String>,
+    pub container: Option<String>,
+    pub run_time_ticks: Option<i64>,
+    pub supports_direct_play: Option<bool>,
+    pub supports_direct_stream: Option<bool>,
+    pub media_streams: Vec<PlaybackMediaStream>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackMediaStream {
+    pub stream_type: Option<String>,
+    pub codec: Option<String>,
+    pub index: Option<i64>,
+    pub language: Option<String>,
+    pub display_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackReportEvent {
+    Playing,
+    Progress,
+    Stopped,
+}
+
+impl PlaybackReportEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Playing => "playing",
+            Self::Progress => "progress",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Playing => "Sessions/Playing",
+            Self::Progress => "Sessions/Playing/Progress",
+            Self::Stopped => "Sessions/Playing/Stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackReport<'a> {
+    pub item_id: &'a str,
+    pub media_source_id: Option<&'a str>,
+    pub play_session_id: Option<&'a str>,
+    pub position_sec: i64,
+    pub paused: bool,
+}
+
 pub struct JellyfinClient {
     http: Client,
     base_url: Url,
@@ -163,17 +222,122 @@ impl JellyfinClient {
     }
 
     pub async fn item(&self, token: &str, user_id: &str, item_id: &str) -> AppResult<MediaItemDto> {
+        let raw = self.fetch_item_raw(token, user_id, item_id).await?;
+        self.map_item(raw)
+            .ok_or_else(|| AppError::media_server_invalid("The Jellyfin item could not be read."))
+    }
+
+    /// Read the item once and keep the saved position from `UserData`. This is
+    /// the first fallback when Marquee has no local playback row yet.
+    pub async fn item_with_resume(
+        &self,
+        token: &str,
+        user_id: &str,
+        item_id: &str,
+    ) -> AppResult<(MediaItemDto, Option<i64>)> {
+        let raw = self.fetch_item_raw(token, user_id, item_id).await?;
+        let resume = raw
+            .user_data
+            .as_ref()
+            .and_then(|data| data.playback_position_ticks)
+            .map(|ticks| ticks / TICKS_PER_SECOND)
+            .filter(|seconds| *seconds > 0);
+        let item = self.map_item(raw).ok_or_else(|| {
+            AppError::media_server_invalid("The Jellyfin item could not be read.")
+        })?;
+        Ok((item, resume))
+    }
+
+    async fn fetch_item_raw(
+        &self,
+        token: &str,
+        user_id: &str,
+        item_id: &str,
+    ) -> AppResult<ItemRaw> {
         let item_id = safe_item_id(item_id)?;
         let url = self.endpoint(&format!(
             "Users/{}/Items/{}",
             safe_user_id(user_id)?,
             item_id
         ))?;
+        self.send_json::<ItemRaw>(Method::GET, url, Some(token), None, false)
+            .await
+    }
+
+    pub async fn playback_info(
+        &self,
+        token: &str,
+        user_id: &str,
+        item_id: &str,
+    ) -> AppResult<PlaybackInfo> {
+        let mut url = self.endpoint(&format!("Items/{}/PlaybackInfo", safe_item_id(item_id)?))?;
+        url.query_pairs_mut()
+            .append_pair("UserId", safe_user_id(user_id)?);
         let value = self
-            .send_json::<ItemRaw>(Method::GET, url, Some(token), None, false)
+            .send_json::<PlaybackInfoRaw>(Method::GET, url, Some(token), None, false)
             .await?;
-        self.map_item(value)
-            .ok_or_else(|| AppError::media_server_invalid("The Jellyfin item could not be read."))
+        let media_sources = value
+            .media_sources
+            .into_iter()
+            .map(|source| PlaybackMediaSource {
+                id: source.id,
+                container: source.container,
+                run_time_ticks: source.run_time_ticks,
+                supports_direct_play: source.supports_direct_play,
+                supports_direct_stream: source.supports_direct_stream,
+                media_streams: source
+                    .media_streams
+                    .into_iter()
+                    .map(|stream| PlaybackMediaStream {
+                        stream_type: stream.stream_type,
+                        codec: stream.codec,
+                        index: stream.index,
+                        language: stream.language,
+                        display_title: stream.display_title,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(PlaybackInfo {
+            media_sources,
+            play_session_id: value
+                .play_session_id
+                .filter(|value| !value.trim().is_empty()),
+        })
+    }
+
+    /// Report a playback event to the Jellyfin session endpoints. The access
+    /// token travels only in the request header.
+    pub async fn report_playback(
+        &self,
+        token: &str,
+        event: PlaybackReportEvent,
+        report: &PlaybackReport<'_>,
+    ) -> AppResult<()> {
+        let item_id = safe_item_id(report.item_id)?;
+        let media_source_id = report
+            .media_source_id
+            .map(safe_item_id)
+            .transpose()?
+            .unwrap_or_default();
+        let play_session_id = report
+            .play_session_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_default();
+        let url = self.endpoint(event.endpoint())?;
+        let body = json!({
+            "ItemId": item_id,
+            "MediaSourceId": media_source_id,
+            "PlaySessionId": play_session_id,
+            "PositionTicks": report.position_sec.max(0).saturating_mul(TICKS_PER_SECOND),
+            "CanSeek": true,
+            "IsPaused": report.paused,
+            "IsMuted": false,
+            "PlayMethod": "DirectPlay",
+            "RepeatMode": "RepeatNone",
+        });
+        self.send_empty(Method::POST, url, Some(token), Some(body))
+            .await
     }
 
     pub async fn children(
@@ -308,6 +472,50 @@ impl JellyfinClient {
         response.json::<T>().await.map_err(|_| {
             AppError::media_server_invalid("Jellyfin returned an unexpected response.")
         })
+    }
+
+    async fn send_empty(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> AppResult<()> {
+        let mut request = self.http.request(method, url);
+        if let Some(token) = token {
+            request = request.header(TOKEN_HEADER, token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(network_error)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(AppError::media_server_auth(
+                "Jellyfin rejected the stored token. Connect the server again.",
+            ));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(AppError::media_server_unreachable(
+                "Jellyfin is busy. Try again shortly.",
+            ));
+        }
+        if status.is_server_error() {
+            return Err(AppError::media_server_unreachable(
+                "The Jellyfin server could not complete the request.",
+            ));
+        }
+        if status.is_redirection() {
+            return Err(AppError::media_server_invalid(
+                "The Jellyfin server redirected the request. Use the final server address.",
+            ));
+        }
+        if !status.is_success() {
+            return Err(AppError::media_server_invalid(
+                "The Jellyfin server rejected the request.",
+            ));
+        }
+        Ok(())
     }
 
     fn map_items(&self, raw: Vec<ItemRaw>, fallback_kind: &str) -> Vec<MediaItemDto> {
@@ -518,6 +726,38 @@ struct ItemRaw {
 #[serde(rename_all = "PascalCase")]
 struct UserDataRaw {
     played_percentage: Option<f64>,
+    playback_position_ticks: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlaybackInfoRaw {
+    #[serde(default)]
+    media_sources: Vec<PlaybackSourceRaw>,
+    play_session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlaybackSourceRaw {
+    id: Option<String>,
+    container: Option<String>,
+    run_time_ticks: Option<i64>,
+    supports_direct_play: Option<bool>,
+    supports_direct_stream: Option<bool>,
+    #[serde(default)]
+    media_streams: Vec<PlaybackStreamRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlaybackStreamRaw {
+    #[serde(rename = "Type")]
+    stream_type: Option<String>,
+    codec: Option<String>,
+    index: Option<i64>,
+    language: Option<String>,
+    display_title: Option<String>,
 }
 
 #[cfg(test)]
@@ -653,6 +893,73 @@ mod tests {
             Some("tok")
         );
         assert!(!item_request.path.contains("tok"));
+    }
+
+    #[tokio::test]
+    async fn playback_reports_use_the_session_endpoints_and_a_header_token() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Sessions/Playing") {
+                Reply::status(204)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let client = client(&server);
+        let report = PlaybackReport {
+            item_id: "movie-1",
+            media_source_id: Some("source-1"),
+            play_session_id: Some("play-session-1"),
+            position_sec: 125,
+            paused: true,
+        };
+
+        client
+            .report_playback("tok-secret-123", PlaybackReportEvent::Progress, &report)
+            .await
+            .expect("progress");
+        client
+            .report_playback("tok-secret-123", PlaybackReportEvent::Stopped, &report)
+            .await
+            .expect("stopped");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/Sessions/Playing/Progress");
+        assert_eq!(requests[1].path, "/Sessions/Playing/Stopped");
+        for request in &requests {
+            assert_eq!(
+                request.headers.get("x-emby-token").map(String::as_str),
+                Some("tok-secret-123")
+            );
+            assert!(!request.path.contains("tok-secret-123"));
+            assert!(request.body.contains("\"ItemId\":\"movie-1\""));
+            assert!(request.body.contains("\"MediaSourceId\":\"source-1\""));
+            assert!(request
+                .body
+                .contains("\"PlaySessionId\":\"play-session-1\""));
+            assert!(request.body.contains("\"PositionTicks\":1250000000"));
+            assert!(request.body.contains("\"IsPaused\":true"));
+        }
+    }
+
+    #[tokio::test]
+    async fn item_resume_reads_user_data_ticks() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/Users/user-1/Items/movie-1" {
+                Reply::json(
+                    200,
+                    r#"{"Id":"movie-1","Name":"A Film","Type":"Movie","UserData":{"PlaybackPositionTicks":90000000}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let (item, resume) = client(&server)
+            .item_with_resume("tok", "user-1", "movie-1")
+            .await
+            .expect("item");
+        assert_eq!(item.title, "A Film");
+        assert_eq!(resume, Some(9));
     }
 
     #[tokio::test]

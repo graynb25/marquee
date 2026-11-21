@@ -81,6 +81,15 @@ pub struct PlaybackPlan {
     pub license_url: String,
     pub source_page: String,
     pub source_name: String,
+    /// Jellyfin-only fields. Built-in sources leave them absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_position_sec: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -239,6 +248,10 @@ pub fn plan_for_title(title_id: &str) -> AppResult<PlaybackPlan> {
         license_url: source.license_url.to_string(),
         source_page: source.source_page.to_string(),
         source_name: source.source_name.to_string(),
+        play_session_id: None,
+        item_id: None,
+        server_id: None,
+        resume_position_sec: None,
     })
 }
 

@@ -118,6 +118,70 @@ pub fn delete_server(conn: &Connection, id: &str) -> AppResult<bool> {
     Ok(removed > 0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPlaybackRecord {
+    pub server_id: String,
+    pub item_id: String,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub played: bool,
+    pub play_session_id: Option<String>,
+    pub updated_at: i64,
+}
+
+pub fn get_playback(
+    conn: &Connection,
+    server_id: &str,
+    item_id: &str,
+) -> AppResult<Option<MediaPlaybackRecord>> {
+    let row = conn
+        .query_row(
+            "SELECT server_id, item_id, position_sec, duration_sec, played,
+                    play_session_id, updated_at
+             FROM media_playback WHERE server_id = ?1 AND item_id = ?2",
+            rusqlite::params![server_id, item_id],
+            |row| {
+                Ok(MediaPlaybackRecord {
+                    server_id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    position_sec: row.get(2)?,
+                    duration_sec: row.get(3)?,
+                    played: row.get::<_, i64>(4)? != 0,
+                    play_session_id: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Persist the last position locally before any network report. The row holds
+/// no token and no stream URL, so it is safe to keep across restarts.
+pub fn save_playback(conn: &Connection, record: &MediaPlaybackRecord) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO media_playback
+           (server_id, item_id, position_sec, duration_sec, played, play_session_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(server_id, item_id) DO UPDATE SET
+           position_sec = excluded.position_sec,
+           duration_sec = excluded.duration_sec,
+           played = excluded.played,
+           play_session_id = excluded.play_session_id,
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            record.server_id,
+            record.item_id,
+            record.position_sec,
+            record.duration_sec,
+            i64::from(record.played),
+            record.play_session_id,
+            record.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
 /// Persist the page that was just read so a later slice can browse offline and
 /// resolve an item without another request. `media_items` never holds a token.
 pub fn upsert_items(
@@ -239,9 +303,28 @@ mod tests {
             )?;
             assert_eq!(count, 1);
 
+            save_playback(
+                conn,
+                &MediaPlaybackRecord {
+                    server_id: "jf_test".to_string(),
+                    item_id: "movie-1".to_string(),
+                    position_sec: 120,
+                    duration_sec: 7200,
+                    played: false,
+                    play_session_id: Some("play-1".to_string()),
+                    updated_at: 500,
+                },
+            )?;
+            let playback = get_playback(conn, "jf_test", "movie-1")?.expect("playback");
+            assert_eq!(playback.position_sec, 120);
+            assert!(!playback.played);
+
             assert!(delete_server(conn, "jf_test")?);
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM media_items", [], |row| row.get(0))?;
+            assert_eq!(count, 0);
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM media_playback", [], |row| row.get(0))?;
             assert_eq!(count, 0);
             Ok(())
         })
