@@ -67,12 +67,28 @@ pub struct PlaybackHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlaybackVariant {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub kind: PlaybackKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// Bits per second, when the server reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlaybackPlan {
     pub title_id: String,
     pub title: String,
     pub year: i64,
     pub url: String,
     pub kind: PlaybackKind,
+    pub variants: Vec<PlaybackVariant>,
+    pub default_variant_id: String,
     pub duration_sec: i64,
     pub poster: String,
     pub subtitles: Vec<PlaybackSubtitle>,
@@ -168,6 +184,12 @@ const BUILTIN_SOURCES: &[BuiltinSource] = &[
 /// The WebView never supplies a URL. Unknown ids, paid services, non-https
 /// links, userinfo, private hosts and non-default ports are rejected here.
 pub fn plan_for_title(title_id: &str) -> AppResult<PlaybackPlan> {
+    plan_for_title_with_quality(title_id, "auto")
+}
+
+/// Resolve a built-in plan and choose its default variant for one quality
+/// preference. Built-in records carry a single original variant today.
+pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<PlaybackPlan> {
     let title_id = title_id.trim();
     if title_id.is_empty() || title_id.len() > 200 {
         return Err(AppError::playback_rejected(
@@ -234,12 +256,26 @@ pub fn plan_for_title(title_id: &str) -> AppResult<PlaybackPlan> {
         })
         .collect::<AppResult<Vec<_>>>()?;
 
+    let variants = vec![PlaybackVariant {
+        id: "original".to_string(),
+        label: "Original".to_string(),
+        url: source.url.to_string(),
+        kind: source.kind,
+        height: None,
+        bitrate: None,
+    }];
+    let default_variant_id = pick_default_variant(&variants, quality)
+        .map(|variant| variant.id.clone())
+        .unwrap_or_else(|| "original".to_string());
+
     Ok(PlaybackPlan {
         title_id: source.title_id.to_string(),
         title: source.title.to_string(),
         year: source.year,
         url: source.url.to_string(),
         kind: source.kind,
+        variants,
+        default_variant_id,
         duration_sec: source.duration_sec,
         poster: source.poster.to_string(),
         subtitles,
@@ -253,6 +289,49 @@ pub fn plan_for_title(title_id: &str) -> AppResult<PlaybackPlan> {
         server_id: None,
         resume_position_sec: None,
     })
+}
+
+/// Choose the default variant for a saved quality preference.
+///
+/// `auto` caps at 1080p and takes the best stream at or below it. `4k` takes
+/// the largest stream. The named heights take the best stream at or below the
+/// target, then the smallest stream above it. Higher bitrate breaks a tie.
+pub fn pick_default_variant<'a>(
+    variants: &'a [PlaybackVariant],
+    quality: &str,
+) -> Option<&'a PlaybackVariant> {
+    let quality = quality.trim().to_ascii_lowercase();
+    let target = match quality.as_str() {
+        "4k" => Some(2160),
+        "1080p" => Some(1080),
+        "720p" => Some(720),
+        "480p" => Some(480),
+        _ => None,
+    };
+    let height = |variant: &PlaybackVariant| variant.height.unwrap_or(0);
+
+    if target == Some(2160) {
+        return variants
+            .iter()
+            .max_by_key(|variant| (height(variant), variant.bitrate.unwrap_or(0)));
+    }
+
+    let ceiling = target.unwrap_or(1080);
+    if let Some(best) = variants
+        .iter()
+        .filter(|variant| height(variant) > 0 && height(variant) <= ceiling)
+        .max_by_key(|variant| (height(variant), variant.bitrate.unwrap_or(0)))
+    {
+        return Some(best);
+    }
+
+    // Nothing at or below the target. For a named height use the smallest
+    // stream above it; for auto the same rule applies when every stream is 4K.
+    variants
+        .iter()
+        .filter(|variant| height(variant) > 0)
+        .min_by_key(|variant| (height(variant), variant.bitrate.unwrap_or(0)))
+        .or_else(|| variants.first())
 }
 
 /// The one browser link a built-in title may open, resolved by title id.
@@ -401,6 +480,91 @@ mod tests {
             .contains("night-of-the-living-dead-1968_202508"));
         assert!(plan.headers.is_empty());
         assert!(plan.subtitles.is_empty());
+        assert_eq!(plan.variants.len(), 1);
+        assert_eq!(plan.variants[0].label, "Original");
+        assert_eq!(plan.default_variant_id, "original");
+        assert_eq!(plan.variants[0].url, plan.url);
+    }
+
+    #[test]
+    fn playback_plan_serializes_variants_in_camel_case() {
+        let plan = plan_for_title(NIGHT_OF_THE_LIVING_DEAD_ID).expect("film plan");
+        let json = serde_json::to_string(&plan).expect("plan json");
+        assert!(json.contains("\"defaultVariantId\":\"original\""));
+        assert!(json.contains("\"variants\":["));
+        assert!(!json.contains("default_variant_id"));
+        assert!(!json.contains("play_session_id"));
+    }
+
+    fn ranked_variant(id: &str, height: i64, bitrate: i64) -> PlaybackVariant {
+        PlaybackVariant {
+            id: id.to_string(),
+            label: format!("{height}p"),
+            url: format!("https://media.w3.org/{id}.mp4"),
+            kind: PlaybackKind::Mp4,
+            height: Some(height),
+            bitrate: Some(bitrate),
+        }
+    }
+
+    #[test]
+    fn default_quality_ranks_variants() {
+        let variants = vec![
+            ranked_variant("uhd", 2160, 20_000_000),
+            ranked_variant("fhd", 1080, 8_000_000),
+            ranked_variant("hd", 720, 4_000_000),
+            ranked_variant("sd", 480, 1_500_000),
+        ];
+
+        let pick = |quality: &str| {
+            pick_default_variant(&variants, quality)
+                .expect("variant")
+                .id
+                .clone()
+        };
+        assert_eq!(pick("auto"), "fhd");
+        assert_eq!(pick("4k"), "uhd");
+        assert_eq!(pick("1080p"), "fhd");
+        assert_eq!(pick("720p"), "hd");
+        assert_eq!(pick("480p"), "sd");
+        assert_eq!(pick("unexpected"), "fhd");
+
+        let high_and_low = vec![
+            ranked_variant("uhd", 2160, 20_000_000),
+            ranked_variant("sd", 480, 1_500_000),
+        ];
+        assert_eq!(
+            pick_default_variant(&high_and_low, "1080p")
+                .expect("next lower")
+                .id,
+            "sd"
+        );
+        assert_eq!(
+            pick_default_variant(&high_and_low, "auto")
+                .expect("highest under the cap")
+                .id,
+            "sd"
+        );
+
+        let uhd_only = vec![ranked_variant("uhd", 2160, 20_000_000)];
+        assert_eq!(
+            pick_default_variant(&uhd_only, "auto")
+                .expect("smallest above")
+                .id,
+            "uhd"
+        );
+
+        let same_height = vec![
+            ranked_variant("hd-low", 720, 2_000_000),
+            ranked_variant("hd-high", 720, 6_000_000),
+        ];
+        assert_eq!(
+            pick_default_variant(&same_height, "720p")
+                .expect("bitrate tie")
+                .id,
+            "hd-high"
+        );
+        assert!(pick_default_variant(&[], "auto").is_none());
     }
 
     #[test]

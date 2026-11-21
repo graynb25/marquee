@@ -313,6 +313,11 @@ pub async fn media_playback_plan(
     let token = read_token(&row.id).await?;
     let proxy_base = state.proxy.ensure(&row.id, &row.base_url, &token).await?;
     let local = load_playback(&state, &row.id, &item_id).await?;
+    let default_quality = state
+        .db
+        .run(|conn| crate::db::settings::load(conn))
+        .await?
+        .default_quality;
     state
         .jellyfin
         .playback_plan(
@@ -321,6 +326,7 @@ pub async fn media_playback_plan(
             &item_id,
             &proxy_base,
             local.as_ref(),
+            &default_quality,
             state.version,
         )
         .await

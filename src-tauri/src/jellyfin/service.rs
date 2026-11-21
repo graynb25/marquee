@@ -11,7 +11,9 @@ use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::{
     JellyfinClient, PlaybackInfo, PlaybackMediaSource, PlaybackReport, PlaybackReportEvent,
 };
-use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle};
+use crate::player::{
+    pick_default_variant, PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant,
+};
 use crate::proxy::random_hex;
 
 pub const LIBRARY_PAGE_TTL_SECS: u64 = 30;
@@ -199,6 +201,7 @@ impl JellyfinService {
     /// Resolve a browser-compatible direct-play source for one Jellyfin item.
     /// The returned URL points at the loopback proxy, never at the server and
     /// never carries the access token.
+    #[allow(clippy::too_many_arguments)]
     pub async fn playback_plan(
         &self,
         server: &MediaServerRecord,
@@ -206,6 +209,7 @@ impl JellyfinService {
         item_id: &str,
         proxy_base: &str,
         local_playback: Option<&MediaPlaybackRecord>,
+        default_quality: &str,
         version: &str,
     ) -> AppResult<PlaybackPlan> {
         let base_url = Url::parse(&server.base_url).map_err(|_| {
@@ -221,7 +225,39 @@ impl JellyfinService {
             .await?;
         let web_url = jellyfin_web_url(&server.base_url, &item.item_id)?;
 
-        let Some((source, container)) = choose_direct_source(&info) else {
+        let direct = direct_sources(&info);
+        let mut variants = Vec::new();
+        let mut seen = HashSet::new();
+        for (source, container) in &direct {
+            let source_id = source
+                .id
+                .as_deref()
+                .filter(|value| safe_segment(value))
+                .unwrap_or_default();
+            if source_id.is_empty() || !seen.insert(source_id.to_string()) {
+                continue;
+            }
+            let height = source_height(source);
+            let bitrate = source_bitrate(source);
+            variants.push(PlaybackVariant {
+                id: source_id.to_string(),
+                label: variant_label(height, bitrate),
+                url: format!(
+                    "{proxy_base}/Videos/{}/stream.{container}?static=true&mediaSourceId={source_id}",
+                    item.item_id
+                ),
+                kind: PlaybackKind::Mp4,
+                height,
+                bitrate,
+            });
+        }
+
+        if variants.is_empty() {
+            if !direct.is_empty() {
+                return Err(AppError::media_playback_failed(
+                    "Jellyfin did not return a usable media source id.",
+                ));
+            }
             return Err(AppError::jellyfin_transcode_required(
                 format!(
                     "{} needs transcoding before the built-in player can play it. Open it in Jellyfin instead.",
@@ -229,33 +265,36 @@ impl JellyfinService {
                 ),
                 web_url,
             ));
-        };
+        }
 
-        let source_id = source
-            .id
-            .as_deref()
-            .filter(|value| safe_segment(value))
-            .ok_or_else(|| {
-                AppError::media_playback_failed("Jellyfin did not return a usable media source id.")
-            })?;
-        let duration_sec = source
-            .run_time_ticks
+        let default_variant_id = pick_default_variant(&variants, default_quality)
+            .map(|variant| variant.id.clone())
+            .unwrap_or_else(|| variants[0].id.clone());
+        let default_variant = variants
+            .iter()
+            .find(|variant| variant.id == default_variant_id)
+            .unwrap_or(&variants[0]);
+        let default_source = direct
+            .iter()
+            .find(|(source, _)| source.id.as_deref() == Some(default_variant_id.as_str()))
+            .map(|(source, _)| *source);
+        let source_id = default_variant_id.as_str();
+        let duration_sec = default_source
+            .and_then(|source| source.run_time_ticks)
             .filter(|ticks| *ticks > 0)
             .map(|ticks| ticks / TICKS_PER_SECOND)
             .or(item.runtime_sec)
             .unwrap_or(0);
-        let stream_path = format!(
-            "Videos/{}/stream.{container}?static=true&mediaSourceId={}",
-            item.item_id, source_id
-        );
-        let url = format!("{proxy_base}/{stream_path}");
         let poster = item
             .poster_url
             .as_deref()
             .and_then(|direct| proxy_media_url(proxy_base, &base_url, direct))
             .unwrap_or_default();
-        let subtitles =
-            subtitle_tracks(proxy_base, &item.item_id, source_id, &source.media_streams);
+        let subtitles = default_source
+            .map(|source| {
+                subtitle_tracks(proxy_base, &item.item_id, source_id, &source.media_streams)
+            })
+            .unwrap_or_default();
         let play_session_id = info
             .play_session_id
             .filter(|value| value.len() <= 128 && safe_session_id(value))
@@ -279,8 +318,10 @@ impl JellyfinService {
             title_id: item.id,
             title: item.title,
             year: item.year.unwrap_or(0),
-            url,
-            kind: PlaybackKind::Mp4,
+            url: default_variant.url.clone(),
+            kind: default_variant.kind,
+            variants,
+            default_variant_id,
             duration_sec,
             poster,
             subtitles,
@@ -341,24 +382,87 @@ impl JellyfinService {
     }
 }
 
-fn choose_direct_source(info: &PlaybackInfo) -> Option<(&PlaybackMediaSource, String)> {
-    info.media_sources.iter().find_map(|source| {
-        if source.supports_direct_play == Some(false) && source.supports_direct_stream != Some(true)
-        {
+fn direct_sources(info: &PlaybackInfo) -> Vec<(&PlaybackMediaSource, String)> {
+    info.media_sources
+        .iter()
+        .filter_map(|source| direct_container(source).map(|container| (source, container)))
+        .collect()
+}
+
+fn direct_container(source: &PlaybackMediaSource) -> Option<String> {
+    if source.supports_direct_play == Some(false) && source.supports_direct_stream != Some(true) {
+        return None;
+    }
+    let container = normalized_container(source.container.as_deref()?)?;
+    let video = stream_codec(source, "Video")?;
+    if !DIRECT_VIDEO_CODECS.contains(&video.as_str()) {
+        return None;
+    }
+    if let Some(audio) = stream_codec(source, "Audio") {
+        if !DIRECT_AUDIO_CODECS.contains(&audio.as_str()) {
             return None;
         }
-        let container = normalized_container(source.container.as_deref()?)?;
-        let video = stream_codec(source, "Video")?;
-        if !DIRECT_VIDEO_CODECS.contains(&video.as_str()) {
-            return None;
-        }
-        if let Some(audio) = stream_codec(source, "Audio") {
-            if !DIRECT_AUDIO_CODECS.contains(&audio.as_str()) {
-                return None;
-            }
-        }
-        Some((source, container))
+    }
+    Some(container)
+}
+
+fn source_height(source: &PlaybackMediaSource) -> Option<i64> {
+    source
+        .media_streams
+        .iter()
+        .find(|stream| {
+            stream
+                .stream_type
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("Video"))
+                && stream.height.is_some_and(|height| height > 0)
+        })
+        .and_then(|stream| stream.height)
+        .filter(|height| *height > 0)
+}
+
+fn source_bitrate(source: &PlaybackMediaSource) -> Option<i64> {
+    source.bitrate.filter(|bitrate| *bitrate > 0).or_else(|| {
+        source
+            .media_streams
+            .iter()
+            .find(|stream| {
+                stream
+                    .stream_type
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("Video"))
+            })
+            .and_then(|stream| stream.bitrate)
+            .filter(|bitrate| *bitrate > 0)
     })
+}
+
+fn variant_label(height: Option<i64>, bitrate: Option<i64>) -> String {
+    let height = height.map(|height| {
+        if height >= 2160 {
+            "4K".to_string()
+        } else {
+            format!("{height}p")
+        }
+    });
+    let bitrate = bitrate.map(|bitrate| {
+        if bitrate >= 1_000_000 {
+            let mbps = bitrate as f64 / 1_000_000.0;
+            if (mbps - mbps.round()).abs() < 0.05 {
+                format!("{:.0} Mbps", mbps)
+            } else {
+                format!("{mbps:.1} Mbps")
+            }
+        } else {
+            format!("{:.0} kbps", bitrate as f64 / 1_000.0)
+        }
+    });
+    match (height, bitrate) {
+        (Some(height), Some(bitrate)) => format!("{height} {bitrate}"),
+        (Some(height), None) => height,
+        (None, Some(bitrate)) => format!("Original {bitrate}"),
+        (None, None) => "Original".to_string(),
+    }
 }
 
 fn normalized_container(container: &str) -> Option<String> {
@@ -651,7 +755,15 @@ mod tests {
         let proxy_base = "http://127.0.0.1:4567/proxytoken";
 
         let plan = service
-            .playback_plan(&row, "tok", "movie-1", proxy_base, Some(&local), "0.1.0")
+            .playback_plan(
+                &row,
+                "tok",
+                "movie-1",
+                proxy_base,
+                Some(&local),
+                "auto",
+                "0.1.0",
+            )
             .await
             .expect("plan");
 
@@ -667,6 +779,17 @@ mod tests {
         assert!(plan.url.contains("mediaSourceId=source-1"));
         assert!(!plan.url.contains("tok-secret"));
         assert!(!plan.url.contains("api_key"));
+        assert_eq!(plan.variants.len(), 1);
+        assert_eq!(plan.default_variant_id, "source-1");
+        assert_eq!(plan.variants[0].url, plan.url);
+        assert_eq!(plan.variants[0].label, "Original");
+        for variant in &plan.variants {
+            assert!(!variant.url.contains("tok-secret"));
+            assert!(!variant.url.contains("api_key"));
+            assert!(variant
+                .url
+                .starts_with("http://127.0.0.1:4567/proxytoken/Videos/movie-1/"));
+        }
         assert!(plan
             .poster
             .starts_with("http://127.0.0.1:4567/proxytoken/Items/movie-1/Images/Primary"));
@@ -719,6 +842,7 @@ mod tests {
                 "movie-1",
                 "http://127.0.0.1:4567/proxytoken",
                 Some(&local),
+                "auto",
                 "0.1.0",
             )
             .await
@@ -750,6 +874,7 @@ mod tests {
                 "movie-1",
                 "http://127.0.0.1:4567/proxytoken",
                 None,
+                "auto",
                 "0.1.0",
             )
             .await
@@ -765,40 +890,130 @@ mod tests {
         assert!(!external.contains("tok"));
     }
 
+    fn playback_source(
+        id: &str,
+        video: &str,
+        audio: &str,
+        container: &str,
+        height: Option<i64>,
+        bitrate: Option<i64>,
+        direct_play: bool,
+    ) -> PlaybackMediaSource {
+        PlaybackMediaSource {
+            id: Some(id.to_string()),
+            container: Some(container.to_string()),
+            run_time_ticks: Some(72_000_000_000),
+            bitrate,
+            supports_direct_play: Some(direct_play),
+            supports_direct_stream: Some(false),
+            media_streams: vec![
+                crate::jellyfin::client::PlaybackMediaStream {
+                    stream_type: Some("Video".to_string()),
+                    codec: Some(video.to_string()),
+                    index: Some(0),
+                    language: None,
+                    display_title: None,
+                    height,
+                    bitrate,
+                },
+                crate::jellyfin::client::PlaybackMediaStream {
+                    stream_type: Some("Audio".to_string()),
+                    codec: Some(audio.to_string()),
+                    index: Some(1),
+                    language: None,
+                    display_title: None,
+                    height: None,
+                    bitrate: None,
+                },
+            ],
+        }
+    }
+
     #[test]
     fn direct_play_rules_reject_hevc_and_vp8() {
         let source = |video: &str, audio: &str, container: &str| PlaybackInfo {
-            media_sources: vec![PlaybackMediaSource {
-                id: Some("source-1".to_string()),
-                container: Some(container.to_string()),
-                run_time_ticks: Some(10),
-                supports_direct_play: Some(true),
-                supports_direct_stream: Some(false),
-                media_streams: vec![
-                    crate::jellyfin::client::PlaybackMediaStream {
-                        stream_type: Some("Video".to_string()),
-                        codec: Some(video.to_string()),
-                        index: Some(0),
-                        language: None,
-                        display_title: None,
-                    },
-                    crate::jellyfin::client::PlaybackMediaStream {
-                        stream_type: Some("Audio".to_string()),
-                        codec: Some(audio.to_string()),
-                        index: Some(1),
-                        language: None,
-                        display_title: None,
-                    },
-                ],
-            }],
+            media_sources: vec![playback_source(
+                "source-1", video, audio, container, None, None, true,
+            )],
             play_session_id: None,
         };
-        assert!(choose_direct_source(&source("h264", "aac", "mp4")).is_some());
-        assert!(choose_direct_source(&source("vp9", "opus", "webm")).is_some());
-        assert!(choose_direct_source(&source("hevc", "aac", "mp4")).is_none());
-        assert!(choose_direct_source(&source("vp8", "opus", "webm")).is_none());
-        assert!(choose_direct_source(&source("h264", "ac3", "mp4")).is_none());
-        assert!(choose_direct_source(&source("h264", "aac", "mkv")).is_none());
+        assert!(direct_container(&source("h264", "aac", "mp4").media_sources[0]).is_some());
+        assert!(direct_container(&source("vp9", "opus", "webm").media_sources[0]).is_some());
+        assert!(direct_container(&source("hevc", "aac", "mp4").media_sources[0]).is_none());
+        assert!(direct_container(&source("vp8", "opus", "webm").media_sources[0]).is_none());
+        assert!(direct_container(&source("h264", "ac3", "mp4").media_sources[0]).is_none());
+        assert!(direct_container(&source("h264", "aac", "mkv").media_sources[0]).is_none());
+
+        let transcode = playback_source("source-2", "h264", "aac", "mp4", Some(1080), None, false);
+        assert!(direct_container(&transcode).is_none());
+    }
+
+    #[tokio::test]
+    async fn multiple_direct_sources_become_labelled_variants() {
+        let mock = playback_mock(
+            r#"{"PlaySessionId":"play-session-1","MediaSources":[
+              {"Id":"source-uhd","Container":"mp4","RunTimeTicks":72000000000,
+               "Bitrate":20000000,"SupportsDirectPlay":true,
+               "MediaStreams":[{"Type":"Video","Codec":"h264","Index":0,"Height":2160,"BitRate":20000000}]},
+              {"Id":"source-fhd","Container":"mp4","RunTimeTicks":72000000000,
+               "Bitrate":8000000,"SupportsDirectPlay":true,
+               "MediaStreams":[{"Type":"Video","Codec":"h264","Index":0,"Height":1080,"BitRate":8000000}]},
+              {"Id":"source-hd","Container":"mp4","RunTimeTicks":72000000000,
+               "Bitrate":4000000,"SupportsDirectPlay":true,
+               "MediaStreams":[{"Type":"Video","Codec":"h264","Index":0,"Height":720,"BitRate":4000000}]},
+              {"Id":"source-transcode","Container":"mkv","RunTimeTicks":72000000000,
+               "SupportsDirectPlay":false,"SupportsDirectStream":false,
+               "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0,"Height":2160}]}
+            ]}"#,
+        );
+        let service = JellyfinService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let proxy_base = "http://127.0.0.1:4567/proxytoken";
+
+        let plan = service
+            .playback_plan(
+                &row,
+                "tok-secret",
+                "movie-1",
+                proxy_base,
+                None,
+                "auto",
+                "0.1.0",
+            )
+            .await
+            .expect("plan");
+
+        assert_eq!(
+            plan.variants.len(),
+            3,
+            "transcode source is never a variant"
+        );
+        assert_eq!(plan.default_variant_id, "source-fhd");
+        assert_eq!(plan.url, plan.variants[1].url);
+        assert_eq!(plan.variants[0].label, "4K 20 Mbps");
+        assert_eq!(plan.variants[1].label, "1080p 8 Mbps");
+        assert_eq!(plan.variants[2].label, "720p 4 Mbps");
+        assert_eq!(plan.variants[1].height, Some(1080));
+        assert_eq!(plan.variants[2].bitrate, Some(4_000_000));
+        for variant in &plan.variants {
+            assert!(!variant.url.contains("tok-secret"));
+            assert!(!variant.url.contains("api_key"));
+            assert!(!variant.url.contains("source-transcode"));
+            assert!(variant.url.starts_with(proxy_base));
+        }
+
+        let uhd = service
+            .playback_plan(&row, "tok", "movie-1", proxy_base, None, "4k", "0.1.0")
+            .await
+            .expect("4k plan");
+        assert_eq!(uhd.default_variant_id, "source-uhd");
+        assert_eq!(uhd.url, uhd.variants[0].url);
+
+        let sd = service
+            .playback_plan(&row, "tok", "movie-1", proxy_base, None, "480p", "0.1.0")
+            .await
+            .expect("480 plan");
+        assert_eq!(sd.default_variant_id, "source-hd");
     }
 
     #[test]

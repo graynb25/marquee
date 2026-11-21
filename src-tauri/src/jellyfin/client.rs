@@ -68,6 +68,7 @@ pub struct PlaybackMediaSource {
     pub id: Option<String>,
     pub container: Option<String>,
     pub run_time_ticks: Option<i64>,
+    pub bitrate: Option<i64>,
     pub supports_direct_play: Option<bool>,
     pub supports_direct_stream: Option<bool>,
     pub media_streams: Vec<PlaybackMediaStream>,
@@ -80,6 +81,8 @@ pub struct PlaybackMediaStream {
     pub index: Option<i64>,
     pub language: Option<String>,
     pub display_title: Option<String>,
+    pub height: Option<i64>,
+    pub bitrate: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +286,7 @@ impl JellyfinClient {
                 id: source.id,
                 container: source.container,
                 run_time_ticks: source.run_time_ticks,
+                bitrate: source.bitrate,
                 supports_direct_play: source.supports_direct_play,
                 supports_direct_stream: source.supports_direct_stream,
                 media_streams: source
@@ -294,6 +298,8 @@ impl JellyfinClient {
                         index: stream.index,
                         language: stream.language,
                         display_title: stream.display_title,
+                        height: stream.height,
+                        bitrate: stream.bitrate,
                     })
                     .collect(),
             })
@@ -743,6 +749,7 @@ struct PlaybackSourceRaw {
     id: Option<String>,
     container: Option<String>,
     run_time_ticks: Option<i64>,
+    bitrate: Option<i64>,
     supports_direct_play: Option<bool>,
     supports_direct_stream: Option<bool>,
     #[serde(default)]
@@ -758,6 +765,9 @@ struct PlaybackStreamRaw {
     index: Option<i64>,
     language: Option<String>,
     display_title: Option<String>,
+    height: Option<i64>,
+    #[serde(rename = "BitRate")]
+    bitrate: Option<i64>,
 }
 
 #[cfg(test)]
