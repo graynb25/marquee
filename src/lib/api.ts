@@ -61,6 +61,12 @@ export type ApiErrorCode =
   | "MEDIA_SERVER_AUTH"
   | "MEDIA_SERVER_INVALID"
   | "MEDIA_SERVER_DENIED"
+  | "EXT_TIMEOUT"
+  | "EXT_OOM"
+  | "EXT_DENIED"
+  | "EXT_INVALID"
+  | "EXT_DISABLED"
+  | "EXT_UNTRUSTED"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -641,6 +647,98 @@ export interface MediaItemPage {
 
 export type DemoJellyfinState = "connected" | "empty" | "setup";
 
+export type ExtensionTrust = "builtin" | "verified" | "community" | "local";
+export type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
+export type ExtensionOp =
+  | "health.check"
+  | "catalog.list"
+  | "catalog.search"
+  | "metadata.get"
+  | "availability.list"
+  | "stream.resolve";
+export type ExtensionLegalKind =
+  | "public-domain"
+  | "creative-commons"
+  | "user-library"
+  | "official-free"
+  | "local-files"
+  | "unknown";
+
+export interface ExtensionHealth {
+  extensionId: string;
+  ok: boolean;
+  checkedAt: number;
+  durationMs: number;
+  message: string;
+}
+
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  apiVersion: string;
+  kind: string;
+  trust: ExtensionTrust;
+  enabled: boolean;
+  capabilities: ExtensionCapability[];
+  legalKind: ExtensionLegalKind;
+  description: string;
+  storageKb: number;
+  installedAt: number;
+  updatedAt: number;
+  codeSha256: string;
+  lastError: string | null;
+  lastHealth: ExtensionHealth | null;
+}
+
+export interface ExtensionCatalogItem {
+  id: string;
+  title: string;
+  year: number | null;
+  kind: "movie" | "series" | "clip" | null;
+  overview: string | null;
+  runtimeSec: number | null;
+  artworkUrl: string | null;
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+}
+
+export interface ExtensionAvailabilityItem {
+  id: string;
+  regions: string[];
+  monetization: "free" | "library";
+  provider: string;
+}
+
+export interface ExtensionStream {
+  id: string;
+  url: string;
+  kind: "mp4" | "hls";
+  licenseLabel: string;
+  licenseUrl: string;
+  sourcePage: string;
+  sourceName: string;
+}
+
+export interface ExtensionRunResult {
+  extensionId: string;
+  op: ExtensionOp;
+  items: ExtensionCatalogItem[];
+  availability: ExtensionAvailabilityItem[];
+  metadata: ExtensionCatalogItem | null;
+  stream: ExtensionStream | null;
+  health: ExtensionHealth | null;
+  dropped: number;
+}
+
+export interface ExtensionLogEntry {
+  id: number;
+  level: "info" | "warn" | "error";
+  message: string;
+  createdAt: number;
+}
+
 export type CatalogueTitle = Title & {
   inLibrary: boolean;
   progress?: ProgressSummary;
@@ -680,6 +778,199 @@ export interface CatalogueCalendarEntry extends Omit<ApiCalendarEntry, "title"> 
 
 const DEMO_NOW = Math.floor(Date.now() / 1000);
 const DEMO_JELLYFIN_SERVER_ID = "demo-jellyfin";
+const PREVIEW_EXTENSION_ID = "app.marquee.public-domain";
+
+const PREVIEW_EXTENSION_ITEMS: ExtensionCatalogItem[] = [
+  {
+    id: "public-domain:night-of-the-living-dead-1968",
+    title: "Night of the Living Dead",
+    year: 1968,
+    kind: "movie",
+    overview:
+      "George A. Romero's 1968 feature, streamed from the Internet Archive under its Public Domain Mark.",
+    runtimeSec: 5717,
+    artworkUrl:
+      "https://archive.org/services/img/night-of-the-living-dead-1968_202508",
+    licenseLabel: "Public domain in the United States - Public Domain Mark 1.0",
+    licenseUrl: "https://creativecommons.org/publicdomain/mark/1.0/",
+    sourcePage:
+      "https://archive.org/details/night-of-the-living-dead-1968_202508",
+  },
+  {
+    id: "public-domain:sintel-trailer",
+    title: "Sintel trailer",
+    year: 2010,
+    kind: "clip",
+    overview:
+      "The trailer for the Blender Foundation's open movie, used as a CC BY playback sample.",
+    runtimeSec: 52,
+    artworkUrl: null,
+    licenseLabel: "CC BY 3.0 - Blender Foundation",
+    licenseUrl: "https://creativecommons.org/licenses/by/3.0/",
+    sourcePage: "https://media.w3.org/2010/05/sintel/",
+  },
+  {
+    id: "public-domain:flower",
+    title: "Flower",
+    year: 0,
+    kind: "clip",
+    overview:
+      "A short CC0 video from MDN Web Docs, kept as the smallest playback smoke source.",
+    runtimeSec: 30,
+    artworkUrl: null,
+    licenseLabel: "CC0 1.0 - MDN Web Docs",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+    sourcePage: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
+  },
+];
+
+const PREVIEW_STREAMS: Record<string, ExtensionStream> = {
+  "public-domain:night-of-the-living-dead-1968": {
+    id: "public-domain:night-of-the-living-dead-1968",
+    url: "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
+    kind: "mp4",
+    licenseLabel: "Public domain in the United States - Public Domain Mark 1.0",
+    licenseUrl: "https://creativecommons.org/publicdomain/mark/1.0/",
+    sourcePage:
+      "https://archive.org/details/night-of-the-living-dead-1968_202508",
+    sourceName: "Internet Archive",
+  },
+  "public-domain:sintel-trailer": {
+    id: "public-domain:sintel-trailer",
+    url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
+    kind: "mp4",
+    licenseLabel: "CC BY 3.0 - Blender Foundation",
+    licenseUrl: "https://creativecommons.org/licenses/by/3.0/",
+    sourcePage: "https://media.w3.org/2010/05/sintel/",
+    sourceName: "W3C media examples",
+  },
+  "public-domain:flower": {
+    id: "public-domain:flower",
+    url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+    kind: "mp4",
+    licenseLabel: "CC0 1.0 - MDN Web Docs",
+    licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
+    sourcePage: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
+    sourceName: "MDN Web Docs",
+  },
+};
+
+let previewExtensionHealth: ExtensionHealth | null = null;
+let previewExtensionLogSeq = 2;
+let previewExtensionLogs: ExtensionLogEntry[] = [
+  {
+    id: 2,
+    level: "info",
+    message:
+      "Built-in sample registered: 4 capabilities, 3 catalog items, network false.",
+    createdAt: DEMO_NOW,
+  },
+  {
+    id: 1,
+    level: "info",
+    message:
+      "Manifest v1 accepted for app.marquee.public-domain from the compiled-in package.",
+    createdAt: DEMO_NOW - 2,
+  },
+];
+
+function previewExtensionLog(level: ExtensionLogEntry["level"], message: string): void {
+  previewExtensionLogs = [
+    { id: ++previewExtensionLogSeq, level, message, createdAt: Math.floor(Date.now() / 1000) },
+    ...previewExtensionLogs,
+  ].slice(0, 200);
+}
+
+function previewExtensionInfo(): ExtensionInfo {
+  return {
+    id: PREVIEW_EXTENSION_ID,
+    name: "Public Domain",
+    version: "1.0.0",
+    apiVersion: "1.0",
+    kind: "provider",
+    trust: "builtin",
+    enabled: true,
+    capabilities: ["catalog", "metadata", "availability", "stream"],
+    legalKind: "public-domain",
+    description:
+      "A small legal sample: Night of the Living Dead, the Sintel trailer and Flower, with their licenses shown.",
+    storageKb: 256,
+    installedAt: DEMO_NOW - 86_400,
+    updatedAt: DEMO_NOW - 3_600,
+    codeSha256: "preview-built-in",
+    lastError: null,
+    lastHealth: previewExtensionHealth,
+  };
+}
+
+function previewExtensionRun(
+  op: ExtensionOp,
+  args?: Record<string, unknown> | null,
+): ExtensionRunResult {
+  const result: ExtensionRunResult = {
+    extensionId: PREVIEW_EXTENSION_ID,
+    op,
+    items: [],
+    availability: [],
+    metadata: null,
+    stream: null,
+    health: null,
+    dropped: 0,
+  };
+  const query = String(args?.query ?? "").trim().toLowerCase();
+  const id = String(args?.id ?? "");
+  switch (op) {
+    case "catalog.list":
+      result.items = PREVIEW_EXTENSION_ITEMS;
+      previewExtensionLog("info", `catalog.list returned ${result.items.length} legal items.`);
+      break;
+    case "catalog.search":
+      result.items = query
+        ? PREVIEW_EXTENSION_ITEMS.filter((item) =>
+            [item.title, item.overview, item.licenseLabel]
+              .join(" ")
+              .toLowerCase()
+              .includes(query),
+          )
+        : PREVIEW_EXTENSION_ITEMS;
+      previewExtensionLog("info", `catalog.search("${query}") returned ${result.items.length} items.`);
+      break;
+    case "metadata.get": {
+      const item = PREVIEW_EXTENSION_ITEMS.find((entry) => entry.id === id);
+      if (!item) throw previewExtensionError("That item is not in the Public Domain catalogue.");
+      result.metadata = item;
+      previewExtensionLog("info", `metadata.get resolved ${item.title}.`);
+      break;
+    }
+    case "availability.list":
+      result.availability = PREVIEW_EXTENSION_ITEMS.map((item) => ({
+        id: item.id,
+        regions: ["US", "GB", "CA"],
+        monetization: "free" as const,
+        provider: previewExtensionInfo().name,
+      }));
+      previewExtensionLog("info", "availability.list returned free regions for 3 items.");
+      break;
+    case "stream.resolve": {
+      const stream = PREVIEW_STREAMS[id];
+      if (!stream) throw previewExtensionError("That item is not in the Public Domain catalogue.");
+      result.stream = stream;
+      previewExtensionLog("info", `stream.resolve returned an allowlisted https mp4 for ${stream.id}.`);
+      break;
+    }
+    case "health.check":
+      throw previewExtensionError("Use the Health check control for a health result.");
+  }
+  return result;
+}
+
+function previewExtensionError(message: string): ApiCallError {
+  return new ApiCallError({
+    code: "EXT_INVALID",
+    message,
+    diagnosticsId: "browser-preview",
+  });
+}
 
 let demoCatalogueOverride = false;
 let demoJellyfinState: DemoJellyfinState = "connected";
@@ -1007,6 +1298,66 @@ export async function mediaServerBrowse(
 ): Promise<MediaItemPage> {
   if (!isTauri()) return demoMediaServerBrowse(input);
   return call<MediaItemPage>("media_server_browse", { input });
+}
+
+export async function extensionList(): Promise<ExtensionInfo[]> {
+  if (!isTauri()) return [previewExtensionInfo()];
+  return call<ExtensionInfo[]>("extension_list", {});
+}
+
+export async function extensionHealth(extensionId: string): Promise<ExtensionHealth> {
+  if (!isTauri()) {
+    const health: ExtensionHealth = {
+      extensionId,
+      ok: true,
+      checkedAt: Math.floor(Date.now() / 1000),
+      durationMs: 14,
+      message: "Bridge loaded. All declared operations are present.",
+    };
+    previewExtensionHealth = health;
+    previewExtensionLog("info", "health.check passed in 14 ms.");
+    return health;
+  }
+  return call<ExtensionHealth>("extension_health", { extensionId });
+}
+
+export async function extensionRun(
+  extensionId: string,
+  op: ExtensionOp,
+  args?: Record<string, unknown> | null,
+): Promise<ExtensionRunResult> {
+  if (!isTauri()) {
+    if (extensionId !== PREVIEW_EXTENSION_ID) {
+      throw new ApiCallError({
+        code: "NOT_FOUND",
+        message: "That extension is not installed in this preview.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    return previewExtensionRun(op, args);
+  }
+  return call<ExtensionRunResult>("extension_run", {
+    extensionId,
+    op,
+    args: args ?? null,
+  });
+}
+
+export async function extensionLogs(
+  extensionId: string,
+  limit = 50,
+): Promise<ExtensionLogEntry[]> {
+  if (!isTauri()) {
+    if (extensionId !== PREVIEW_EXTENSION_ID) {
+      throw new ApiCallError({
+        code: "NOT_FOUND",
+        message: "That extension is not installed in this preview.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    return previewExtensionLogs.slice(0, limit);
+  }
+  return call<ExtensionLogEntry[]>("extension_logs", { extensionId, limit });
 }
 
 export function describeApiError(error: unknown): string {

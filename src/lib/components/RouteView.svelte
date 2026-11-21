@@ -3,6 +3,7 @@
   import BrowsePage from "./BrowsePage.svelte";
   import CalendarPage from "./CalendarPage.svelte";
   import Detail from "./Detail.svelte";
+  import ExtensionsPage from "./ExtensionsPage.svelte";
   import HelpPage from "./HelpPage.svelte";
   import HistoryPage from "./HistoryPage.svelte";
   import Home from "./Home.svelte";
@@ -29,6 +30,8 @@
   <JellyfinPage />
 {:else if route.name === "jellyfin-item"}
   <JellyfinDetail serverId={route.serverId} itemId={route.itemId} />
+{:else if route.name === "extensions"}
+  <ExtensionsPage />
 {:else if route.name === "my-list"}
   <MyListPage />
 {:else if route.name === "history"}

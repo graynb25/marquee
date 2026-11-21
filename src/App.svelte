@@ -52,6 +52,7 @@
       calendar: "Calendar · Marquee",
       jellyfin: "Jellyfin · Marquee",
       "jellyfin-item": "Jellyfin · Marquee",
+      extensions: "Extensions · Marquee",
       settings: "Settings · Marquee",
       help: "Help · Marquee",
       search: "Search · Marquee",

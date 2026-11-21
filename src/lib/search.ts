@@ -61,6 +61,13 @@ export const searchActions: SearchAction[] = [
     keywords: "history watched recent",
   },
   {
+    id: "go-extensions",
+    label: "Open Extensions",
+    hint: "The QuickJS host and built-in provider",
+    path: "/extensions",
+    keywords: "extensions quickjs provider packages catalog",
+  },
+  {
     id: "go-settings",
     label: "Open Settings",
     hint: "Sources, region and metadata",

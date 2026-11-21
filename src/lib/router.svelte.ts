@@ -8,6 +8,7 @@ export type Route =
   | { name: "calendar" }
   | { name: "jellyfin" }
   | { name: "jellyfin-item"; serverId: string; itemId: string }
+  | { name: "extensions" }
   | { name: "settings" }
   | { name: "help" }
   | { name: "search"; query: string }
@@ -65,6 +66,8 @@ function parseRoute(hash: string): Route {
         itemId: decode(itemId),
       };
     }
+    case "extensions":
+      return { name: "extensions" };
     case "settings":
       return { name: "settings" };
     case "help":

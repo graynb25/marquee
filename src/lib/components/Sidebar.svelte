@@ -15,6 +15,7 @@
   const jellyfinActive = $derived(
     route.name === "jellyfin" || route.name === "jellyfin-item",
   );
+  const extensionsActive = $derived(route.name === "extensions");
   const otherSources = $derived(
     app.subscribed.length +
       app.localConnected.filter((id) => id !== "jellyfin").length >
@@ -192,6 +193,17 @@
         >
           {app.jellyfinConnected ? "CONNECTED" : "SETUP NEEDED"}
         </span>
+      </button>
+      <button
+        class="nav-item source-item"
+        class:active={extensionsActive}
+        aria-current={extensionsActive ? "page" : undefined}
+        onclick={() => router.navigate("/extensions")}
+        title="Open the extension host and built-in Public Domain package"
+      >
+        <span class="source-mark"><Icon name="layers" size={16} /></span>
+        <span class="source-name">Extensions</span>
+        <span class="src-state">BUILT IN</span>
       </button>
       {#if otherSources}
         {#each sidebarSources as sourceId}
