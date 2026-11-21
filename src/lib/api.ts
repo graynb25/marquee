@@ -1511,7 +1511,7 @@ function isApiErrorEnvelope(value: unknown): value is ApiErrorEnvelope {
 function previewAppInfo(): AppInfo {
   return {
     name: "Marquee",
-    version: "0.1.0",
+    version: __APP_VERSION__,
     platform: "browser preview",
     arch: "web",
     demo: true,
@@ -1545,7 +1545,7 @@ function demoSettings(): AppSettings {
 function demoBootstrap(): Bootstrap {
   const settings = demoSettings();
   return {
-    appVersion: "0.1.0",
+    appVersion: __APP_VERSION__,
     schemaVersion: 0,
     demoMode: true,
     region: settings.region,

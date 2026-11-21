@@ -4,6 +4,8 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
+Current build: **0.55.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+
 ## Screens
 
 | Home and Continue | Browse and filters |
@@ -18,6 +20,10 @@ Marquee is not a pirate client. Paid services open their official watch page or 
 |---|---|
 | ![Jellyfin library](docs/screenshots/jellyfin-library-1440x900.png) | ![Jellyfin player](docs/screenshots/jellyfin-player-1440x900.png) |
 
+| Extensions | Playback quality |
+|---|---|
+| ![Extensions](docs/screenshots/extensions-1440x900.png) | ![Playback quality](docs/screenshots/player-quality-1440x900.png) |
+
 ## What it does
 
 - **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
@@ -25,6 +31,9 @@ Marquee is not a pirate client. Paid services open their official watch page or 
 - **Track.** My List, progress, episode marks, history, Continue Watching and a weekly calendar.
 - **Watch what you own.** Jellyfin connection, library browsing, direct MP4/WebM playback through a loopback proxy, resume and progress reporting.
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
+- **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
+- **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
+- **Extend.** A built-in Public Domain provider runs in a QuickJS sandbox with catalog, metadata and legal stream capabilities. `.mqx` sideloading is next.
 - **Stay local.** SQLite is the source of truth. TMDB and Jellyfin tokens live in Windows Credential Manager. No telemetry.
 
 ## Playback boundary
@@ -41,11 +50,12 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 
 ## Stack
 
-- Tauri 2 and Rust for the shell, SQLite, TMDB, Jellyfin, keyring and the loopback proxy.
+- Tauri 2 and Rust for the shell, SQLite, TMDB, Jellyfin, keyring, loopback proxy and QuickJS host.
 - Svelte 5 with runes, TypeScript, Vite and Tailwind CSS 4 for the interface.
 - SQLite in WAL mode. One database file, checked-in migrations.
 - Bundled Fraunces and Inter. No runtime font fetch.
-- Planned: Plex, AniList and Trakt sync, image cache, QuickJS extension host, libmpv or server-side transcoding for advanced formats.
+- QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
+- Planned: `.mqx` sideloading, Plex, AniList and Trakt sync, image cache, libmpv or server-side transcoding.
 
 ## Run
 
@@ -78,14 +88,19 @@ The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue 
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player and Jellyfin browsing plus direct playback.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, the quality selector, color-coded ratings and the QuickJS extension host with a built-in Public Domain provider.
 
-Still open: live verification against a real TMDB key and a real Jellyfin server, Plex, image caching, libmpv or transcoding, AniList and Trakt, and the QuickJS extension host.
+Still open: live verification against a real Jellyfin server, `.mqx` sideload install, Plex, image caching, libmpv or server-side transcoding, AniList and Trakt, stats, backup and the updater.
 
 ## Docs
 
+- [Architecture](ARCHITECTURE.md): system map, modules, data model, flows and security boundaries.
+- [Contributing](CONTRIBUTING.md): setup, checks, style, commits and legal policy.
+- [Security](SECURITY.md): token handling, threat model and extension policy.
+- [Privacy](PRIVACY.md): local data, network calls and deletion.
+- [Changelog](CHANGELOG.md): every commit through the current release.
 - [Research](docs/RESEARCH.md): data sources, legal boundary, extension landscape.
-- [Plan](docs/PLAN.md): architecture, schema, IPC, extension API and milestones.
+- [Plan](docs/PLAN.md): the wider product, schema, IPC and extension roadmap.
 - [Decisions](docs/DECISIONS.md): baseline choices and defaults.
 - [IPC contract](docs/IPC-V1.md): implemented commands and types.
 - [Implementation status](docs/IMPLEMENTATION-STATUS.md): what works and what is stubbed.
@@ -98,4 +113,4 @@ This product uses the TMDB API but is not endorsed or certified by TMDB. Availab
 
 ## License
 
-Private project. No license is granted yet.
+MIT. See [LICENSE](LICENSE).

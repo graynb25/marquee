@@ -121,7 +121,7 @@ class AppStore {
   keyPresent = $state(false);
   keyKind = $state("none");
   settings = $state<AppSettings | null>(null);
-  appVersion = $state("0.1.0");
+  appVersion = $state(__APP_VERSION__);
   schemaVersion = $state(0);
   runtimeError = $state("");
   catalogueEpoch = $state(0);

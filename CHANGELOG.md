@@ -1,0 +1,159 @@
+# Changelog
+
+All notable changes to Marquee. The private build uses
+`0.<commit-count>.0`, where the release commit is included in the count.
+
+`0.55.0` is the 55th commit. It contains the 54 commits listed below plus this
+release commit, which adds the version source, changelog, architecture,
+governance files and the local-only `AGENTS.md` (not committed).
+
+## 0.55.0 - 2026-11-21
+
+### Added
+
+- Tauri 2, Rust, Svelte 5, TypeScript, Vite and Tailwind CSS foundation.
+- Ember Cinema design tokens, bundled Fraunces and Inter, inline icon set,
+  custom Windows titlebar and the cinematic Home hero.
+- Shared catalogue, router, demo state, poster cards, rails, service strip,
+  command palette and first-run experience.
+- Home, Movies, Shows, Anime, My List, History, Calendar, Search, Settings,
+  Help, detail and player screens.
+- TMDB client with rustls, ETag cache, stale fallback, 429 retry hints, region,
+  discover, search, movie and TV detail, seasons, credits, videos, external ids,
+  recommendations and watch-provider normalization.
+- SQLite schema with WAL, migrations, settings, catalogue, offers, library,
+  progress, history, media servers, playback and extension tables.
+- Windows Credential Manager wrapper for the TMDB key and Jellyfin tokens.
+- Local library, progress, completion rules, append-only history and Continue
+  Watching dedupe.
+- Typed IPC contract, command envelope, diagnostics ids and a frontend API
+  wrapper with browser and missing-key demo fallback.
+- Live bootstrap with region, sources, key presence, onboarding and demo state.
+- Real Home, Search and Detail data with loading, empty, error, offline and
+  stale states.
+- Provider link registry and allowlisted official handoff for Netflix, Prime
+  Video, Disney+, Max, Hulu, Paramount+, Apple TV+, Peacock and Crunchyroll.
+- Browse with service, genre, year, sort and region filters.
+- Dedicated Continue list and Calendar with next-up, seven day chips, local
+  dates and a Beyond this week group.
+- Full-window HTML5 player for legal sources, with resume, play/pause, 10 and
+  60 second seeks, scrub, volume, mute, fullscreen, picture in picture,
+  subtitles, keyboard controls, buffering, error and ended states.
+- Night of the Living Dead (1968) from the Internet Archive as the built-in
+  public-domain film, with license notes and progress tracking.
+- Jellyfin connection, authentication, library browsing, item detail, episodes
+  and source state.
+- Jellyfin direct playback through a 127.0.0.1 proxy with authenticated images,
+  Range requests, resume, local persistence and Jellyfin progress reporting.
+- Clear `JELLYFIN_TRANSCODE_REQUIRED` handoff for unsupported Jellyfin sources.
+- Player quality variants, a quality popover, position-preserving switches,
+  Q cycling and a persisted default-quality setting.
+- Color-coded star rating badges on cards, hero and detail. Green 8.0+, yellow
+  7.0+, orange 6.0+, red below 6.0 and NR for no score.
+- QuickJS extension foundation with a frozen bridge, host allowlist, deadlines,
+  memory cap, DPAPI storage, logs and result validation.
+- Built-in Public Domain extension with three legal items, metadata, health
+  check and stream resolution.
+- Extensions page with trust, capabilities, health, test catalog and logs.
+
+### Fixed
+
+- Scope title offers to the selected region.
+- Preserve detail metadata across list refreshes.
+- Open the availability block from Where to watch.
+- Fall back to the TMDB watch page when no provider link exists.
+- Make provider marks readable in Settings with white logos on subtle tiles.
+- Keep the player position through quality switches.
+- Harden the mock Jellyfin server and the direct-play checks.
+
+### Changed
+
+- Share the custom window controls between shell and player.
+- Keep Jellyfin state in the media-server tables.
+- Move Browse, Calendar, tracking and settings onto the Rust commands.
+- Replace visible TMDB rating text with the color-coded star badge while keeping
+  attribution in the tooltip and footer.
+- Add the single-source version flow and build-time version check.
+
+### Security
+
+- Tokens stay in Windows Credential Manager, never in SQLite, URLs or logs.
+- Loopback Jellyfin proxy rejects bad tokens, foreign hosts, path escapes,
+  methods other than GET and HEAD and cross-origin redirects.
+- Official handoff rejects non-HTTPS URLs, userinfo, private hosts and
+  non-default ports.
+- Extension packages are validated for manifest shape, zip safety, capabilities,
+  host allowlists and legal source kinds.
+- No paid-service playback, DRM bypass, scraping, torrents or public registry.
+
+### Documentation and repository
+
+- Research, product plan, decisions, IPC contract, implementation status,
+  parking lot and design directions.
+- Ember mockups, Claude design critique and v2 changes.
+- Reference screenshots for Home, Browse, Calendar, Detail, My List, History,
+  Settings, player, Jellyfin and Extensions.
+- MIT license, contribution guide, security policy, privacy policy, code of
+  conduct, architecture, editor config and this changelog.
+- `VERSION` plus sync and bump scripts, tied to the interface and the commit
+  count.
+
+### Commit trail
+
+The first 54 commits, oldest first. The release commit adds this file and the
+version and governance files described above.
+
+- `ca3ba31` chore: initialize repository
+- `6a30b91` chore: scaffold Tauri, Vite and Svelte foundations
+- `c01291b` feat: add demo catalogue, router and typed app state
+- `7b412d1` feat: add Ember design primitives and media cards
+- `f92001d` feat: add custom window shell and search palette
+- `ec6454d` feat: add Home, hero and detail screens
+- `bfe45aa` feat: add library, search, settings and help screens
+- `0299c17` feat: wire the route shell and app entry
+- `74400d1` docs: add implementation status and reference screenshots
+- `2f89020` docs: add research, plan and design references
+- `725cf4d` feat: add rust data layer and tmdb read path
+- `b0131f3` feat: add typed frontend api with demo fallback
+- `ff68578` docs: document the v1 ipc contract
+- `027b697` docs: update implementation status for the data slice
+- `f24d831` fix: scope title offers to the selected region
+- `4d65095` fix: preserve detail metadata across list refreshes
+- `294e396` docs: park the build for tomorrow
+- `8926b36` feat: load runtime settings and TMDB key state
+- `cd56173` feat: drive home and browse from catalogue data
+- `e9619c4` feat: debounce live catalogue search
+- `63aded9` feat: load title and season detail from commands
+- `5384c78` feat: persist library progress and history
+- `c21e0e5` docs: record the UI integration slice
+- `800d587` feat: add provider link registry and opener
+- `91e76d9` feat: make availability and continue actions honest
+- `fe1637a` docs: record the offer handoff slice
+- `272f4bb` fix: open the availability block from where to watch
+- `44734d3` fix: fall back to the tmdb watch page
+- `d3a1bd1` feat: add browse, continue and calendar commands
+- `64e053c` feat: wire browse filters and the continue list
+- `4c1d272` feat: add the calendar screen
+- `ab56f8c` docs: record the discovery and calendar slice
+- `5d17033` feat: add the built-in playback allowlist
+- `4da7ae7` refactor: share the custom window controls
+- `e16b1fa` feat: add the full-window html5 player
+- `3c75112` feat: surface the public-domain film in the shelf
+- `8886b86` docs: record the player slice
+- `6f65daa` feat: add the Jellyfin connection and library backend
+- `43161cd` test: harden the mock Jellyfin server
+- `129e33e` feat: browse Jellyfin libraries in the app
+- `11715a1` docs: record the Jellyfin browsing slice
+- `aa32b95` refactor: keep Jellyfin state in media servers
+- `d7d4386` feat: play Jellyfin direct streams through a loopback proxy
+- `55a114b` feat: surface Jellyfin play, proxy art and progress in the UI
+- `04166a1` docs: record the Jellyfin playback slice
+- `1ba1e06` docs: refresh README for the current build
+- `5e65650` fix: make provider marks readable in settings
+- `2222d2c` feat: add playback quality variants and settings
+- `931ae55` feat: add player quality menu and default quality
+- `19a05a1` docs: record playback quality selection
+- `4bc0eca` feat: add color-coded star rating badges
+- `6c60c20` feat: add QuickJS extension host and built-in sample
+- `106407a` feat: add the Extensions page and preview sample
+- `cb6c811` docs: record the extension host and API

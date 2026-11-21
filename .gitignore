@@ -12,3 +12,6 @@ src-tauri/gen/
 !.env.example
 .DS_Store
 Thumbs.db
+
+# Local agent instructions. Never commit or push.
+AGENTS.md

@@ -747,7 +747,7 @@
             <p>A local-first cinema shelf for Windows.</p>
           </div>
         </div>
-        <div class="fact"><span>Version</span><span class="num">{app.appVersion || appInfo?.version || "0.1.0"}</span></div>
+        <div class="fact"><span>Version</span><span class="num">{app.appVersion || appInfo?.version || __APP_VERSION__}</span></div>
         <div class="fact"><span>Shell</span><span>{appInfo?.platform ?? "browser preview"}</span></div>
         <div class="fact"><span>Build</span><span>{app.demo ? "Demo catalogue" : "Live TMDB data"}</span></div>
         <div class="fact"><span>Stack</span><span>Tauri 2 · Rust · Svelte 5</span></div>

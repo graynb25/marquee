@@ -24,7 +24,7 @@ export async function ipc<K extends keyof IpcMap>(
 
 const previewInfo: AppInfo = {
   name: "Marquee",
-  version: "0.1.0",
+  version: __APP_VERSION__,
   platform: "browser preview",
   arch: "web",
   demo: true,

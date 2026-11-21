@@ -1,0 +1,226 @@
+# Architecture
+
+Status: current build, 0.55.0. This document describes the implemented system,
+not the full research plan. Read `docs/PLAN.md` for the wider roadmap and
+`docs/DECISIONS.md` for the choices behind it.
+
+## Product shape
+
+Marquee is a local-first Windows desktop app for finding, tracking and watching
+films, series and anime across the services a user already pays for and the
+library they own. It is a tracker and a legal playback client, not a pirate
+streaming client.
+
+- Paid services: official search or watch page, opened in the default browser.
+- Playable: Jellyfin direct streams, the built-in public-domain film and the
+  bundled CC samples used for player checks.
+- Not supported: DRM, paid-service embeds, scrapers, torrents, IPTV, arbitrary
+  stream resolvers and a public extension registry.
+
+## Stack
+
+| Layer | Choice |
+|---|---|
+| Shell | Tauri 2 |
+| Backend | Rust, Tokio, reqwest with rustls, rusqlite, axum |
+| Database | SQLite in WAL mode, checked-in migrations |
+| Secrets | Windows Credential Manager and DPAPI |
+| Extensions | QuickJS through rquickjs |
+| Frontend | Svelte 5 with runes, TypeScript, Vite |
+| Styling | Tailwind CSS 4 with the Ember token set |
+| Player | HTML5 video for MP4 and WebM, direct Jellyfin streams |
+| Metadata | TMDB |
+| Media server | Jellyfin |
+
+## System map
+
+```text
+Svelte 5 UI (WebView2)
+  |  typed invoke and listen through src/lib/api.ts
+  v
+Rust core (Tauri)
+  |-- SQLite WAL: catalogue, library, progress, history, cache
+  |-- TMDB client: metadata, discover, search, offers
+  |-- Jellyfin client: auth, views, items, playback info, progress
+  |-- Loopback proxy (axum): authenticated Jellyfin images and direct streams
+  |-- QuickJS host (rquickjs): built-in and future provider packages
+  |-- Windows Credential Manager: TMDB key and Jellyfin tokens
+  |-- DPAPI: extension storage values
+  |-- tauri-plugin-opener: validated official handoff
+  v
+HTML5 player (WebView) or system browser
+```
+
+## Ownership rules
+
+- Rust owns network, database, secrets, media-server access, the proxy, playback
+  plans and the extension host.
+- Svelte owns layout, animation, optimistic UI and keyboard interaction.
+- The WebView never receives a TMDB key or a Jellyfin access token.
+- The WebView cannot supply a playback URL. A playback plan is resolved from a
+  title id or a stored Jellyfin item id.
+- Any change to a shipped migration is a schema reset, not an edit.
+
+## Frontend
+
+```text
+src/
+  App.svelte              shell, routes and global overlays
+  app.css                 Ember tokens, bundled fonts and primitives
+  lib/
+    api.ts                typed command wrappers and demo fallback
+    ipc.ts                Tauri invoke helper and browser app info
+    router.svelte.ts      small hash router
+    components/           shell, pages, cards, player, palette, extension UI
+    data/                 demo catalogue and TMDB image URL helpers
+    state/                rune stores for app, home, browse, calendar,
+                          continue, Jellyfin and offers
+    player/               playback progress and built-in source helpers
+```
+
+The browser preview uses `src/lib/data/demo.ts` and never contacts TMDB or
+Jellyfin. The desktop app uses the Rust commands and falls back to the demo
+catalogue when no TMDB key is stored.
+
+## Rust modules
+
+```text
+src-tauri/src/
+  commands/     app, catalog, library, calendar, media, player, offer, extensions
+  db/           migrations, settings, catalog, library, media, extensions, cache
+  tmdb/         client, models, normalize, service
+  jellyfin/     client, service, url, mock
+  ext/          host, manifest, package, net, result, service, builtin
+  availability/ provider link registry and URL validation
+  browse.rs     discover filters and page rules
+  calendar.rs   air-date window and grouping rules
+  player.rs     built-in playback plans and variants
+  proxy.rs      loopback Jellyfin proxy
+  security/     keyring wrapper
+  storage_crypto.rs  DPAPI for extension storage
+  error.rs      typed envelope and diagnostics ids
+```
+
+## Data model
+
+Schema version 5 adds:
+
+- `app_meta`, `settings`
+- `titles`, `external_ids`, `seasons`, `episodes`
+- `library`, `playback_state`, `history`
+- `providers`, `offers`
+- `media_servers`, `media_items`, `media_playback`
+- `extensions`, `extension_storage`, `extension_logs`
+- `api_cache`
+
+Ids are TEXT on every boundary. A title is canonicalized by external id, not by
+title alone. A playback plan is per title or per Jellyfin item. History is
+append-only and soft-deleted. The database is one file under the Windows app
+data folder for `app.marquee.desktop`.
+
+## Core flows
+
+### Catalogue
+
+1. The UI calls `bootstrap` and `catalog_home`.
+2. Rust serves a fresh cache entry or calls TMDB through the typed client.
+3. The response is normalized into the title shape used by the UI.
+4. A missing key returns the demo state, not invented live data.
+
+Browse uses `catalog_browse` with region, service, genre, year and sort filters.
+Search uses local cached titles plus `catalog_search`. Detail uses
+`title_detail` and lazy `season_detail`.
+
+### Tracking
+
+My List, status, progress, watched marks and history are SQLite writes. The UI
+is optimistic and rolls back on a typed error. Completion is 90 percent for a
+film and 80 percent for an episode. Continue Watching joins the newest playback
+row per title and excludes completed titles by default.
+
+### Official handoff
+
+`offer_open` builds or validates a provider search, TMDB watch page or JustWatch
+fallback. It accepts HTTPS only, rejects userinfo, non-default ports and private
+hosts, checks an allowlist and then calls the system browser. The WebView opener
+command is denied. A paid service never receives an in-app Play button.
+
+### Public-domain player
+
+The built-in source resolves a verified Internet Archive MP4. The full-window
+player saves position every 10 seconds, on pause and at the end. The local
+completion rule marks the film watched at 90 percent.
+
+### Jellyfin
+
+1. The user adds a server in Settings and grants LAN access.
+2. Rust authenticates, stores the token in Windows Credential Manager and
+   persists the server and library items.
+3. `media_playback_plan` loads direct-play media sources and returns variants.
+   Tokens stay in Rust.
+4. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
+   only to the stored server. It strips inbound auth, adds `X-Emby-Token`,
+   supports Range and rejects cross-origin redirects.
+5. The player receives a proxy URL, not a Jellyfin token URL. Progress is sent
+   to Jellyfin every 10 seconds, on pause and on stop.
+6. MKV, HEVC, VP8, AC3 and other unsupported sources return
+   `JELLYFIN_TRANSCODE_REQUIRED` with a token-free Jellyfin web link.
+
+### Extensions
+
+The built-in Public Domain package runs in a fresh QuickJS context per call.
+The host has an 8 second deadline, 15 seconds for stream resolution, a 64 MB
+memory cap and a frozen bridge. It exposes `net.fetch` with a host allowlist,
+`html.select`, crypto, namespaced storage and logs. The package cannot access
+the filesystem, a process, the environment or ambient network.
+
+The package format is `.mqx`: a zip with `manifest.json`, `index.js`, an optional
+icon and README. Manifest validation, zip safety and trust computation are
+implemented. Sideload install is validated by the backend primitives but the
+file picker and permission sheet are the next slice. No public registry exists.
+
+## Security boundaries
+
+- Credentials: Windows Credential Manager for TMDB and Jellyfin. DPAPI for
+  extension storage. No plaintext fallback.
+- Proxy: loopback only, per-server, random path token, exact origin, GET and
+  HEAD, Range, no cross-origin redirects, no token logging.
+- URL handoff: HTTPS, no userinfo, no private host, no non-default port, strict
+  allowlist, system browser only.
+- Extensions: capability checks, host allowlist, result validation, deadlines,
+  memory cap and no ambient OS access.
+- CSP: no remote scripts. TMDB images and the Jellyfin proxy are the only media
+  and image origins needed by the current build.
+- Logs: tokens and cookies are redacted. Diagnostics are local.
+
+## Versioning and build
+
+`VERSION` is the single source. Editing it and running `pnpm version:sync`
+writes `package.json` and `src-tauri/Cargo.toml`. Tauri reads the package
+version. Vite injects `__APP_VERSION__` into the interface. `build.rs` refuses a
+build when `VERSION` and `Cargo.toml` disagree.
+
+The private build uses `0.<commit-count>.0`. `pnpm version:bump` counts the
+current commits, sets the version to the next commit count and syncs the files.
+`CHANGELOG.md` records every commit through that release.
+
+## Tests
+
+- Rust unit and integration tests cover migrations, settings, TMDB parsing and
+  caching, provider normalization, library rules, continue queries, calendar
+  windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
+  Range forwarding, playback plans, quality selection and the QuickJS host.
+- `pnpm check` runs svelte-check and TypeScript.
+- `pnpm build` runs the production Vite build.
+- Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
+  Settings, Jellyfin, Extensions and the player at 1440 by 900.
+
+## Current limits
+
+- Jellyfin direct play only. Transcoding, HLS and libmpv are next.
+- No Plex client yet.
+- No Trakt or AniList sync yet.
+- No image cache, blurhash or asset protocol cache yet.
+- No sideload extension install UI yet, and no public registry.
+- No stats, backup/restore or updater yet.
+- Light theme is not in this build.
