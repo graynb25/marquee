@@ -102,7 +102,7 @@ export interface AppNotice {
 }
 
 class AppStore {
-  myList = $state<string[]>([...demoProfile.myList]);
+  myList = $state<string[]>([]);
   subscribed = $state<ProviderId[]>([...demoProfile.subscribed]);
   localConnected = $state<ProviderId[]>([...demoProfile.localConnected]);
   activeSource = $state<ProviderId | "all">("all");
@@ -140,13 +140,16 @@ class AppStore {
 
   private bootstrapPromise: Promise<void> | null = null;
   private libraryPromise: Promise<void> | null = null;
+  private libraryEpoch = 0;
   private historyPromise: Promise<void> | null = null;
   private sourcesQueue: Promise<void> = Promise.resolve();
   private demoOverride = false;
   private noticeTimer: number | null = null;
 
   get myListCount(): number {
-    return this.myList.length;
+    if (this.bootstrapState !== "ready") return 0;
+    if (this.demo) return this.myList.length;
+    return this.libraryState === "ready" ? this.libraryEntries.length : 0;
   }
 
   get subscribedCount(): number {
@@ -483,6 +486,7 @@ class AppStore {
     this.demoOverride = false;
     setDemoCatalogueOverride(false);
     this.demo = result.demoMode;
+    this.syncLibraryMode();
     this.catalogueEpoch += 1;
     catalogue.reset();
     void catalogue.load(true);
@@ -497,6 +501,7 @@ class AppStore {
     this.demoOverride = true;
     setDemoCatalogueOverride(true);
     this.demo = true;
+    this.syncLibraryMode();
     this.catalogueEpoch += 1;
     catalogue.reset();
     void catalogue.load(true);
@@ -508,6 +513,7 @@ class AppStore {
     this.demoOverride = false;
     setDemoCatalogueOverride(false);
     this.demo = false;
+    this.syncLibraryMode();
     this.catalogueEpoch += 1;
     catalogue.reset();
     void catalogue.load(true);
@@ -818,13 +824,33 @@ class AppStore {
       .filter(isProviderId)
       .filter((id) => id !== "jellyfin" && id !== "plex");
     this.mediaServers = payload.mediaServers ?? [];
+    this.syncLibraryMode();
+  }
+
+  private syncLibraryMode(): void {
+    this.libraryEpoch += 1;
+    if (this.demo) {
+      this.libraryEntries = [];
+      this.libraryState = "ready";
+      this.libraryError = "";
+      this.myList = [...demoProfile.myList];
+      return;
+    }
+
+    this.myList = [];
+    this.libraryEntries = [];
+    this.libraryState = "loading";
+    this.libraryError = "";
+    void this.refreshLibrary(true);
   }
 
   private async loadLibrary(): Promise<void> {
+    const epoch = ++this.libraryEpoch;
     this.libraryState = "loading";
     this.libraryError = "";
     try {
       const entries = await libraryList();
+      if (epoch !== this.libraryEpoch || this.demo) return;
       const seen = new Set<string>();
       const mapped: CatalogueLibraryEntry[] = [];
       for (const entry of entries) {
@@ -837,6 +863,7 @@ class AppStore {
       this.myList = mapped.map((entry) => entry.titleId);
       this.libraryState = "ready";
     } catch (error) {
+      if (epoch !== this.libraryEpoch || this.demo) return;
       this.libraryError = describeApiError(error);
       this.libraryState = "error";
     }
