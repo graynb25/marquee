@@ -5,6 +5,7 @@ mod commands;
 mod db;
 mod domain;
 mod error;
+mod player;
 mod security;
 mod state;
 mod tmdb;
@@ -61,6 +62,8 @@ pub fn run() {
             commands::catalog::season_detail,
             commands::catalog::providers_list,
             commands::offer::offer_open,
+            commands::player::player_source,
+            commands::player::player_source_open,
             commands::library::library_list,
             commands::library::library_upsert,
             commands::library::library_remove,

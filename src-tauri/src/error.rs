@@ -27,6 +27,7 @@ pub enum ErrorCode {
     OfferUrlRejected,
     OfferUnavailable,
     OpenerError,
+    PlaybackRejected,
     Validation,
     Internal,
 }
@@ -49,6 +50,7 @@ impl ErrorCode {
             Self::OfferUrlRejected => "OFFER_URL_REJECTED",
             Self::OfferUnavailable => "OFFER_UNAVAILABLE",
             Self::OpenerError => "OPENER_ERROR",
+            Self::PlaybackRejected => "PLAYBACK_REJECTED",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -107,6 +109,10 @@ impl AppError {
 
     pub fn opener_error(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::OpenerError, message)
+    }
+
+    pub fn playback_rejected(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PlaybackRejected, message)
     }
 
     pub fn no_tmdb_key() -> Self {
