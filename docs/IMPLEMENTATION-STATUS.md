@@ -13,7 +13,10 @@ the existing full-window player, and see progress on the server. Jellyfin
 images, streams and subtitles use an in-process loopback proxy. The access token
 stays in Windows Credential Manager and never enters a URL, SQLite, the page
 store or a log. A file that needs transcoding shows a clear panel and an Open in
-Jellyfin button. The demo catalogue remains the fallback in the browser preview
+Jellyfin button. Every direct-play source is a labelled quality variant, the
+player switches between them without losing position or play state, and Settings
+stores a default quality that bootstrap restores. The demo catalogue remains the
+fallback in the browser preview
 and whenever no TMDB key is stored. Paid offers open a validated browser link;
 no paid service is played or embedded in Marquee. The first in-app player
 streams Night of the Living Dead (1968) from the Internet Archive under its
@@ -27,7 +30,7 @@ the next advanced-format step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 106 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 111 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
   My List, History, Jellyfin and Settings render from the demo catalogue with
   0 console errors
@@ -51,6 +54,20 @@ the next advanced-format step.
   HEVC/VP8/AC3/MKV rejection, the transcode error and web link, proxied stream,
   poster and subtitle URLs, resume selection and the progress body for playing,
   progress and stopped
+- Quality tests: auto, 4K, 1080p, 720p and 480p ranking, higher bitrate on a
+  height tie, multiple Jellyfin sources becoming labelled variants with no
+  transcode variant, the token-free proxy URL on every variant, one built-in
+  original variant, camelCase plan and settings serialization, and invalid
+  quality rejection
+- Browser preview: the Jellyfin sample quality menu lists 1080p 8 Mbps,
+  720p 4 Mbps and 480p 2 Mbps with the saved default checked; switching to
+  720p keeps the position and playing state, updates the time bar and duration,
+  shows "Switched to 720p 4 Mbps", and captures
+  `docs/screenshots/player-quality-1440x900.png`
+- Browser preview: the Settings Playback panel saves 720p through
+  `settingsUpdate`, the next player opens on 720p, Q cycles to 480p, Escape
+  closes the menu without leaving the player, and the built-in sample shows one
+  Original option with "This source has one quality."
 - Browser preview: the CC-BY sample plays and pauses, seeks with the keyboard
   and scrub, resumes at the saved position with the resume chip, mutes, enters
   and exits fullscreen, returns to the title with Escape, and shows explicit
@@ -103,6 +120,7 @@ Reference screenshots live in `docs/screenshots/`:
 - `settings-1440x900.png`
 - `first-run-1440x900.png`
 - `player-1440x900.png`
+- `player-quality-1440x900.png`
 - `jellyfin-library-1440x900.png`
 - `jellyfin-shows-1440x900.png`
 - `jellyfin-empty-1440x900.png`
@@ -150,6 +168,10 @@ Reference screenshots live in `docs/screenshots/`:
   with rollback and an announcement on failure.
 - Onboarding completion persists through `settingsUpdate({ onboardingComplete })`.
   Preview first run clears sources, sets onboarding open and opens Home.
+- The Playback panel saves default quality through
+  `settingsUpdate({ defaultQuality })`. Auto, 4K, 1080p, 720p and 480p are
+  validated in Rust, bootstrap returns the saved value and the player starts on
+  the matching direct variant.
 - TMDB key Save uses `tmdbSetKey`, Test uses `tmdbTestKey`, Clear uses
   `tmdbClearKey`. The raw candidate is cleared from component state after save
   and is never written to SQLite, the page store or logs.
@@ -265,10 +287,18 @@ Reference screenshots live in `docs/screenshots/`:
 - Black field with Ember glass controls. The top bar shows the source, year,
   format, film title and license. The bottom bar has play and pause, 10 second
   back and forward, scrub, current and total time in tabular Inter, volume and
-  mute, picture in picture, fullscreen and a subtitle menu when tracks exist.
+  mute, quality, picture in picture, fullscreen and a subtitle menu when tracks
+  exist.
+- The quality button opens a glass popover listing every direct variant with the
+  current one checked. A single-variant source shows its one option and "This
+  source has one quality." Selecting a variant keeps the position and play
+  state, updates the time bar and duration, and shows a three second
+  confirmation. A variant load failure uses the media error panel and Retry.
 - Keyboard: Space or K toggles play, J and L seek 10 seconds, Left and Right
-  seek 10 seconds, Shift plus either arrow seeks 60 seconds, M mutes, F toggles
-  fullscreen and Escape exits fullscreen or returns to the title.
+  seek 10 seconds, Shift plus either arrow seeks 60 seconds, M mutes, Q cycles
+  variants when there is more than one, F toggles fullscreen and Escape closes
+  the quality menu, then the subtitle menu, then fullscreen, then returns to the
+  title.
 - Controls hide after three seconds of playback without pointer or focus, and
   return on move, pointer or focus. Buffering, blocked media, unknown plan and
   ended states each have a named panel and a next action.
@@ -325,12 +355,17 @@ Reference screenshots live in `docs/screenshots/`:
   facts and the series episode list by season. The header Play button is enabled
   for a movie and for the next series episode, and reads Resume when the item
   has partial progress. Every episode row has its own Play control.
-- `media_playback_plan` reads `PlaybackInfo` and accepts a direct-play source
-  when the container is MP4, M4V or WebM, the video is H.264 or VP9 and the
-  audio is AAC or Opus. It returns a loopback proxy stream, a proxied poster,
-  proxied WebVTT subtitle tracks, the play session id, item id, server id and
-  resume position. The stream URL is built from the chosen item and media source
-  and carries no Jellyfin token or `api_key`.
+- `media_playback_plan` reads `PlaybackInfo` and accepts every direct-play
+  source where the container is MP4, M4V or WebM, the video is H.264 or VP9 and
+  the audio is AAC or Opus. Each becomes a labelled `PlaybackVariant` with a
+  loopback proxy stream URL. The plan also returns a proxied poster, proxied
+  WebVTT subtitle tracks, the play session id, item id, server id and resume
+  position. The top-level URL is the selected `defaultVariantId`, and no variant
+  carries a Jellyfin token or `api_key`.
+- Default variant ranking uses `defaultQuality`: auto caps at 1080p, 4K takes
+  the largest source, and 1080p, 720p or 480p take the best source at or below
+  that height before falling back to the smallest source above it. Higher
+  bitrate breaks a tie. Transcode sources never become variants.
 - A source outside that matrix returns `JELLYFIN_TRANSCODE_REQUIRED` with a
   readable message and a token-free Jellyfin web item link. The full-window
   player shows "This file needs transcoding" and an Open in Jellyfin button.
@@ -466,8 +501,9 @@ Reference screenshots live in `docs/screenshots/`:
 - Live Jellyfin resume is wired through `media_playback` and reports to the
   server. The built-in archive film still uses local storage and does not write
   a synthetic live row.
-- Audio track selection, quality selection, autoplay next, skip intro and
-  chapter thumbnails.
+- Audio track selection, autoplay next, skip intro and chapter thumbnails.
+- Built-in sources expose one Original variant, so their quality menu is
+  informational. Only Jellyfin can offer several direct variants today.
 - Exact provider title deep links. Marquee uses a verified provider search or
   the TMDB/JustWatch watch page. No affiliate parameters, no scraping and no
   remote page rendering.

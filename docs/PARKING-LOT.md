@@ -1,9 +1,10 @@
 # Parking lot
 
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
-built-in public-domain player, and Jellyfin connection, library browsing,
-direct-play playback, authenticated images and progress are on `master`. Plex
-and transcoding are not. No sessions or dev servers are running.
+built-in public-domain player, Jellyfin connection, library browsing, direct-play
+playback, authenticated images and progress, and playback quality selection are
+on `master`. Plex and transcoding are not. No sessions or dev servers are
+running.
 
 ## Last verified state
 
@@ -57,11 +58,17 @@ and transcoding are not. No sessions or dev servers are running.
 - `/jellyfin/:serverId/:itemId` shows the Jellyfin poster, backdrop, overview,
   facts and the series episode list. Play and Resume are enabled for a movie and
   for the next series episode, and every episode row has a Play control.
-- `media_playback_plan` prefers a direct-play source when the container is MP4,
-  M4V or WebM, the video is H.264 or VP9 and the audio is AAC or Opus. It builds
-  a loopback proxy stream URL, a proxied poster, proxied WebVTT subtitles, the
-  play session id, item id, server id and resume position. The Jellyfin token
-  and `api_key` never appear in the plan.
+- `media_playback_plan` returns every direct-play source as a labelled
+  `PlaybackVariant` when the container is MP4, M4V or WebM, the video is H.264
+  or VP9 and the audio is AAC or Opus. Labels use height and bitrate, for example
+  `1080p`, `720p 4 Mbps` or `4K 20 Mbps`. It builds a loopback proxy stream URL
+  per variant, a proxied poster, proxied WebVTT subtitles, the play session id,
+  item id, server id and resume position. `defaultVariantId` follows the saved
+  quality: auto picks the best direct stream up to 1080p, 4K the largest, and
+  1080p, 720p or 480p the best stream at or below that height, then the smallest
+  above it. A transcode source is never a variant. The top-level `url` remains
+  the selected default for older clients. No variant carries the Jellyfin token
+  or `api_key`.
 - A file outside the direct-play matrix returns `JELLYFIN_TRANSCODE_REQUIRED`
   with a token-free Jellyfin web link. The player shows "This file needs
   transcoding" and an Open in Jellyfin button. No transcoded stream or fake
@@ -94,9 +101,18 @@ and transcoding are not. No sessions or dev servers are running.
   `media-src` for archive.org and the two sample hosts.
 - `/watch/:id` is a full-window HTML5 player outside the sidebar shell. It has
   play and pause, 10 second seek, scrub, tabular time, volume and mute,
-  fullscreen, picture in picture, subtitles when present, a 3 second idle bar,
-  resume, explicit buffering and error states, and the Space, K, J, L, arrow,
-  Shift arrow, M, F and Escape map.
+  quality, fullscreen, picture in picture, subtitles when present, a 3 second
+  idle bar, resume, explicit buffering and error states, and the Space, K, J, L,
+  arrow, Shift arrow, M, Q, F and Escape map.
+- Settings has a Playback panel for default quality: Auto, 4K, 1080p, 720p and
+  480p. Auto picks the best direct stream up to 1080p. The value persists
+  through `settings_update`, bootstrap restores it, and the player starts on
+  `defaultVariantId`. The quality button lists every direct variant with the
+  current one checked. A single-variant source shows one Original option and a
+  one-quality note. Switching keeps the position and play state, updates the
+  time bar and duration, and shows a short confirmation. A variant load error
+  uses the existing media error panel and Retry. Q cycles variants and Escape
+  closes the quality menu before the subtitle menu, fullscreen or the player.
 - Night of the Living Dead (1968) is the first playable title, streamed from
   the Internet Archive with its Public Domain Mark 1.0 note and item page.
   Detail shows Play or Resume and Home has a Public domain rail. The film is a
@@ -106,9 +122,9 @@ and transcoding are not. No sessions or dev servers are running.
   `/#/watch/builtin%3Asintel-trailer`; the archive film loads at
   `/#/watch/builtin%3Anight-of-the-living-dead-1968`.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (106 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
+  `cargo test` (111 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`,
   and a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the
-  player and Jellyfin with 0 console errors.
+  player, Settings and Jellyfin with 0 console errors.
 - Browser preview checked the Jellyfin Play enabled state, the
   `JELLYFIN_TRANSCODE_REQUIRED` panel with Open in Jellyfin, and the player
   branch with the labelled `Jellyfin preview sample`. Captures:
@@ -128,6 +144,12 @@ and transcoding are not. No sessions or dev servers are running.
 - Player checks: play and pause, Space and K, J and L, arrows, Shift arrows, M,
   F, Escape, scrub, resume after reload, unknown-plan error, blocked-media
   error, and the archive film frame at 2:05.
+- Quality checks: Jellyfin sample variants 1080p 8 Mbps, 720p 4 Mbps and
+  480p 2 Mbps, the saved default checked, switching to 720p at the same position
+  and play state, the confirmation chip, correct duration and time bar, Q
+  cycling, Escape closing the menu before the player, one Original option with
+  "This source has one quality." for the built-in sample, and variant load
+  failure plus Retry. Capture: `player-quality-1440x900.png`.
 - Browser preview checked Browse service, genre, year, sort and region filters,
   the reset control, the filtered shelf, the zero-result empty state, the
   Calendar next-up card, seven day chips, selected day list and Beyond this
@@ -157,8 +179,9 @@ otherwise.
 
 1. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server: LAN grant, bad password,
-   views, movies, series, episodes, a restart resume and a file that needs
-   transcoding.
+   views, movies, series, episodes, a restart resume, a file that needs
+   transcoding, and a title with several direct sources where the default and
+   every quality switch select the expected variant.
 2. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
    resized, cached and available offline.
 3. Add Jellyfin next-up and Continue from `media_playback`, then season paging
@@ -187,8 +210,9 @@ otherwise.
   images use the proxy but are fetched again on each view.
 - Jellyfin next-up and Continue do not read `media_playback` yet. Series detail
   loads one page of up to 100 episodes.
-- No built-in subtitle tracks, audio track menu, quality menu, autoplay next,
-  skip intro or chapter thumbnails.
+- No built-in subtitle tracks, audio track menu, autoplay next, skip intro or
+  chapter thumbnails. Built-in sources expose one Original variant, so their
+  quality menu is informational; Jellyfin direct sources offer the real choices.
 - The built-in archive film is not in the live SQLite library. Its progress is
   local storage on this install. Jellyfin resume uses `media_playback` and the
   server, and its live progress path is wired but has not been exercised against

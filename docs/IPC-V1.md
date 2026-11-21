@@ -435,11 +435,16 @@ type AppSettings = {
   region: string;             // ISO 3166-1 alpha-2, default US
   language: string;           // BCP-47, default en-US
   theme: "dark";              // v1 rejects system and light
+  defaultQuality: "auto" | "4k" | "1080p" | "720p" | "480p";
   onboardingComplete: boolean;
   subscribedProviders: string[];
   localServers: string[];
 };
 ```
+
+`defaultQuality` defaults to `auto` and is validated in Rust. `settings_update`
+accepts `{ defaultQuality }` and returns the saved settings. Bootstrap carries
+the same object in `settings`.
 
 ## 5. Providers and offers
 
@@ -530,6 +535,15 @@ type PlaybackSubtitle = {
   url: string;
 };
 
+type PlaybackVariant = {
+  id: string;
+  label: string;            // "Original", "1080p", "720p 4 Mbps"
+  url: string;              // validated https URL, or a token-free loopback proxy URL
+  kind: PlaybackKind;
+  height?: number;           // pixels, when the source reports it
+  bitrate?: number;          // bits per second, when the source reports it
+};
+
 type PlaybackHeader = {
   name: string;
   value: string;
@@ -539,8 +553,10 @@ type PlaybackPlan = {
   titleId: string;
   title: string;
   year: number;
-  url: string;              // validated https URL, or a loopback proxy URL for Jellyfin
+  url: string;              // the selected default variant URL, kept for older clients
   kind: PlaybackKind;
+  variants: PlaybackVariant[];
+  defaultVariantId: string; // id from variants, chosen from AppSettings.defaultQuality
   durationSec: number;
   poster: string;           // validated https image URL, a proxy URL, or ""
   subtitles: PlaybackSubtitle[];
@@ -588,16 +604,30 @@ type MediaProgressResult = {
 `media_playback_plan` loads the item and `Items/{itemId}/PlaybackInfo` with the
 stored keyring token. It accepts a media source only when the container is
 `mp4`, `m4v` or `webm`, the video codec is H.264 or VP9, and the audio codec is
-AAC or Opus (or absent). A compatible source returns a `PlaybackPlan` with:
+AAC or Opus (or absent). Every compatible source becomes a `PlaybackVariant`;
+a source that fails the matrix is never a variant and a plan with no variants
+returns `JELLYFIN_TRANSCODE_REQUIRED`. A plan carries:
 
-- `url`: `http://127.0.0.1:<port>/<session-token>/Videos/{itemId}/stream.<container>?static=true&mediaSourceId=<sourceId>`
-- `kind: "mp4"`, the source duration, title, year and proxied poster
-- subtitle tracks as proxied WebVTT URLs when Jellyfin supplies text streams
+- `variants`: one entry per compatible media source. The id is the Jellyfin
+  media source id and the label uses the video height and bitrate, for example
+  `1080p`, `720p 4 Mbps` or `4K 20 Mbps`.
+- `defaultVariantId`: chosen from `defaultQuality`. `auto` takes the best source
+  at or below 1080p, `4k` takes the largest source, and `1080p`, `720p` or
+  `480p` take the best source at or below that height. If no source is at or
+  below the requested height, the smallest source above it is used. Higher
+  bitrate breaks a tie. Every variant is direct play, so a transcode is never
+  selected.
+- `url`: the selected default variant URL, kept as the top-level plan URL for
+  backward compatibility.
+- `kind: "mp4"`, the selected source duration, title, year and proxied poster
+- subtitle tracks from the selected source as proxied WebVTT URLs
 - `serverId`, `itemId`, `playSessionId` and `resumePositionSec`
 
-The stream URL is built in Rust from the item id and media source id. It never
-copies a server `DirectStreamUrl` and never carries `api_key` or the Jellyfin
-token. Resume uses the newer of the local `media_playback` row and the item's
+Each variant URL is
+`http://127.0.0.1:<port>/<session-token>/Videos/{itemId}/stream.<container>?static=true&mediaSourceId=<sourceId>`.
+The URL is built in Rust from the item id and media source id. It never copies a
+server `DirectStreamUrl` and never carries `api_key` or the Jellyfin token.
+Resume uses the newer of the local `media_playback` row and the item's
 `UserData.PlaybackPositionTicks`, ignoring a position at or past 95 percent.
 
 If no source is browser-compatible, the command returns
@@ -648,6 +678,10 @@ Built-in sources:
 | `builtin:sintel-trailer` | W3C media examples | CC BY 3.0, Blender Foundation | MP4 sample for player checks |
 | `builtin:flower` | MDN Web Docs | CC0 1.0 | Minimal MP4 smoke source |
 
+Built-in sources return one `PlaybackVariant` labelled `Original` with the
+source URL and no height or bitrate. `defaultVariantId` is `original` for every
+quality preference, so the plan shape matches Jellyfin.
+
 Validation rejects any plan that is not built in, is not `https`, carries
 userinfo, points at localhost or a private address, uses a non-default port,
 leaves the media host allowlist (`archive.org`, `media.w3.org`,
@@ -655,6 +689,19 @@ leaves the media host allowlist (`archive.org`, `media.w3.org`,
 `PLAYBACK_REJECTED`. The CSP adds `media-src` for the same hosts, a loopback
 `http://127.0.0.1:*` origin for Jellyfin, and `img-src` for Internet Archive and
 Jellyfin artwork; no remote page is rendered or embedded.
+
+### 6.4 Player quality selection
+
+The player starts on `defaultVariantId` and lists every variant in a glass
+popover next to subtitles and fullscreen. The current variant is checked. A
+single-variant source shows its one option and the note "This source has one
+quality." Selecting a variant saves the current position, reloads the video
+source, restores the position and play state, and shows a three second
+confirmation. The time bar and duration follow the new stream. A load failure
+uses the existing media error panel and its Retry action, which restores the
+last position. Progress reports carry the selected variant id as
+`mediaSourceId`. `Q` cycles variants when more than one is available and Escape
+closes the quality menu before the subtitle menu, fullscreen or the player.
 
 Playback progress reuses `progress_set` and `history_list`. The player writes
 every 10 seconds while playing, on pause, on end and when the window is hidden.
