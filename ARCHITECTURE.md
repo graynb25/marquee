@@ -29,6 +29,7 @@ streaming client.
 | Frontend | Svelte 5 with runes, TypeScript, Vite |
 | Styling | Tailwind CSS 4 with the Ember token set |
 | Player | HTML5 video for MP4 and WebM, direct Jellyfin streams |
+| Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
 | Media server | Jellyfin |
 
@@ -41,6 +42,7 @@ Svelte 5 UI (WebView2)
 Rust core (Tauri)
   |-- SQLite WAL: catalogue, library, progress, history, cache
   |-- TMDB client: metadata, discover, search, offers
+  |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
   |-- Jellyfin client: auth, views, items, playback info, progress
   |-- Loopback proxy (axum): authenticated Jellyfin images and direct streams
   |-- QuickJS host (rquickjs): built-in, community and future provider packages
@@ -90,6 +92,7 @@ src-tauri/src/
   db/           migrations, settings, catalog, library, media, extensions, cache
   tmdb/         client, models, normalize, service
   jellyfin/     client, service, url, mock
+  image_cache.rs  TMDB artwork fetch, resize, WebP, prune and stats
   ext/          host, manifest, package, net, result, service, builtin
   availability/ provider link registry and URL validation
   browse.rs     discover filters and page rules
@@ -130,6 +133,28 @@ data folder for `app.marquee.desktop`.
 Browse uses `catalog_browse` with region, service, genre, year and sort filters.
 Search uses local cached titles plus `catalog_search`. Detail uses
 `title_detail` and lazy `season_detail`.
+
+### Images
+
+1. `Artwork`, the hero title logo and provider marks call the frontend image
+   helper. It only sends `https://image.tmdb.org/t/p/` URLs to Rust.
+2. Rust rejects any other scheme or host, userinfo, a non-default port, a query
+   or fragment, and a path outside `/t/p/`.
+3. A cache hit touches the file. A miss fetches with a 15 second timeout, a
+   10 MB source cap, a strict image content type and no redirects.
+4. Undecodable or oversized images are rejected. JPEG, PNG and WebP decode,
+   resize to the requested width when one is given, keep alpha and encode as
+   lossless WebP. Writes go to a temporary file and rename, so a failure leaves
+   no partial file.
+5. Files live in `app_data_dir()/image-cache` under the SHA-256 of the source URL
+   plus a width suffix. The Tauri asset protocol scope is only
+   `$APPDATA/image-cache/**`; the WebView converts the Rust-returned path with
+   `convertFileSrc` and never supplies a path.
+6. The cache is capped at 512 MB. Startup and writes prune entries unused for
+   30 days, then the oldest files until the total fits. `image_cache_stats`
+   returns the count, bytes, limit and oldest time without URLs.
+7. The browser preview keeps direct TMDB URLs. Jellyfin images stay on the
+   loopback proxy and are not written to the disk cache yet.
 
 ### Tracking
 
@@ -193,8 +218,8 @@ enabled state and shows a diff. No public registry exists.
   allowlist, system browser only.
 - Extensions: capability checks, host allowlist, result validation, deadlines,
   memory cap and no ambient OS access.
-- CSP: no remote scripts. TMDB images and the Jellyfin proxy are the only media
-  and image origins needed by the current build.
+- CSP: no remote scripts. TMDB images, cached asset images and the Jellyfin
+  proxy are the only media and image origins needed by the current build.
 - Logs: tokens and cookies are redacted. Diagnostics are local.
 
 ## Versioning and build
@@ -213,7 +238,8 @@ current commits, sets the version to the next commit count and syncs the files.
 - Rust unit and integration tests cover migrations, settings, TMDB parsing and
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
-  Range forwarding, playback plans, quality selection and the QuickJS host.
+  Range forwarding, playback plans, quality selection, the image cache and the
+  QuickJS host.
 - `pnpm check` runs svelte-check and TypeScript.
 - `pnpm build` runs the production Vite build.
 - Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
@@ -224,7 +250,9 @@ current commits, sets the version to the next commit count and syncs the files.
 - Jellyfin direct play only. Transcoding, HLS and libmpv are next.
 - No Plex client yet.
 - No Trakt or AniList sync yet.
-- No image cache, blurhash or asset protocol cache yet.
+- The TMDB image cache is implemented. Jellyfin images still come from the
+  live proxy and are not stored on disk. No blurhash or dominant-color paint
+  yet.
 - No signed extension registry, rollback generation or revocation. Local
   sideload install and removal are implemented; there is no public registry.
 - No stats, backup/restore or updater yet.

@@ -3,7 +3,7 @@
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
 integration vertical slice, the offer handoff slice, the discovery and calendar
 slice, the built-in public-domain player, the Jellyfin connection and playback
-slice, and the QuickJS extension foundation on `master`. Home, Browse, Search,
+slice, the TMDB image cache, and the QuickJS extension foundation on `master`. Home, Browse, Search,
 Calendar, Detail, My List, History, Jellyfin, Extensions and Settings call the
 typed commands in `src/lib/api.ts`. Browse has real filters and paging, Continue
 has one card per title and Calendar groups TMDB air dates by local day. A user
@@ -15,7 +15,10 @@ Credential Manager and never enters a URL, SQLite, the page store or a log. A
 file that needs transcoding shows a clear panel and an Open in Jellyfin button.
 Every direct-play source is a labelled quality variant, the player switches
 between them without losing position or play state, and Settings stores a
-default quality that bootstrap restores.
+default quality that bootstrap restores. TMDB posters, backdrops, stills and
+provider marks resolve through a Rust disk cache, are resized and written as
+WebP, and load through the Tauri asset protocol on repeat views. Settings shows
+the cache count, size, 512 MB limit and oldest entry.
 
 The extension foundation ships a real QuickJS host, a built-in Public Domain
 package, an unsigned community sample and a complete `.mqx` sideload flow. One
@@ -45,7 +48,7 @@ step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 183 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 190 passed, 1 ignored live TMDB smoke test
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
 - Extension host: manifest and zip safety, capability denial, ambient API
   absence, timeout, OOM, host allowlist, DPAPI storage round trip, storage
@@ -55,9 +58,18 @@ step.
   token, expiry, no consent, built-in rejection, update diff with added hosts
   and capabilities, storage preservation, toggle, remove, installed community
   code, and the committed `extensions/community-sample.mqx` all pass offline
+- Image cache: a miss fetches once and the next call hits without another fetch,
+  cache hits touch the file, other schemes, hosts, ports and userinfo are
+  rejected, width handling resizes without upscaling, output is WebP with
+  alpha, a failed fetch or bad image leaves no partial file, expired files and
+  oldest files over a capped size are pruned, and stats report count, bytes,
+  limit and oldest time
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
   My List, History, Jellyfin, Extensions and Settings render from the demo
   catalogue with 0 console errors
+- Browser preview at 1440 by 900: Settings shows the desktop-only image cache
+  fact, 65 Home artwork images load with no broken icons and 0 console errors;
+  capture `docs/screenshots/settings-image-cache-1440x900.png`
 - Browser preview: the Extensions page shows the built-in Public Domain
   package, the unsigned community sample, the disabled Install .mqx control
   with a desktop-only note, the permission sheet with Preview data, Escape and
@@ -168,6 +180,7 @@ Reference screenshots live in `docs/screenshots/`:
 - `extensions-1440x900.png`
 - `extensions-install-1440x900.png`
 - `extensions-community-1440x900.png`
+- `settings-image-cache-1440x900.png`
 
 ## Works
 
@@ -213,6 +226,38 @@ Reference screenshots live in `docs/screenshots/`:
   store a key.
 - Demo controls can switch between the live catalogue and the demo catalogue
   without exposing live data as demo data.
+
+### Images
+
+- `image_cache_resolve` accepts only `https://image.tmdb.org/t/p/` sources.
+  Other schemes and hosts, userinfo, an explicit port, a query or fragment,
+  and a path outside `/t/p/` return `VALIDATION`. Width is optional and bounded
+  to 16 through 1920 pixels.
+- A miss fetches with a 15 second timeout, no redirects, six concurrent
+  requests, a 10 MB source cap, a strict JPEG, PNG or WebP content type and a
+  50 megapixel decode cap. A hit touches the file and returns it without a
+  network call.
+- JPEG, PNG and WebP decode to RGBA, resize down to the requested width when
+  one is given, keep alpha and encode as lossless WebP. A wider request never
+  upscales. Writes use a temporary file and rename, so a failed fetch, decode
+  or write leaves no partial file.
+- Files live in `app_data_dir()/image-cache` under the SHA-256 of the source
+  URL plus a width suffix. The Tauri asset scope is only
+  `$APPDATA/image-cache/**`, and the frontend converts the Rust-returned path
+  with `convertFileSrc`. The WebView never supplies a path.
+- The cache is capped at 512 MB. Startup and every write prune entries unused
+  for 30 days, then the oldest files until the total fits. The file
+  modification time is the last-used time.
+- `image_cache_stats` returns entry count, bytes used, byte limit and the
+  oldest entry time. No URL or cache path is included.
+- The frontend helper deduplicates in-flight resolves, remembers resolved URLs
+  for the session and falls back to the direct CDN URL on any error. The
+  browser preview always uses direct TMDB URLs.
+- Settings About shows the cache count, MB used of 512 MB, a small usage meter
+  and the oldest entry date. In the browser preview it says the cache is
+  desktop-only. Loading and unavailable states are explicit.
+- Jellyfin posters, backdrops and stills still use the loopback proxy and are
+  not written to the disk cache in this slice.
 
 ### Home
 
@@ -611,8 +656,8 @@ Reference screenshots live in `docs/screenshots/`:
 - Full watched counts across seasons that have not been loaded. Detail counts
   the watched marks known from loaded seasons, the local watched state and the
   server flags.
-- Image cache. Posters and provider logos load from the TMDB CDN under the
-  current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
+- Blurhash and dominant-colour paint. The disk cache stores WebP after the
+  first fetch, but the UI does not paint a blurhash placeholder yet.
 - Jellyfin transcoding, HLS and subtitle burn-in. A file outside the direct-play
   matrix opens in Jellyfin. Plex has no client yet and its provider tile stays
   disabled. No paid service is played or embedded.
@@ -641,9 +686,9 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
-- The Rust disk image cache, WebP resize, blurhash and asset protocol. Jellyfin
-  images load through the proxy but are not cached on disk yet. A proxy failure
-  falls back to the designed title artwork.
+- Jellyfin image caching. Jellyfin posters and stills use the loopback proxy
+  and are fetched again on each view. Only TMDB artwork is written to the disk
+  cache, and a proxy failure falls back to the designed title artwork.
 - Jellyfin series detail loads one page of up to 100 episodes for the item.
   Long series need season paging with the player slice.
 - Content ratings. `certification` is empty until release-date or content-rating
@@ -654,8 +699,8 @@ Reference screenshots live in `docs/screenshots/`:
 - Manual title links and merges. The external id table is ready for offsets and
   confidence, but the UI does not expose them.
 - Light and system themes. They are visible as disabled notes in Settings.
-- Remote image caching, blurhash and title logo selection. The backend returns
-  logo paths when TMDB supplies them.
+- Blurhash and manual title logo selection. The hero uses a TMDB logo when one
+  exists and falls back to the display title.
 
 ## Next five tasks
 
@@ -665,8 +710,8 @@ Reference screenshots live in `docs/screenshots/`:
 2. Verify connect, browse, Play, Resume, progress, proxied images and the
    transcode panel against a real Jellyfin server, including a LAN grant, a
    restart resume and a file that needs transcoding.
-3. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
-   resized, cached and available offline.
+3. Verify the image cache on a packaged Windows build: asset scope, CSP,
+   offline hit, 30 day expiry, the 512 MB prune and the Settings stat.
 4. Add the Plex client and the libmpv surface for advanced formats. Keep paid
    services on the handoff path.
 5. Add Trakt and AniList sync, then stats, backup and the updater.

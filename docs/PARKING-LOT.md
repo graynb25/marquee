@@ -2,9 +2,10 @@
 
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
-playback, authenticated images and progress, playback quality selection, and the
-QuickJS extension foundation with `.mqx` sideload are on `master`. Plex and
-transcoding are not. No sessions or dev servers are running.
+playback, authenticated images and progress, playback quality selection, the
+TMDB disk image cache, and the QuickJS extension foundation with `.mqx` sideload
+are on `master`. Plex and transcoding are not. No sessions or dev servers are
+running.
 
 ## Last verified state
 
@@ -86,6 +87,23 @@ transcoding are not. No sessions or dev servers are running.
 - Jellyfin poster, backdrop and episode still URLs returned by
   `media_server_browse` are proxy URLs. A failed image keeps the designed
   artwork fallback.
+- TMDB posters, backdrops, stills and provider marks use `image_cache_resolve`.
+  Only `https://image.tmdb.org/t/p/` is accepted, with no userinfo, port, query
+  or fragment. A miss fetches with a 15 second timeout and a 10 MB cap, decodes
+  JPEG, PNG or WebP, resizes to an optional width and writes lossless WebP with
+  alpha through a temp file and rename. A hit touches the file.
+- Cache files live in `app_data_dir()/image-cache` under the SHA-256 of the
+  source URL plus a width suffix. The Tauri asset scope covers only
+  `$APPDATA/image-cache/**`; the page receives a Rust path and converts it with
+  `convertFileSrc`. The WebView never supplies a path.
+- The image cache is capped at 512 MB. Startup and each write prune entries
+  unused for 30 days, then the oldest files until the total fits.
+  `image_cache_stats` returns count, bytes, limit and oldest time with no URLs.
+  Settings About shows files, MB used of 512 MB, a usage meter and the oldest
+  entry. The browser preview says the cache is desktop-only and keeps direct
+  TMDB URLs.
+- Jellyfin images still use the live proxy and are not written to the disk
+  cache.
 - The Jellyfin client covers `System/Info/Public`,
   `Users/AuthenticateByName`, `Users/Me`, views, item detail, children,
   search and image URLs. `X-Emby-Token` is the only token carrier; no request
@@ -239,8 +257,9 @@ otherwise.
    views, movies, series, episodes, a restart resume, a file that needs
    transcoding, and a title with several direct sources where the default and
    every quality switch select the expected variant.
-3. Add the Rust image cache and asset protocol so proxied Jellyfin artwork is
-   resized, cached and available offline.
+3. Verify the image cache on a packaged Windows build: asset scope, CSP,
+   offline hit after a restart, 30 day expiry, the 512 MB prune and the
+   Settings stat. Then decide whether to wrap Jellyfin proxy images.
 4. Add Jellyfin next-up and Continue from `media_playback`, then season paging
    for long series.
 5. Add Plex and the libmpv surface, then Trakt and AniList sync. Keep paid
@@ -256,8 +275,10 @@ otherwise.
   per request. Jellyfin and Plex calendar feeds are not wired.
 - Watched counts cover loaded seasons and known local marks, not every unloaded
   season.
-- No image cache, blurhash or asset protocol scope. See the Jellyfin image gap
-  below.
+- Blurhash and dominant-colour paint are not implemented. Cached images appear
+  after the first fetch; the designed fallback covers the wait.
+- Jellyfin images use the loopback proxy and are fetched again on each view.
+  Only TMDB artwork is written to the disk cache.
 - No Jellyfin transcoding, HLS, subtitle burn-in or Plex client. A file outside
   the direct-play matrix opens in Jellyfin. No libmpv or hls.js. The current
   player is HTML5 MP4 and WebM in the WebView.
@@ -269,8 +290,6 @@ otherwise.
 - No live extension network call. The bridge allowlist, redirect policy and
   denial paths are tested offline; the built-in sample never fetches. There is
   no public registry, Plex extension or tracking capability.
-- No Rust disk image cache, WebP resize, blurhash or asset protocol. Jellyfin
-  images use the proxy but are fetched again on each view.
 - Jellyfin next-up and Continue do not read `media_playback` yet. Series detail
   loads one page of up to 100 episodes.
 - No built-in subtitle tracks, audio track menu, autoplay next, skip intro or

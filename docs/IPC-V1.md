@@ -12,9 +12,11 @@ the demo payloads in `src/lib/data/demo.ts`.
 - Field names are camelCase over IPC. Rust structs use snake_case internally.
 - External ids are TEXT on the boundary. Never parse a TMDB, IMDb, TVDB or
   AniList id as a JSON number.
-- No raw paths, tokens or stack traces cross the bridge. Offer URLs are returned
-  only by `offer_open`, after validation, as a normalized https URL with a
-  display host. The stored offer fallback is the TMDB/JustWatch watch page.
+- No raw user-supplied paths, tokens or stack traces cross the bridge. The image
+  cache is the only command that returns a path, and Rust derives it under
+  `image-cache`; the WebView never supplies one. Offer URLs are returned only by
+  `offer_open`, after validation, as a normalized https URL with a display host.
+  The stored offer fallback is the TMDB/JustWatch watch page.
 - Playback never accepts a URL from the WebView. `player_source` accepts a title
   id and returns a plan only for the built-in legal allowlist. `player_source_open`
   accepts a title id and opens only that source's verified item page.
@@ -46,6 +48,8 @@ the demo payloads in `src/lib/data/demo.ts`.
 | `title_detail` | `{ input: { id: string } }` | `TitleDetail` |
 | `season_detail` | `{ input: { titleId: string; season: number } }` | `SeasonDetail` |
 | `providers_list` | none | `Provider[]` |
+| `image_cache_resolve` | `{ source: string; width?: number \| null }` | `ResolvedImage` |
+| `image_cache_stats` | none | `ImageCacheStats` |
 | `offer_open` | `{ input: OfferOpenInput }` | `OfferOpenResult` |
 | `player_source` | `{ titleId: string }` | `PlaybackPlan` |
 | `player_source_open` | `{ titleId: string }` | `PlaybackSourceLink` |
@@ -913,6 +917,40 @@ Jellyfin files outside the direct-play matrix return
 `JELLYFIN_TRANSCODE_REQUIRED` and open in Jellyfin rather than faking playback.
 libmpv remains the next advanced-format step for MKV, HDR, richer subtitles and
 DASH, per D-10.
+
+### 6.6 Image cache
+
+`image_cache_resolve` accepts only HTTPS sources on `image.tmdb.org` with a path
+under `/t/p/`. It rejects userinfo, an explicit port, a query, a fragment and a
+path that leaves `/t/p/`. Width is optional and must be 16 through 1920.
+
+On a miss Rust fetches with a 15 second timeout, no redirects, six concurrent
+requests and a 10 MB cap. It accepts only JPEG, PNG or WebP content, rejects
+responses over 50 megapixels, decodes to RGBA, resizes down to the requested
+width when one is given, keeps alpha and writes lossless WebP through a temp
+file and rename. A hit touches the file. Files live in
+`app_data_dir()/image-cache` with a SHA-256 source hash and width suffix.
+
+```ts
+type ResolvedImage = {
+  path: string;      // derived by Rust inside image-cache
+  bytes: number;
+  cached: boolean;
+};
+
+type ImageCacheStats = {
+  entryCount: number;
+  bytesUsed: number;
+  byteLimit: number;
+  oldestEntryAt: number | null; // unix seconds
+};
+```
+
+The Tauri asset scope is only `$APPDATA/image-cache/**`, and the page converts
+the returned path with `convertFileSrc`. The cache is capped at 512 MB and
+prunes entries unused for 30 days, then the oldest files over the cap, on
+startup and after writes. `image_cache_stats` returns no URL or path. Jellyfin
+images remain on the loopback proxy and are not part of this cache.
 
 ## 7. Cache
 

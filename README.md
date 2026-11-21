@@ -38,6 +38,7 @@ Current build: **0.62.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
 - **Extend.** A built-in Public Domain provider and unsigned `.mqx` sideloading. Every package runs in the QuickJS sandbox and goes through an inspect step and an explicit permission sheet.
+- **Keep artwork close.** TMDB posters, backdrops, stills and provider marks are cached on disk as WebP, served through a scoped asset protocol and pruned at 512 MB or after 30 days unused.
 - **Stay local.** SQLite is the source of truth. TMDB and Jellyfin tokens live in Windows Credential Manager. No telemetry.
 
 ## Playback boundary
@@ -60,7 +61,7 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 - Bundled Fraunces and Inter. No runtime font fetch.
 - QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
 - Sideloaded `.mqx` packages with a native picker, in-memory inspection, a one-time pending token, a permission sheet and community trust.
-- Planned: Plex, AniList and Trakt sync, image cache, libmpv or server-side transcoding and a signed registry.
+- Planned: Plex, AniList and Trakt sync, libmpv or server-side transcoding and a signed registry.
 
 ## Run
 
@@ -93,9 +94,9 @@ The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue 
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, the quality selector, color-coded ratings, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Still open: live verification against a real Jellyfin server, Plex, image caching, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
+Still open: live verification against a real Jellyfin server, Plex, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 
