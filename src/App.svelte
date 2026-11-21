@@ -40,6 +40,7 @@
       anime: "Anime · Marquee",
       "my-list": "My List · Marquee",
       history: "History · Marquee",
+      calendar: "Calendar · Marquee",
       settings: "Settings · Marquee",
       help: "Help · Marquee",
       search: "Search · Marquee",

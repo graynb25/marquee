@@ -5,6 +5,7 @@ export type Route =
   | { name: "anime" }
   | { name: "my-list" }
   | { name: "history" }
+  | { name: "calendar" }
   | { name: "settings" }
   | { name: "help" }
   | { name: "search"; query: string }
@@ -49,6 +50,8 @@ function parseRoute(hash: string): Route {
       return { name: "my-list" };
     case "history":
       return { name: "history" };
+    case "calendar":
+      return { name: "calendar" };
     case "settings":
       return { name: "settings" };
     case "help":

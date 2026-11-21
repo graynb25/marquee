@@ -6,6 +6,7 @@ export type IconName =
   | "sparkles"
   | "bookmark"
   | "clock"
+  | "calendar"
   | "settings"
   | "help"
   | "search"

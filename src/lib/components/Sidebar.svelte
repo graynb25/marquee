@@ -146,6 +146,15 @@
         <Icon name="clock" size={20} className="nav-icon" />
         <span>History</span>
       </button>
+      <button
+        class="nav-item"
+        class:active={navActive("calendar")}
+        aria-current={navActive("calendar") ? "page" : undefined}
+        onclick={() => nav("calendar")}
+      >
+        <Icon name="calendar" size={20} className="nav-icon" />
+        <span>Calendar</span>
+      </button>
     </div>
 
     <div class="nav-group sources">

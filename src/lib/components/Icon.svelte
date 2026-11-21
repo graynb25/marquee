@@ -52,6 +52,10 @@
   {:else if name === "clock"}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7v5l3.5 2" />
+  {:else if name === "calendar"}
+    <rect x="3" y="5" width="18" height="16" rx="2" />
+    <path d="M8 3v4M16 3v4M3 10h18" />
+    <path d="M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01" />
   {:else if name === "settings"}
     <circle cx="12" cy="12" r="3" />
     <path

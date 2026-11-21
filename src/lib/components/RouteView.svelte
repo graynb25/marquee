@@ -1,6 +1,7 @@
 <script lang="ts">
   import { router } from "../router.svelte";
   import BrowsePage from "./BrowsePage.svelte";
+  import CalendarPage from "./CalendarPage.svelte";
   import Detail from "./Detail.svelte";
   import HelpPage from "./HelpPage.svelte";
   import HistoryPage from "./HistoryPage.svelte";
@@ -25,6 +26,8 @@
   <MyListPage />
 {:else if route.name === "history"}
   <HistoryPage />
+{:else if route.name === "calendar"}
+  <CalendarPage />
 {:else if route.name === "settings"}
   <SettingsPage />
 {:else if route.name === "help"}
