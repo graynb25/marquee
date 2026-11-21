@@ -1,8 +1,9 @@
 # Parking lot
 
-Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, and
-the built-in public-domain player are on `master`. No sessions or dev servers
-are running.
+Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
+built-in public-domain player, and Jellyfin connection and library browsing are
+on `master`. Jellyfin playback and Plex are not. No sessions or dev servers are
+running.
 
 ## Last verified state
 
@@ -41,6 +42,30 @@ are running.
   JustWatch" or "Where to watch"; no paid service pretends to play in-app.
 - Demo catalogue remains the fallback in the browser preview, without a key and
   from the Settings switch. Demo offers open JustWatch and carry a Demo tag.
+- Jellyfin connection lives in Settings: server URL, username, password,
+  Connect, Test and Remove. The server card shows name, version, user, base
+  address and last seen. A private LAN address needs an explicit grant before
+  Connect. The access token is stored only in Windows Credential Manager under
+  `jellyfin:<serverId>` and is never shown.
+- Sidebar Sources shows Jellyfin CONNECTED or SETUP NEEDED from the real server
+  summaries. It opens `/jellyfin`, a library page with server status, library
+  chips, a PosterCard grid, loading, empty and error states, and a Preview data
+  notice in the browser preview.
+- Home has a From Jellyfin rail with poster cards, played progress and an empty
+  state. Browse has a Jellyfin service filter with the same library grid. Both
+  reuse PosterCard and the Ember tokens.
+- `/jellyfin/:serverId/:itemId` shows the Jellyfin poster, backdrop, overview,
+  facts and the series episode list. Play is disabled with "Playback arrives
+  with the Jellyfin player". No stream URL or fake player exists.
+- The Jellyfin client covers `System/Info/Public`,
+  `Users/AuthenticateByName`, `Users/Me`, views, item detail, children,
+  search and image URLs. `X-Emby-Token` is the only token carrier; no request
+  or image URL contains a token. Typed errors are
+  `MEDIA_SERVER_UNREACHABLE`, `MEDIA_SERVER_AUTH`, `MEDIA_SERVER_INVALID` and
+  `MEDIA_SERVER_DENIED`.
+- `media_servers` and `media_items` are checked-in migrations. Library pages
+  are cached in memory for 30 seconds and written to `media_items` with a sync
+  time. Removing a server deletes its keyring token and cascades its items.
 - `player_source` returns a typed `PlaybackPlan` from a compiled-in allowlist.
   It rejects unknown ids, non-https URLs, userinfo, private hosts, non-default
   ports, paid services and hosts outside the media allowlist. The CSP adds
@@ -59,9 +84,15 @@ are running.
   `/#/watch/builtin%3Asintel-trailer`; the archive film loads at
   `/#/watch/builtin%3Anight-of-the-living-dead-1968`.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (73 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
-  a 1440 by 900 browser preview over Home, Browse, Calendar, Detail and the
-  player with 0 console errors.
+  `cargo test` (92 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
+  a 1440 by 900 browser preview over Home, Browse, Calendar, Detail, the player
+  and Jellyfin with 0 console errors.
+- Browser preview checked the Jellyfin setup panel, the private-network grant
+  gating Connect, a preview Connect, the connected library, Shows, the empty
+  library, the item detail with a disabled Play note, the Home From Jellyfin
+  rail and the Browse Jellyfin filter. The setup and empty states and the
+  connected library each capture a 1440 by 900 screenshot under
+  `docs/screenshots/`.
 - Player checks: play and pause, Space and K, J and L, arrows, Shift arrows, M,
   F, Escape, scrub, resume after reload, unknown-plan error, blocked-media
   error, and the archive film frame at 2:05.
@@ -92,17 +123,18 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify one live Browse filter set with paging, one live Continue row and one
+1. Verify the Jellyfin add, Test, Remove and library browse against a real
+   server: LAN grant, bad password, views, movies, series, episodes and the
+   item detail route.
+2. Add Jellyfin playback: the stream plan, the loopback proxy with the token in
+   a header, resume/progress writes and the player handoff. Keep the disabled
+   Play note until the proxy is safe.
+3. Add the authenticated Jellyfin image path and the Rust image cache, then use
+   live posters, backdrops and episode stills end to end.
+4. Verify one live Browse filter set with paging, one live Continue row and one
    live Calendar week with a real TMDB key, including a region change.
-2. Verify one live Home load, one live search and one live detail load with the
-   same key, including 429 retry and stale cache behavior.
-3. Check live TMDB provider offers in a few regions: the search link, the
-   Disney+ TMDB/JustWatch fallback and the region-specific JustWatch search.
-4. Add the image cache and asset scope, then use TMDB and provider logos end to
-   end.
-5. Add libmpv and the loopback proxy for MKV, HDR, DASH and richer subtitles,
-   then Jellyfin and Plex. Keep paid services on the handoff path. Add the
-   QuickJS extension host after that.
+5. Add Plex and the libmpv surface, then the QuickJS extension host. Keep paid
+   services on the handoff path.
 
 ## Known gaps
 
@@ -115,8 +147,10 @@ otherwise.
 - Watched counts cover loaded seasons and known local marks, not every unloaded
   season.
 - No image cache, blurhash or asset protocol scope.
-- No libmpv, HLS source, hls.js, Jellyfin/Plex client or extension host. The
-  current player is HTML5 MP4 in the WebView.
+- No Jellyfin playback, stream URL, loopback proxy, live Jellyfin progress
+  write, authenticated Jellyfin image proxy or Plex client. Jellyfin browsing
+  returns metadata and image URLs only. No libmpv, HLS source, hls.js or
+  extension host. The current player is HTML5 MP4 in the WebView.
 - No built-in subtitle tracks, audio track menu, quality menu, autoplay next,
   skip intro or chapter thumbnails.
 - The built-in archive film is not in the live SQLite library. Its progress is
@@ -141,5 +175,5 @@ otherwise.
 - `docs/design/`: Ember direction, Claude review and v2 mockups.
 - `docs/screenshots/`: current UI captures.
 
-Nothing is pushed. The TMDB key belongs in Windows Credential Manager and must
-never be committed.
+Nothing is pushed. TMDB keys and Jellyfin access tokens belong in Windows
+Credential Manager and must never be committed.

@@ -2,9 +2,9 @@
 
 Status: implemented in the vertical slice on `master`. This is the contract for
 the Rust commands and the TypeScript wrapper in `src/lib/api.ts`. Home, Browse,
-Search, Calendar, Detail, My List, History and Settings call these functions.
-The browser preview and a desktop app without a TMDB key still use the demo
-payloads in `src/lib/data/demo.ts`.
+Search, Calendar, Detail, My List, History, Jellyfin and Settings call these
+functions. The browser preview and a desktop app without a TMDB key still use
+the demo payloads in `src/lib/data/demo.ts`.
 
 ## 1. Rules
 
@@ -18,6 +18,11 @@ payloads in `src/lib/data/demo.ts`.
 - Playback never accepts a URL from the WebView. `player_source` accepts a title
   id and returns a plan only for the built-in legal allowlist. `player_source_open`
   accepts a title id and opens only that source's verified item page.
+- A media server access token never crosses the bridge except inside a Rust
+  request header. It is not returned by any command, not written to SQLite and
+  not put in an image URL or any other query string. Image URLs are built from
+  the stored server origin and are unauthenticated; the authenticated image
+  proxy is a later slice.
 - All SQLite work runs on `spawn_blocking`. The UI thread never waits on a
   query. v1 uses one serialized connection behind a mutex; see `src-tauri/src/db/mod.rs`.
 - SQLite lives at `app_data_dir()/marquee.db` with WAL, `foreign_keys=ON`,
@@ -51,6 +56,11 @@ payloads in `src/lib/data/demo.ts`.
 | `history_list` | `{ input: HistoryListInput \| null }` | `HistoryEntry[]` |
 | `history_clear` | none | `{ cleared: number }` |
 | `calendar` | `{ input: CalendarInput }` | `CalendarPayload` |
+| `media_server_list` | none | `MediaServerSummary[]` |
+| `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
+| `media_server_test` | `{ serverId: string }` | `MediaServerHealth` |
+| `media_server_remove` | `{ serverId: string }` | `void` |
+| `media_server_browse` | `{ input: MediaServerBrowseInput }` | `MediaItemPage` |
 
 `catalog_home` and `catalog_search` return `NO_TMDB_KEY` when no key is stored.
 The TypeScript wrapper turns that into the demo payload described in section 8.
@@ -63,6 +73,7 @@ The frontend title id is a stable, prefixed TEXT id:
 tmdb:movie:550
 tmdb:tv:1396
 episode:42
+jellyfin:jf_0123456789abcdef:2f9c0f5c8b3a4e1f9d0c7a6b5e4d3c2b
 title:42        internal fallback only
 ```
 
@@ -285,10 +296,130 @@ date, not a broadcast time, so the UI groups by the local date and shows a
 countdown instead of a false time. Air dates are cached for 30 minutes with a
 3 day stale fallback.
 
+### 4.4 Media servers
+
+Jellyfin is the first server kind. Plex and Jellyfin playback are later slices.
+
+```ts
+type MediaServerSummary = {
+  id: string;                 // jf_<hex>, TEXT
+  kind: "jellyfin";
+  name: string;
+  baseUrl: string;            // normalized origin, no trailing slash
+  userId: string;             // Jellyfin user id, TEXT
+  userName: string | null;
+  version: string | null;
+  createdAt: number;
+  lastSeenAt: number | null;
+  tokenPresent: boolean;      // Windows Credential Manager has a token
+};
+
+type MediaServerAddInput = {
+  baseUrl: string;
+  username: string;
+  password: string;
+  name?: string | null;
+  allowPrivateNetwork?: boolean;
+};
+
+type MediaServerHealth = {
+  serverId: string;
+  ok: boolean;
+  serverName: string;
+  version: string;
+  userName: string;
+  checkedAt: number;
+  message: string;
+};
+
+type MediaServerBrowseInput = {
+  serverId: string;
+  parentId?: string | null;   // raw item id or jellyfin boundary id
+  query?: string | null;      // 200 characters maximum
+  page?: number;              // 1..500
+  perPage?: number;           // 1..100, default 40
+};
+
+type MediaItemKind = "movie" | "series" | "season" | "episode" | "view" | "folder";
+
+type MediaItem = {
+  id: string;                 // jellyfin:<serverId>:<itemId>
+  serverId: string;
+  itemId: string;             // Jellyfin item id, TEXT
+  kind: MediaItemKind;
+  title: string;
+  year: number | null;
+  overview: string | null;
+  posterUrl: string | null;   // no token, no api_key
+  backdropUrl: string | null;
+  runtimeSec: number | null;
+  parentId: string | null;
+  seriesId: string | null;
+  season: number | null;
+  episode: number | null;
+  playedPercent: number | null;
+  lastSyncedAt: number;
+};
+
+type MediaItemPage = {
+  serverId: string;
+  parentId: string | null;
+  parent: MediaItem | null;
+  items: MediaItem[];
+  page: number;
+  hasNext: boolean;
+  total: number;
+  source: string;             // "Jellyfin"
+  stale: boolean;
+  fetchedAt: number;
+};
+```
+
+`media_server_add` normalizes the address before any request. It accepts only
+`http` or `https`, rejects userinfo, query strings, fragments, spaces, control
+characters and a hostless value. A loopback, RFC 1918, link-local, CGNAT,
+unique-local or local DNS name is a private address and returns
+`MEDIA_SERVER_DENIED` unless `allowPrivateNetwork` is true. A public address
+must use `https`. The command calls `System/Info/Public`, then
+`Users/AuthenticateByName`, stores the token in Windows Credential Manager
+under `jellyfin:<serverId>`, and inserts the server row. No token is stored in
+`media_servers`.
+
+`media_server_test` calls `System/Info/Public` and `Users/Me` with the stored
+token. It updates `last_seen_at` and the public version only after both calls
+succeed. `media_server_remove` deletes the keyring entry, the server row and its
+cached `media_items` rows; removing the last server also clears the
+`jellyfin` local-server flag.
+
+`media_server_browse` has three shapes:
+
+1. No `parentId` and no `query`: return the account's library views as items of
+   kind `view`.
+2. `parentId`: fetch that item, then its children. A library view returns movies
+   and series. A series or season returns episodes. A movie returns the item
+   with no children, which is how the item detail route loads its poster,
+   backdrop and overview.
+3. `query`: `Users/{userId}/Items` with `SearchTerm`, recursive across movies,
+   series and episodes.
+
+Pages are cached in memory for 30 seconds per server, parent, query, page and
+size. Every result is also upserted into `media_items` with `last_synced_at`
+so a later slice can browse offline. The parent item from a detail request is
+cached with its children. `hasNext` is derived from the server total.
+
+Poster and backdrop URLs use `/Items/{itemId}/Images/Primary` and
+`/Items/{itemId}/Images/Backdrop/0` with display-size and quality parameters
+only. The token travels in `X-Emby-Token` on API requests and is never a query
+parameter. The Tauri CSP allows `http` and `https` images so a LAN server can
+render artwork; the authenticated image proxy is still absent, so a server that
+requires auth for images falls back to the designed title artwork.
+
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
-`tmdbKeyKind`, `providers` and `sources`. `sources` contains `tmdbEnabled`,
-`subscribedProviders` and `localServers`.
+`tmdbKeyKind`, `providers`, `sources` and `mediaServers`. `sources` contains
+`tmdbEnabled`, `subscribedProviders` and `localServers`. `mediaServers` carries
+the typed Jellyfin summaries, including `tokenPresent`, so the sidebar can show
+Connected or Setup needed without another call.
 
 `AppSettings`:
 
@@ -456,6 +587,7 @@ credential. TTLs:
 | Watch providers | 6 hours | 14 days |
 | Search | 10 minutes | 1 day |
 | Calendar air dates | 30 minutes | 3 days |
+| Jellyfin library pages | 30 seconds (memory) | none |
 
 A fresh row is served without network. An expired row is revalidated with
 `If-None-Match` when an ETag exists; a `304` refreshes the timestamps. If the
@@ -497,6 +629,10 @@ Codes implemented by this slice:
 | `OFFER_UNAVAILABLE` | No verified link exists for the provider or offer |
 | `OPENER_ERROR` | The default browser could not be opened |
 | `PLAYBACK_REJECTED` | The title has no built-in legal source, or the source URL failed the playback allowlist |
+| `MEDIA_SERVER_UNREACHABLE` | The Jellyfin server could not be reached, timed out or returned a server error |
+| `MEDIA_SERVER_AUTH` | Jellyfin rejected the sign-in or the stored token is missing or belongs to another account |
+| `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid Jellyfin |
+| `MEDIA_SERVER_DENIED` | A private or LAN address was used without the explicit private-network grant |
 | `VALIDATION` | Invalid input such as region, theme or progress |
 | `INTERNAL` | Local failure; correlation id is in the log |
 
@@ -509,12 +645,15 @@ failures become `INTERNAL` with `diagnosticsId: "ipc-unknown"`.
 There are two demo paths:
 
 1. **Browser preview.** `isTauri()` is false. `getAppInfo`, `bootstrap`, home,
-   browse, search, calendar, detail, seasons, providers, library, history and
-   settings return values built from `src/lib/data/demo.ts`. Write commands are
-   no-ops or return the matching demo object. Setting or testing a key throws a
-   clear validation error because keys require the desktop process. The player
-   uses the same built-in source table in `src/lib/player/sources.ts`, so the
-   CC-BY sample and the archive film both play without a Tauri bridge.
+   browse, search, calendar, detail, seasons, providers, library, history,
+   media servers and settings return values built from `src/lib/data/demo.ts`.
+   Write commands are no-ops or return the matching demo object. Setting or
+   testing a key throws a clear validation error because keys require the
+   desktop process. Jellyfin setup simulates a connection and the Settings panel
+   can switch between a sample library, an empty library and the setup state;
+   every Jellyfin screen carries a Preview data notice. The player uses the same
+   built-in source table in `src/lib/player/sources.ts`, so the CC-BY sample and
+   the archive film both play without a Tauri bridge.
 2. **Tauri without a key.** The Rust commands for `catalog_home`,
    `catalog_browse`, `catalog_search`, `title_detail`, `season_detail` and
    `calendar` return `NO_TMDB_KEY`. `src/lib/api.ts` catches exactly that code
@@ -561,6 +700,14 @@ request timeout, a 5 second connect timeout, JSON responses and a local
 used for watch providers and stored offers. Attribution is required: TMDB and
 JustWatch notices stay in the Home/detail footers and Settings/About.
 
+Jellyfin tokens use the same service, `app.marquee.desktop`, with the user key
+`jellyfin:<serverId>`. The token is read only by a command that is about to
+make a request, is sent as `X-Emby-Token`, and is never returned to the
+WebView. Sign-in uses `Authorization: MediaBrowser Client="Marquee",
+Device="Marquee Desktop", DeviceId="marquee-desktop", Version="<app>`. A
+keyring failure returns `KEYRING_UNAVAILABLE`; there is no plaintext fallback
+and no session-only silent fallback.
+
 ## 11. Storage notes
 
 - `settings` stores one canonical JSON row under key `app`.
@@ -575,6 +722,15 @@ JustWatch notices stay in the Home/detail footers and Settings/About.
 - `history_clear` soft-deletes all visible history rows and returns the count.
 - The migration runner records `schema_migrations`, mirrors the latest version in
   `PRAGMA user_version` and `app_meta.schema_version`, and is idempotent.
+- `media_servers` stores the connection metadata only: `id` TEXT, `kind`,
+  `name`, `base_url`, `user_id`, `user_name`, `server_version`, `created_at`
+  and `last_seen_at`. The access token lives only in Windows Credential
+  Manager.
+- `media_items` stores the typed cached page: `server_id`, `item_id` TEXT,
+  `kind`, `title`, `year`, `overview`, `poster_url`, `backdrop_url`,
+  `runtime_sec`, `parent_id`, `series_id`, `season_number`, `episode_number`,
+  `played_percent` and `last_synced_at`, unique per `(server_id, item_id)`.
+  Deleting a server cascades to its items. No stream URL is stored.
 
 ## 12. Tests
 
@@ -587,6 +743,13 @@ and playback plan validation for schemes, userinfo, private hosts, ports, paid
 services and the built-in host allowlist. No live key is needed. The browser
 player checks cover play, pause, seek, resume, the keyboard map, fullscreen and
 the plan and media error states.
+
+Jellyfin tests run against a local mock HTTP server on a loopback port. They
+cover sign-in success, sign-in failure, public info, views, item and episode
+mapping, runtime ticks, image URL construction, redirect rejection,
+private-host denial and grant, cache hits, and token redaction. Every request
+record is checked so no token or `api_key` appears in a path or query. No real
+server is needed.
 
 An ignored smoke test runs only when `TMDB_API_KEY` is set:
 

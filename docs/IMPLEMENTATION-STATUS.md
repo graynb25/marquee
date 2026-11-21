@@ -2,15 +2,20 @@
 
 Updated 2026-11-21. Foundation build, Rust data layer, TMDB read path, the UI
 integration vertical slice, the offer handoff slice, the discovery and calendar
-slice, and the built-in public-domain player on `master`. Home, Browse, Search,
-Calendar, Detail, My List, History and Settings call the typed commands in
+slice, the built-in public-domain player, and the Jellyfin connection and
+library browsing slice on `master`. Home, Browse, Search, Calendar, Detail, My
+List, History, Jellyfin and Settings call the typed commands in
 `src/lib/api.ts`. Browse has real filters and paging, Continue has one card per
-title and Calendar groups TMDB air dates by local day. The demo catalogue
-remains the fallback in the browser preview and whenever no TMDB key is stored.
-Paid offers open a validated browser link; no paid service is played or embedded
-in Marquee. The first in-app player streams Night of the Living Dead (1968) from
-the Internet Archive under its public-domain mark. HTML5 video handles MP4;
-libmpv remains the next advanced-format step.
+title and Calendar groups TMDB air dates by local day. A user can add a
+Jellyfin server, authenticate, browse its libraries and items, and open a
+Jellyfin item detail with a disabled Play note. The access token stays in
+Windows Credential Manager and never enters a URL, SQLite, the page store or a
+log. The demo catalogue remains the fallback in the browser preview and
+whenever no TMDB key is stored. Paid offers open a validated browser link; no
+paid service is played or embedded in Marquee. The first in-app player streams
+Night of the Living Dead (1968) from the Internet Archive under its
+public-domain mark. HTML5 video handles MP4; libmpv remains the next
+advanced-format step.
 
 ## Verified
 
@@ -19,10 +24,18 @@ libmpv remains the next advanced-format step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 73 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 92 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Browse, Calendar, Search, Detail,
-  My List, History and Settings render from the demo catalogue with 0 console
-  errors
+  My List, History, Jellyfin and Settings render from the demo catalogue with
+  0 console errors
+- Browser preview: the Jellyfin setup state, connected sample library and empty
+  library render at 1440 by 900 with 0 console errors; the LAN grant gates
+  Connect, the preview Connect succeeds, and the sidebar shows Connected or
+  Setup needed from the same state
+- Browser preview: the Jellyfin library grid, shows library, Home From Jellyfin
+  rail, Browse Jellyfin source filter and item detail render with 0 console
+  errors; the detail Play button is disabled and reads "Playback arrives with
+  the Jellyfin player"
 - Browser preview: the CC-BY sample plays and pauses, seeks with the keyboard
   and scrub, resumes at the saved position with the resume chip, mutes, enters
   and exits fullscreen, returns to the title with Escape, and shows explicit
@@ -75,6 +88,17 @@ Reference screenshots live in `docs/screenshots/`:
 - `settings-1440x900.png`
 - `first-run-1440x900.png`
 - `player-1440x900.png`
+- `jellyfin-library-1440x900.png`
+- `jellyfin-shows-1440x900.png`
+- `jellyfin-empty-1440x900.png`
+- `jellyfin-setup-1440x900.png`
+- `jellyfin-detail-1440x900.png`
+- `jellyfin-detail-setup-1440x900.png`
+- `home-jellyfin-rail-1440x900.png`
+- `browse-jellyfin-1440x900.png`
+- `settings-jellyfin-1440x900.png`
+- `settings-jellyfin-setup-1440x900.png`
+- `settings-jellyfin-connected-1440x900.png`
 
 ## Works
 
@@ -251,6 +275,42 @@ Reference screenshots live in `docs/screenshots/`:
   checks, and the archive film at
   `/#/watch/builtin%3Anight-of-the-living-dead-1968` for the desktop target.
 
+### Jellyfin
+
+- Settings has a Jellyfin panel with server URL, username, password, Connect,
+  Test and Remove. A connected card shows the server name, version, user, base
+  address, last seen and a readable error. The token is never rendered.
+- `normalize_server_url` accepts http or https, strips trailing slashes, keeps a
+  reverse-proxy path, and rejects userinfo, query strings, fragments, spaces,
+  control characters and a hostless value. A private or LAN address returns
+  `MEDIA_SERVER_DENIED` until `allowPrivateNetwork` is true. Public addresses
+  need https. HTTP is called out as unencrypted for an accepted LAN server.
+- `media_server_add` calls `System/Info/Public`, then
+  `Users/AuthenticateByName` with the MediaBrowser authorization header. It
+  stores the token in Windows Credential Manager under `jellyfin:<serverId>`
+  and writes only connection metadata to `media_servers`.
+- `media_server_test` calls `System/Info/Public` and `Users/Me`, updates the
+  version and last seen only on success, and maps failures to
+  `MEDIA_SERVER_UNREACHABLE`, `MEDIA_SERVER_AUTH`, `MEDIA_SERVER_INVALID` or
+  `MEDIA_SERVER_DENIED`. No raw response body or token reaches the message.
+- `media_server_browse` returns library views with no parent, children for a
+  view or series, search results for a query, and the parent plus children for
+  the detail route. Pages are cached in memory for 30 seconds and persisted to
+  `media_items`.
+- Sidebar Sources always shows Jellyfin with CONNECTED or SETUP NEEDED from the
+  real server summaries. Selecting it opens `/jellyfin`; a server with no
+  stored token opens the designed setup panel.
+- Home has a From Jellyfin rail with poster cards, played progress and an empty
+  library state. Browse adds a Jellyfin service filter with a library grid and
+  the same empty and error states. Both reuse PosterCard and the Ember tokens.
+- `/jellyfin/:serverId/:itemId` shows the Jellyfin poster, backdrop, overview,
+  facts and the series episode list by season. Play is disabled with the
+  visible note "Playback arrives with the Jellyfin player". No stream URL is
+  returned and no fake player is mounted.
+- The browser preview keeps a sample Jellyfin server and library, plus Setup
+  needed and Empty library states from the Settings panel. Every Jellyfin screen
+  carries a Preview data notice.
+
 ### Tracking
 
 - My List uses `libraryList`, `libraryUpsert` and `libraryRemove` when live.
@@ -270,7 +330,8 @@ Reference screenshots live in `docs/screenshots/`:
   timeout, `synchronous=NORMAL`, `temp_store=MEMORY`.
 - Checked-in migrations for `app_meta`, `settings`, `titles`, `external_ids`,
   `seasons`, `episodes`, `library`, `playback_state`, `history`, `providers`,
-  `offers`, `sources` and `api_cache`, with search, library and progress indexes.
+  `offers`, `sources`, `api_cache`, `media_servers` and `media_items`, with
+  search, library, progress and media indexes.
 - One serialized connection behind a mutex, always accessed through
   `spawn_blocking`; the choice and its v1 limits are documented in the code.
 - Curated provider seed for 9 streaming services plus Jellyfin and Plex.
@@ -311,7 +372,21 @@ Reference screenshots live in `docs/screenshots/`:
 - Built-in playback allowlist with a typed `PlaybackPlan`, validated https
   media, poster, subtitle and source links, and a title-id-only opener for the
   verified item page. The CSP grants `media-src` to archive.org and the two
-  sample hosts and `img-src` to Internet Archive artwork.
+  sample hosts and `img-src` to http and https artwork for Jellyfin posters and
+  the existing TMDB and Internet Archive images.
+- Jellyfin client with `System/Info/Public`, `Users/AuthenticateByName`,
+  `Users/Me`, library views, item detail, children, search, 15 second request
+  timeout, 5 second connect timeout and image URL construction. API requests
+  use `X-Emby-Token`; no request or image URL carries a token. Typed mapping
+  covers movie, series, season, episode, view and folder, runtime ticks,
+  parent and series ids, season and episode numbers, and played percentage.
+- Jellyfin server and item store. Server ids and item ids are TEXT. Removing a
+  server cascades to its items and deletes its keyring token. A 30 second
+  in-memory page cache keeps library clicks fast without hiding a network
+  failure as live data.
+- Local mock Jellyfin HTTP server for offline tests: auth success and failure,
+  public info, views, items, runtime mapping, cache hits, image URLs, private
+  host policy, and token redaction on requests and errors.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional
@@ -330,8 +405,11 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Image cache. Posters and provider logos load from the TMDB CDN under the
   current CSP. There is no Rust WebP cache, blurhash or asset protocol scope yet.
-- libmpv and Jellyfin/Plex clients. No paid service is played or embedded.
-  Jellyfin/Plex tiles are disabled with a note until the server clients land.
+- Jellyfin playback, stream URLs, the authenticated image proxy and live
+  progress writes. The Jellyfin browser slice returns metadata and image URLs
+  only, and the detail Play button stays disabled. Plex has no client yet.
+  Jellyfin/Plex provider tiles stay disabled until playback lands. No paid
+  service is played or embedded.
 - HLS playback and hls.js. The plan type and UI branch are typed, but no HLS
   source ships. MP4 is the first target.
 - Built-in subtitle tracks. The plan and player menu support them, but the
@@ -349,6 +427,11 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
+- Jellyfin image authentication. Poster and backdrop URLs are built without a
+  token, so a server that requires auth for images falls back to the designed
+  title artwork. The authenticated image proxy and cache are later.
+- Jellyfin series detail loads one page of up to 100 episodes for the item.
+  Long series need season paging with the player slice.
 - Content ratings. `certification` is empty until release-date or content-rating
   calls are added. Title year `0` is the honest sentinel when TMDB has no date.
 - Anime identity and AniList mapping. Anime browse labels TMDB TV results as
@@ -362,15 +445,16 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Verify one live Browse filter set, one live Continue row and one live
-   Calendar week with a real TMDB key, including browse paging and region
-   changes.
-2. Verify one live Home load, one live search and one live detail load with the
-   same key, including 429 retry and stale cache behavior.
-3. Add the Rust image cache and asset scope, then use TMDB logos, stills,
-   provider logos and archive artwork end to end.
-4. Add libmpv and the loopback proxy for advanced formats, then Jellyfin and
-   Plex. Keep paid services on the handoff path.
+1. Verify the Jellyfin connection and library browsing against a real server,
+   including a LAN grant, auth failure, views, movies, series, episodes and the
+   item detail route. Capture the live states.
+2. Add Jellyfin playback: the stream plan, token-bearing request path through
+   the loopback proxy, resume and progress writes. Keep the disabled Play note
+   until the proxy is safe.
+3. Add the authenticated Jellyfin image path and the Rust image cache, then use
+   live posters, backdrops and episode stills end to end.
+4. Add the Plex client and the libmpv surface for advanced formats. Keep paid
+   services on the handoff path.
 5. Add the extension host, Trakt and AniList sync, then stats, backup and the
    updater.
 
@@ -382,4 +466,7 @@ search link, render a Demo tag and do not invent prices, quality or account
 claims. Demo state resets from Settings or by reloading the window.
 `src/lib/api.ts` reuses this data for the browser preview and for a Tauri app
 without a TMDB key; it never presents the result as live data. Tracking writes
-in demo mode stay in memory and do not touch the live library tables.
+in demo mode stay in memory and do not touch the live library tables. The
+Jellyfin demo server is named Living Room Jellyfin, uses the sample poster
+paths and can switch between a connected library, an empty library and the
+setup state from Settings.
