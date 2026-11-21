@@ -4,7 +4,7 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Current build: **0.72.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+Current build: **0.76.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Screens
 
@@ -24,6 +24,10 @@ Current build: **0.72.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 |---|---|
 | ![Plex library](docs/screenshots/plex-library-1440x900.png) | ![Plex detail](docs/screenshots/plex-detail-1440x900.png) |
 
+| Plex playback | Plex transcode handoff |
+|---|---|
+| ![Plex playback](docs/screenshots/plex-player-1440x900.png) | ![Plex transcode](docs/screenshots/plex-transcode-1440x900.png) |
+
 | Extensions | Playback quality |
 |---|---|
 | ![Extensions](docs/screenshots/extensions-1440x900.png) | ![Playback quality](docs/screenshots/player-quality-1440x900.png) |
@@ -37,7 +41,7 @@ Current build: **0.72.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
 - **Know where to watch.** Included, free, rent and buy offers with provider marks and allowlisted official links. No invented prices or quality badges.
 - **Track.** My List, progress, episode marks, history, Continue Watching and a weekly calendar.
-- **Watch what you own.** Jellyfin connection, library browsing, direct MP4/WebM playback through a loopback proxy, resume and progress reporting. Plex connection and library browsing are in, with Plex playback next.
+- **Watch what you own.** Jellyfin and Plex connection, library browsing, direct MP4/WebM playback through a loopback proxy, resume and progress reporting. Incompatible Plex or Jellyfin files show an honest transcode handoff.
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
@@ -65,7 +69,7 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 - Bundled Fraunces and Inter. No runtime font fetch.
 - QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
 - Sideloaded `.mqx` packages with a native picker, in-memory inspection, a one-time pending token, a permission sheet and community trust.
-- Planned: Plex playback and progress, AniList and Trakt sync, libmpv or server-side transcoding and a signed registry.
+- Planned: Plex transcoding, AniList and Trakt sync, libmpv or server-side transcoding and a signed registry.
 
 ## Run
 
@@ -98,9 +102,9 @@ The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue 
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Still open: live verification against a real Jellyfin or Plex server, Plex playback and progress, Plex PIN/JWT sign-in, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
+Still open: live verification against a real Jellyfin or Plex server, Plex transcoding and PIN/JWT sign-in, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 

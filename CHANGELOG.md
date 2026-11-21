@@ -3,9 +3,51 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.72.0` is the 72nd commit. It contains the My List fix below plus this release
-commit. The 0.70.0 section records Plex browsing, 0.66.0 the image cache, 0.62.0
-the sideload flow, and 0.55.0 the 54 commits before the first release.
+`0.76.0` is the 76th commit. It contains the three Plex playback commits below
+plus this release commit. The 0.72.0 section records the My List fix, 0.70.0
+Plex browsing, 0.66.0 the image cache, 0.62.0 the sideload flow, and 0.55.0 the
+54 commits before the first release.
+
+## 0.76.0 - 2026-11-21
+
+### Added
+
+- Plex movie and episode direct playback in the existing Ember player. MP4,
+  M4V and WebM with H.264 or VP9 video and AAC or Opus audio are selected from
+  the first compatible Media/Part.
+- Plex parts stream through the loopback proxy with `X-Plex-Token` and Range
+  support. The token never enters the plan, the stream URL or the WebView.
+- Resume uses the newer of Plex `viewOffset` and the local `media_playback`
+  position. Completed rows start from zero.
+- Play and Resume on Plex movie and episode detail, with one Source quality
+  option and the shared player controls, subtitles state and keyboard map.
+- Plex progress writes local position first, then `/:/timeline` with ratingKey,
+  state and millisecond time and duration. A completed stop calls `/:/scrobble`
+  with the library identifier.
+- Incompatible files show a clear "This file needs transcoding" panel with a
+  token-free Open in Plex web action.
+
+### Security
+
+- Plex media paths are narrow to the stored server and accept only `library/parts`
+  part paths. Foreign hosts, path escapes, unsupported methods and unsafe part
+  paths are rejected.
+- Plex tokens stay in Windows Credential Manager and are sent only as
+  `X-Plex-Token`. Error messages and web links never echo the token.
+- Plex viewOffset, local resume and completion rules are covered by tests.
+
+### Deferred
+
+- Plex transcoding, HLS, libmpv, search, PIN/JWT sign-in, next-up and Plex
+  image caching. Plex direct play is the only Plex playback path in this build.
+
+### Commit trail
+
+- `7ff2c5d` feat: add Plex direct playback plan and progress
+- `1bbb62d` feat: enable Plex playback in the Ember player
+- `1e16688` docs: record Plex direct playback and progress
+
+The release commit adds this section and the version and README changes.
 
 ## 0.72.0 - 2026-11-21
 
