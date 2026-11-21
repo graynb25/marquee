@@ -620,7 +620,12 @@ pub fn load_detail(
 
     let seasons = load_seasons(conn, title_id)?;
     let external_ids = load_external_ids(conn, title_id)?;
-    let offers = load_offer_details(conn, title_id, &settings.subscribed_providers)?;
+    let offers = load_offer_details(
+        conn,
+        title_id,
+        &settings.region,
+        &settings.subscribed_providers,
+    )?;
     let library = load_library_entry(conn, title_id)?.map(|mut entry| {
         entry.title_id = summary.id.clone();
         entry
@@ -943,6 +948,7 @@ fn load_offer_summaries(
 fn load_offer_details(
     conn: &Connection,
     title_id: i64,
+    region: &str,
     subscribed: &[String],
 ) -> AppResult<Vec<OfferDto>> {
     let mut statement = conn.prepare(
@@ -950,11 +956,11 @@ fn load_offer_details(
                 o.deep_link, o.source, o.confidence, o.observed_at, o.expires_at,
                 p.slug, p.name, p.tmdb_provider_id, p.logo_path, p.display_priority, p.kind
          FROM offers o JOIN providers p ON p.id = o.provider_id
-         WHERE o.title_id = ?1
+         WHERE o.title_id = ?1 AND o.region = ?2
          ORDER BY p.display_priority ASC, o.monetization ASC",
     )?;
     let offers = statement
-        .query_map([title_id], |row| {
+        .query_map(rusqlite::params![title_id, region], |row| {
             let slug: String = row.get(11)?;
             let provider_kind: String = row.get(16)?;
             let price_cents: i64 = row.get(4)?;
@@ -1258,6 +1264,14 @@ mod tests {
             assert!(detail.offers.iter().all(|offer| offer.quality.is_none()));
             assert_eq!(detail.external_ids.len(), 4);
             assert_eq!(detail.recommendations.len(), 2);
+
+            let gb = crate::db::settings::AppSettings {
+                region: "GB".to_string(),
+                ..Default::default()
+            };
+            let gb_detail = load_detail(conn, first, &gb)?.expect("gb detail");
+            assert!(gb_detail.offers.is_empty());
+            assert!(gb_detail.title.availability.is_empty());
             Ok(())
         })
         .expect("detail test");
