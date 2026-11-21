@@ -164,6 +164,19 @@ pub fn justwatch_search_url(region: &str, title: &str) -> AppResult<String> {
     )
 }
 
+pub fn tmdb_watch_url(region: &str, tmdb_kind: &str, tmdb_id: i64) -> AppResult<String> {
+    if tmdb_id <= 0 {
+        return Err(AppError::validation("That title has no TMDB id."));
+    }
+    let media = if tmdb_kind == "movie" { "movie" } else { "tv" };
+    let region = normalize_region(region).to_ascii_uppercase();
+    append_query(
+        &format!("https://www.themoviedb.org/{media}/{tmdb_id}/watch"),
+        "locale",
+        &region,
+    )
+}
+
 fn normalize_region(region: &str) -> String {
     let region = region.trim();
     if region.len() == 2
@@ -196,6 +209,7 @@ pub fn choose_offer_link(
     region: &str,
     provided_link: Option<&str>,
     stored_link: Option<&str>,
+    tmdb_watch_link: Option<&str>,
     requested: Option<OfferLinkKind>,
 ) -> AppResult<ResolvedOfferLink> {
     if let Some(link) = provided_link {
@@ -224,9 +238,15 @@ pub fn choose_offer_link(
             Err(_) => {
                 tracing::warn!(
                     provider = provider.slug,
-                    "stored offer link failed validation; using JustWatch"
+                    "stored offer link failed validation; using a watch page"
                 );
             }
+        }
+    }
+
+    if let Some(link) = tmdb_watch_link {
+        if let Ok(url) = validate_offer_url(link, OfferLinkKind::WatchPage, provider) {
+            return Ok(resolved_from(url, OfferLinkKind::WatchPage, provider));
         }
     }
 
@@ -435,6 +455,7 @@ mod tests {
             "US",
             None,
             None,
+            None,
             Some(OfferLinkKind::Search),
         )
         .expect("netflix search");
@@ -443,8 +464,16 @@ mod tests {
         assert!(netflix.url.starts_with("https://www.netflix.com/search?q="));
         assert!(netflix.url.contains("Fight"));
 
-        let max = choose_offer_link(provider("max"), "Dune: Part Two", "US", None, None, None)
-            .expect("max search");
+        let max = choose_offer_link(
+            provider("max"),
+            "Dune: Part Two",
+            "US",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("max search");
         assert_eq!(max.kind, OfferLinkKind::Search);
         assert!(max.url.starts_with("https://play.max.com/search?q="));
     }
@@ -460,11 +489,44 @@ mod tests {
             "US",
             None,
             Some(stored),
+            None,
             Some(OfferLinkKind::Search),
         )
         .expect("disney fallback");
         assert_eq!(resolved.kind, OfferLinkKind::WatchPage);
         assert_eq!(resolved.display_host, "www.themoviedb.org");
+    }
+
+    #[test]
+    fn tmdb_watch_url_uses_media_kind_and_region() {
+        assert_eq!(
+            tmdb_watch_url("gb", "movie", 550).expect("movie watch url"),
+            "https://www.themoviedb.org/movie/550/watch?locale=GB"
+        );
+        assert_eq!(
+            tmdb_watch_url("us", "tv", 1396).expect("tv watch url"),
+            "https://www.themoviedb.org/tv/1396/watch?locale=US"
+        );
+        assert!(tmdb_watch_url("US", "movie", 0).is_err());
+    }
+
+    #[test]
+    fn disney_uses_the_tmdb_watch_url_when_no_stored_link_exists() {
+        let disney = provider("disney-plus");
+        let watch = tmdb_watch_url("GB", "movie", 550).expect("watch url");
+        let resolved = choose_offer_link(
+            disney,
+            "Fight Club",
+            "GB",
+            None,
+            None,
+            Some(&watch),
+            Some(OfferLinkKind::Search),
+        )
+        .expect("tmdb fallback");
+        assert_eq!(resolved.kind, OfferLinkKind::WatchPage);
+        assert_eq!(resolved.display_host, "www.themoviedb.org");
+        assert!(resolved.url.contains("/movie/550/watch?locale=GB"));
     }
 
     #[test]
@@ -614,6 +676,7 @@ mod tests {
             "US",
             Some("https://www.netflix.com/search?q=Fight+Club"),
             Some("https://www.themoviedb.org/movie/550/watch"),
+            None,
             Some(OfferLinkKind::Search),
         )
         .expect("provided search");
@@ -626,6 +689,7 @@ mod tests {
             "US",
             None,
             Some("https://www.themoviedb.org/movie/550/watch"),
+            None,
             Some(OfferLinkKind::WatchPage),
         )
         .expect("stored watch page");
@@ -642,6 +706,7 @@ mod tests {
             "US",
             None,
             Some("http://www.netflix.com/watch/1"),
+            None,
             Some(OfferLinkKind::WatchPage),
         )
         .expect("justwatch fallback");

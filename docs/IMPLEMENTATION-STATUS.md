@@ -14,7 +14,7 @@ link; no paid service is played or embedded in Marquee.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 48 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 50 passed, 1 ignored live TMDB smoke test
 - Browser preview at 1440 by 900: Home, Search, Detail, My List, History and
   Settings render from the demo catalogue with 0 console errors
 - Browser preview: Home hero says "Continue on Max · 94 min left", the Continue
@@ -186,10 +186,12 @@ Reference screenshots live in `docs/screenshots/`:
 - Provider link registry for Netflix, Prime Video, Disney+, Max, Hulu,
   Paramount+, Apple TV+, Peacock and Crunchyroll. Verified https search URLs are
   used where the pattern is confirmed; Disney+ uses the stored TMDB/JustWatch
-  watch page. `offer_open` validates scheme, userinfo, port, private hosts and
-  the allowlist, then opens the default browser through `tauri-plugin-opener`.
-  The WebView capability denies the opener command directly. Typed errors are
-  `OFFER_URL_REJECTED`, `OFFER_UNAVAILABLE` and `OPENER_ERROR`; no URL is logged.
+  watch page, and a title without a stored link gets its TMDB watch page from
+  its TMDB id and region. `offer_open` validates scheme, userinfo, port, private
+  hosts and the allowlist, then opens the default browser through
+  `tauri-plugin-opener`. The WebView capability denies the opener command
+  directly. Typed errors are `OFFER_URL_REJECTED`, `OFFER_UNAVAILABLE` and
+  `OPENER_ERROR`; no URL is logged.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Typed command envelope: `code`, `message`, `diagnosticsId`, optional

@@ -21,7 +21,8 @@ sessions or dev servers are running.
 - Paid offers hand off to a browser. `offer_open` validates the URL and opens
   it through `tauri-plugin-opener`; the WebView cannot call the opener command
   directly. Nine curated providers have a link registry. Disney+ has no verified
-  search URL and uses the stored TMDB/JustWatch watch page.
+  search URL and uses the stored TMDB/JustWatch watch page, or the title's TMDB
+  watch page when no stored link exists.
 - Detail groups offers into Included, Free, Rent and Buy. Tiles are buttons with
   provider marks and external-link icons. Hero, detail, Continue and Up next
   labels say "Continue on Max · 94 min left", "Search on Netflix", "Open
@@ -29,7 +30,7 @@ sessions or dev servers are running.
 - Demo catalogue remains the fallback in the browser preview, without a key and
   from the Settings switch. Demo offers open JustWatch and carry a Demo tag.
 - Verified: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (48 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
+  `cargo test` (50 passed, 1 ignored live smoke), `pnpm check`, `pnpm build`, and
   a 1440 by 900 browser preview over Home and Detail with 0 console errors.
 - Browser preview checked the availability groups, the external-link buttons,
   the disabled Jellyfin tile and its note, the demo JustWatch links, the

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::availability::{choose_offer_link, provider_link, OfferLinkKind};
+use crate::availability::{choose_offer_link, provider_link, tmdb_watch_url, OfferLinkKind};
 use crate::db::{catalog, settings};
 use crate::domain::OfferOpenResult;
 use crate::error::{AppError, AppResult};
@@ -51,7 +51,7 @@ pub async fn offer_open(
         .map(str::trim)
         .filter(|link| !link.is_empty());
 
-    let (title, stored_link) = match title_id {
+    let (title, stored_link, tmdb_watch) = match title_id {
         Some(title_id) => {
             state
                 .db
@@ -59,11 +59,14 @@ pub async fn offer_open(
                     let title = catalog::title_display_name(conn, title_id)?;
                     let stored =
                         catalog::stored_offer_link(conn, title_id, provider.slug, &region)?;
-                    Ok((title, stored))
+                    let tmdb_watch = catalog::tmdb_ref_for_title(conn, title_id)?
+                        .map(|(kind, id)| tmdb_watch_url(&region, &kind, id))
+                        .transpose()?;
+                    Ok((title, stored, tmdb_watch))
                 })
                 .await?
         }
-        None if provided_link.is_some() => (String::new(), None),
+        None if provided_link.is_some() => (String::new(), None, None),
         None => {
             return Err(AppError::not_found(
                 "That title is not in the local catalogue yet.",
@@ -77,6 +80,7 @@ pub async fn offer_open(
         &settings.region,
         provided_link,
         stored_link.as_deref(),
+        tmdb_watch.as_deref(),
         kind,
     )?;
 

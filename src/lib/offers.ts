@@ -7,6 +7,7 @@ import {
 import { providers as demoProviders } from "./data/demo";
 import type {
   AvailabilityType,
+  MediaKind,
   Provider,
   ProviderId,
   Title,
@@ -14,6 +15,8 @@ import type {
 
 export type OfferLinkKind = "search" | "watch-page";
 export type OfferGroupKey = "included" | "free" | "rent" | "buy";
+
+type TitleSubject = Pick<Title, "title" | "tmdbId" | "kind">;
 
 export interface OfferTarget {
   provider: Provider;
@@ -149,6 +152,19 @@ export function buildJustWatchSearchUrl(title: string, region: string): string {
   return `https://www.justwatch.com/${code}/search?q=${encodeURIComponent(title)}`;
 }
 
+export function buildTmdbWatchUrl(
+  tmdbId: number,
+  kind: MediaKind,
+  region: string,
+): string | null {
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+  const code = /^[a-z]{2}$/i.test(region.trim())
+    ? region.trim().toUpperCase()
+    : "US";
+  const media = kind === "film" ? "movie" : "tv";
+  return `https://www.themoviedb.org/${media}/${tmdbId}/watch?locale=${code}`;
+}
+
 export function hostOf(raw: string): string | null {
   try {
     return normalizeHost(new URL(raw).hostname);
@@ -190,12 +206,12 @@ export function isProviderSearchUrl(providerId: ProviderId, raw: string): boolea
 
 export function resolveProviderTarget(
   providerId: ProviderId,
-  title: string,
+  subject: TitleSubject,
   region: string,
   offerLink?: string | null,
 ): OfferTarget | null {
   const provider = providerForId(providerId);
-  return provider ? handoffTarget(provider, title, region, offerLink) : null;
+  return provider ? handoffTarget(provider, subject, region, offerLink) : null;
 }
 
 export function resolveTitleHandoff(
@@ -205,13 +221,13 @@ export function resolveTitleHandoff(
 ): OfferTarget | null {
   const providerId = bestProviderIdFor(title, subscribed);
   return providerId
-    ? resolveProviderTarget(providerId, title.title, region)
+    ? resolveProviderTarget(providerId, title, region)
     : null;
 }
 
 export function resolveOfferTarget(
   offer: ApiOffer,
-  title: string,
+  subject: TitleSubject,
   region: string,
   demo: boolean,
 ): OfferTarget | null {
@@ -221,12 +237,12 @@ export function resolveOfferTarget(
   if (demo || offer.source === "demo") {
     return watchTarget(
       provider,
-      buildJustWatchSearchUrl(title, region),
+      buildJustWatchSearchUrl(subject.title, region),
       true,
     );
   }
 
-  const search = providerSearchUrl(provider.id, title);
+  const search = providerSearchUrl(provider.id, subject.title);
   if (search) {
     return searchTarget(provider, search);
   }
@@ -235,11 +251,14 @@ export function resolveOfferTarget(
     return watchTarget(provider, offer.deepLink, false);
   }
 
-  return watchTarget(provider, buildJustWatchSearchUrl(title, region), false);
+  return watchTarget(provider, fallbackWatchUrl(subject, region), false);
 }
 
 export function groupWatchOffers(
-  detail: Pick<CatalogueDetail, "title" | "demo" | "offers" | "availability">,
+  detail: Pick<
+    CatalogueDetail,
+    "title" | "tmdbId" | "kind" | "demo" | "offers" | "availability"
+  >,
   region: string,
 ): WatchGroup[] {
   const groups = new Map<OfferGroupKey, WatchTile[]>();
@@ -257,7 +276,7 @@ export function groupWatchOffers(
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const target = resolveOfferTarget(offer, detail.title, region, detail.demo);
+    const target = resolveOfferTarget(offer, detail, region, detail.demo);
     const tile: WatchTile = {
       id: key,
       provider,
@@ -286,7 +305,7 @@ export function groupWatchOffers(
 
       const target = availabilityTarget(
         provider,
-        detail.title,
+        detail,
         region,
         detail.demo,
       );
@@ -341,33 +360,44 @@ export function watchTileLabel(tile: WatchTile, title: string): string {
 
 function handoffTarget(
   provider: Provider,
-  title: string,
+  subject: TitleSubject,
   region: string,
   offerLink?: string | null,
 ): OfferTarget | null {
   if (provider.local) return null;
 
-  const search = providerSearchUrl(provider.id, title);
+  const search = providerSearchUrl(provider.id, subject.title);
   if (search) return searchTarget(provider, search);
 
   if (offerLink && isAllowedOfferUrl(offerLink)) {
     return watchTarget(provider, offerLink, false);
   }
 
-  return watchTarget(provider, buildJustWatchSearchUrl(title, region), false);
+  return watchTarget(provider, fallbackWatchUrl(subject, region), false);
 }
 
 function availabilityTarget(
   provider: Provider,
-  title: string,
+  subject: TitleSubject,
   region: string,
   demo: boolean,
 ): OfferTarget | null {
   if (provider.local) return null;
   if (demo) {
-    return watchTarget(provider, buildJustWatchSearchUrl(title, region), true);
+    return watchTarget(
+      provider,
+      buildJustWatchSearchUrl(subject.title, region),
+      true,
+    );
   }
-  return handoffTarget(provider, title, region);
+  return handoffTarget(provider, subject, region);
+}
+
+function fallbackWatchUrl(subject: TitleSubject, region: string): string {
+  return (
+    buildTmdbWatchUrl(subject.tmdbId, subject.kind, region) ??
+    buildJustWatchSearchUrl(subject.title, region)
+  );
 }
 
 function searchTarget(provider: Provider, url: string): OfferTarget {

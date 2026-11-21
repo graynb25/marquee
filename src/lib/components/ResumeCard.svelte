@@ -36,7 +36,7 @@
   );
   const target = $derived(
     providerId
-      ? resolveProviderTarget(providerId, title.title, app.region)
+      ? resolveProviderTarget(providerId, title, app.region)
       : null,
   );
   const remaining = $derived(Math.max(0, progress.totalMin - progress.positionMin));

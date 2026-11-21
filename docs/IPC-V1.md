@@ -241,7 +241,9 @@ Link order:
 1. A caller-provided URL, validated for its kind.
 2. A verified provider search URL.
 3. The stored TMDB/JustWatch watch page on the offer.
-4. A JustWatch search URL for the current region.
+4. The title's TMDB watch page, built as `/movie/{id}/watch` or
+   `/tv/{id}/watch` with the current region locale.
+5. A JustWatch search URL for the current region.
 
 Validation rejects anything that is not `https`, carries userinfo, uses a
 non-default port, points at localhost or a private IP, or leaves this host

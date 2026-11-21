@@ -143,7 +143,7 @@
     if (!primaryTile) return null;
     return resolveProviderTarget(
       primaryTile.provider.id,
-      detail.title,
+      detail,
       app.region,
       primaryTile.offer?.deepLink,
     );

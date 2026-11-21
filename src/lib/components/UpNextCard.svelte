@@ -20,7 +20,7 @@
   );
   const target = $derived(
     item.providerId
-      ? resolveProviderTarget(item.providerId, item.title.title, app.region)
+      ? resolveProviderTarget(item.providerId, item.title, app.region)
       : null,
   );
   const inList = $derived(app.isInMyList(item.title.id));
