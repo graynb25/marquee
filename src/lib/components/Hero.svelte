@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { backdropUrl, logoUrl } from "../data/tmdb";
+  import RatingBadge from "./RatingBadge.svelte";
   import {
     formatRemaining,
     formatRuntime,
@@ -151,7 +152,7 @@
     </h1>
 
     <div class="meta">
-      <span class="num">TMDB {title.score.toFixed(1)}</span>
+      <RatingBadge score={title.score} size="meta" />
       <span class="sep" aria-hidden="true">·</span>
       <span class="num">{formatYearRange(title.year, title.endYear)}</span>
       <span class="pill">{title.certification}</span>

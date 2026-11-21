@@ -7,6 +7,7 @@
     type CatalogueDetail,
   } from "../api";
   import { backdropUrl, detailPosterUrl, posterUrl, thumbUrl } from "../data/tmdb";
+  import RatingBadge from "./RatingBadge.svelte";
   import {
     formatCount,
     formatEpisodeCode,
@@ -372,7 +373,7 @@
           {#if playable}
             <span class="num">Internet Archive</span>
           {:else}
-            <span class="num">TMDB {detail.score.toFixed(1)}</span>
+            <RatingBadge score={detail.score} size="meta" />
           {/if}
           <span class="sep" aria-hidden="true">·</span>
           <span class="num">{mediaMeta()}</span>
@@ -766,8 +767,11 @@
             <div class="fact"><span>License</span><span>Public Domain Mark 1.0</span></div>
           {:else}
             <div class="fact">
-              <span>TMDB</span>
-              <span class="num">{detail.score.toFixed(1)} · {formatCount(detail.votes)} votes</span>
+              <span>Rating</span>
+              <span class="num rating-fact">
+                <RatingBadge score={detail.score} />
+                <span>{formatCount(detail.votes)} votes</span>
+              </span>
             </div>
           {/if}
           {#if externalLabel}
@@ -1475,6 +1479,14 @@
 
   .fact span:last-child {
     text-align: right;
+  }
+
+  .rating-fact {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
   }
 
   .more-row {

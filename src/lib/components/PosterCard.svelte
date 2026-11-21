@@ -6,6 +6,7 @@
   import type { Title } from "../types";
   import Artwork from "./Artwork.svelte";
   import Icon from "./Icon.svelte";
+  import RatingBadge from "./RatingBadge.svelte";
 
   let {
     title,
@@ -41,7 +42,9 @@
       {:else if isBuiltinPlayableTitle(title.id)}
         <span class="score public-domain">Public domain</span>
       {:else}
-        <span class="score num">TMDB {title.score.toFixed(1)}</span>
+        <span class="rating-slot">
+          <RatingBadge score={title.score} />
+        </span>
       {/if}
       {#if progressPercent !== undefined && progressPercent > 0}
         <span class="bar" aria-hidden="true"><i style:width="{progressPercent}%"></i></span>
@@ -107,6 +110,13 @@
   .art-link:hover .art::after,
   .art-link:focus-visible .art::after {
     opacity: 1;
+  }
+
+  .rating-slot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 1;
   }
 
   .score {
