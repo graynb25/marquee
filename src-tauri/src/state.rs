@@ -1,6 +1,7 @@
 use crate::db::Db;
 use crate::error::AppResult;
 use crate::ext::service::ExtensionService;
+use crate::image_cache::ImageCache;
 use crate::jellyfin::service::JellyfinService;
 use crate::proxy::ProxyManager;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
@@ -12,11 +13,12 @@ pub struct AppState {
     pub jellyfin: JellyfinService,
     pub extensions: ExtensionService,
     pub proxy: ProxyManager,
+    pub images: ImageCache,
     pub version: &'static str,
 }
 
 impl AppState {
-    pub fn new(db: Db, version: &'static str) -> AppResult<Self> {
+    pub fn new(db: Db, images: ImageCache, version: &'static str) -> AppResult<Self> {
         let credential = match read_tmdb_key() {
             Ok(Some(raw)) => match Credential::from_key(&raw) {
                 Ok(credential) => Some(credential),
@@ -46,6 +48,7 @@ impl AppState {
             jellyfin: JellyfinService::new(),
             extensions: ExtensionService::new(db),
             proxy: ProxyManager::new(),
+            images,
             version,
         })
     }

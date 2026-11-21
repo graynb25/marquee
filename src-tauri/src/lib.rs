@@ -6,6 +6,7 @@ mod db;
 mod domain;
 mod error;
 mod ext;
+mod image_cache;
 mod jellyfin;
 mod player;
 mod proxy;
@@ -20,6 +21,7 @@ use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
 use crate::db::Db;
+use crate::image_cache::ImageCache;
 use crate::state::AppState;
 
 fn init_tracing() {
@@ -43,7 +45,8 @@ pub fn run() {
             fs::create_dir_all(&data_dir)?;
             let database_path = data_dir.join("marquee.db");
             let db = Db::open(&database_path)?;
-            let state = AppState::new(db, env!("CARGO_PKG_VERSION"))?;
+            let images = ImageCache::new(data_dir.join("image-cache"), env!("CARGO_PKG_VERSION"))?;
+            let state = AppState::new(db, images, env!("CARGO_PKG_VERSION"))?;
             tracing::info!(
                 schema_version = state.db.schema_version(),
                 demo_mode = state.demo_mode(),
@@ -66,6 +69,8 @@ pub fn run() {
             commands::catalog::title_detail,
             commands::catalog::season_detail,
             commands::catalog::providers_list,
+            commands::images::image_cache_resolve,
+            commands::images::image_cache_stats,
             commands::offer::offer_open,
             commands::player::player_source,
             commands::player::player_source_open,

@@ -12,7 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 axum = "0.8"
@@ -37,6 +37,10 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
+# Image cache: decode JPEG, PNG and WebP, keep alpha and re-encode WebP.
+# Lossless WebP is the only encoder in the image crate, so no native libwebp
+# build is pulled in.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [features]
