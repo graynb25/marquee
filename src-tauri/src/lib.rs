@@ -5,11 +5,13 @@ mod commands;
 mod db;
 mod domain;
 mod error;
+mod ext;
 mod jellyfin;
 mod player;
 mod proxy;
 mod security;
 mod state;
+mod storage_crypto;
 mod tmdb;
 
 use std::fs;
@@ -74,6 +76,10 @@ pub fn run() {
             commands::library::history_list,
             commands::library::history_clear,
             commands::calendar::calendar,
+            commands::extensions::extension_list,
+            commands::extensions::extension_health,
+            commands::extensions::extension_run,
+            commands::extensions::extension_logs,
             commands::media::media_server_add,
             commands::media::media_server_test,
             commands::media::media_server_remove,

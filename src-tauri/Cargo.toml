@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "http2", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "http2", "json", "stream", "blocking"] }
 futures-util = "0.3"
 getrandom = "0.2"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
@@ -27,6 +27,16 @@ keyring = { version = "3", features = ["windows-native"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Extension host: QuickJS runtime, Rust-side HTML selection, in-memory zip
+# reading, SHA-256/HMAC/base64 bridge helpers and Windows DPAPI storage.
+rquickjs = "0.8"
+scraper = "0.20"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [features]
 default = ["custom-protocol"]

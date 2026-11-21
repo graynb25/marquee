@@ -1,5 +1,6 @@
 use crate::db::Db;
 use crate::error::AppResult;
+use crate::ext::service::ExtensionService;
 use crate::jellyfin::service::JellyfinService;
 use crate::proxy::ProxyManager;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
@@ -9,6 +10,7 @@ pub struct AppState {
     pub db: Db,
     pub tmdb: TmdbService,
     pub jellyfin: JellyfinService,
+    pub extensions: ExtensionService,
     pub proxy: ProxyManager,
     pub version: &'static str,
 }
@@ -36,11 +38,13 @@ impl AppState {
             }
         };
 
+        db.with_conn(|conn| crate::ext::builtin::install(conn))?;
         let tmdb = TmdbService::new(db.clone(), version, credential)?;
         Ok(Self {
-            db,
+            db: db.clone(),
             tmdb,
             jellyfin: JellyfinService::new(),
+            extensions: ExtensionService::new(db),
             proxy: ProxyManager::new(),
             version,
         })

@@ -1,0 +1,38 @@
+use serde_json::Value;
+use tauri::State;
+
+use crate::error::AppResult;
+use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionRunResult};
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn extension_list(state: State<'_, AppState>) -> AppResult<Vec<ExtensionInfo>> {
+    state.extensions.list().await
+}
+
+#[tauri::command]
+pub async fn extension_health(
+    extension_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionHealth> {
+    state.extensions.health(extension_id).await
+}
+
+#[tauri::command]
+pub async fn extension_run(
+    extension_id: String,
+    op: String,
+    args: Option<Value>,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionRunResult> {
+    state.extensions.run(extension_id, op, args).await
+}
+
+#[tauri::command]
+pub async fn extension_logs(
+    extension_id: String,
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<ExtensionLogEntry>> {
+    state.extensions.logs(extension_id, limit).await
+}

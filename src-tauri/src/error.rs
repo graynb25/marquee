@@ -37,6 +37,18 @@ pub enum ErrorCode {
     MediaServerAuth,
     MediaServerInvalid,
     MediaServerDenied,
+    #[serde(rename = "EXT_TIMEOUT")]
+    ExtensionTimeout,
+    #[serde(rename = "EXT_OOM")]
+    ExtensionOutOfMemory,
+    #[serde(rename = "EXT_DENIED")]
+    ExtensionDenied,
+    #[serde(rename = "EXT_INVALID")]
+    ExtensionInvalid,
+    #[serde(rename = "EXT_DISABLED")]
+    ExtensionDisabled,
+    #[serde(rename = "EXT_UNTRUSTED")]
+    ExtensionUntrusted,
     Validation,
     Internal,
 }
@@ -68,6 +80,12 @@ impl ErrorCode {
             Self::MediaServerAuth => "MEDIA_SERVER_AUTH",
             Self::MediaServerInvalid => "MEDIA_SERVER_INVALID",
             Self::MediaServerDenied => "MEDIA_SERVER_DENIED",
+            Self::ExtensionTimeout => "EXT_TIMEOUT",
+            Self::ExtensionOutOfMemory => "EXT_OOM",
+            Self::ExtensionDenied => "EXT_DENIED",
+            Self::ExtensionInvalid => "EXT_INVALID",
+            Self::ExtensionDisabled => "EXT_DISABLED",
+            Self::ExtensionUntrusted => "EXT_UNTRUSTED",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -176,6 +194,42 @@ impl AppError {
 
     pub fn media_server_denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::MediaServerDenied, message)
+    }
+
+    pub fn extension_timeout(seconds: u64) -> Self {
+        Self::new(
+            ErrorCode::ExtensionTimeout,
+            format!("The extension did not finish within {seconds} seconds."),
+        )
+    }
+
+    pub fn extension_oom() -> Self {
+        Self::new(
+            ErrorCode::ExtensionOutOfMemory,
+            "The extension exceeded its 64 MB memory limit.",
+        )
+    }
+
+    pub fn extension_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ExtensionDenied, message)
+    }
+
+    pub fn extension_invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ExtensionInvalid, message)
+    }
+
+    pub fn extension_disabled() -> Self {
+        Self::new(
+            ErrorCode::ExtensionDisabled,
+            "This extension is disabled. Enable it before running an operation.",
+        )
+    }
+
+    pub fn extension_untrusted() -> Self {
+        Self::new(
+            ErrorCode::ExtensionUntrusted,
+            "This package has no trusted install path yet. Only the built-in extension can run in this slice.",
+        )
     }
 
     pub fn no_tmdb_key() -> Self {

@@ -30,6 +30,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "local Jellyfin playback positions",
         sql: include_str!("../../migrations/0004_media_playback.sql"),
     },
+    Migration {
+        version: 5,
+        note: "QuickJS extension packages, storage and logs",
+        sql: include_str!("../../migrations/0005_extensions.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -131,6 +136,9 @@ mod tests {
             "media_servers",
             "media_items",
             "media_playback",
+            "extensions",
+            "extension_storage",
+            "extension_logs",
         ] {
             let exists: bool = conn
                 .query_row(
