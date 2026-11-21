@@ -1,54 +1,101 @@
 # Marquee
 
-A warm, local-first cinema shelf for Windows. Films, series and anime across
-the services you already use. Tauri 2, Rust, Svelte 5.
+A cinematic, local-first Windows app for finding, tracking and watching films, series and anime across the services you already use and the library you own. Built with Tauri 2, Rust, Svelte 5 and Tailwind CSS 4.
 
-![Marquee Home at 1440 by 900](docs/screenshots/home-1440x900.png)
+Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Status: foundation build. The shell, Home, detail, library, search, settings
-and command palette run against a demo catalogue. The TMDB client, player,
-extension host and Jellyfin / Plex clients are not wired yet.
+## Screens
+
+| Home and Continue | Browse and filters |
+|---|---|
+| ![Home](docs/screenshots/continue-1440x900.png) | ![Browse](docs/screenshots/browse-filters-1440x900.png) |
+
+| Calendar | Player |
+|---|---|
+| ![Calendar](docs/screenshots/calendar-1440x900.png) | ![Player](docs/screenshots/player-1440x900.png) |
+
+| Jellyfin library | Jellyfin playback |
+|---|---|
+| ![Jellyfin library](docs/screenshots/jellyfin-library-1440x900.png) | ![Jellyfin player](docs/screenshots/jellyfin-player-1440x900.png) |
+
+## What it does
+
+- **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
+- **Know where to watch.** Included, free, rent and buy offers with provider marks and allowlisted official links. No invented prices or quality badges.
+- **Track.** My List, progress, episode marks, history, Continue Watching and a weekly calendar.
+- **Watch what you own.** Jellyfin connection, library browsing, direct MP4/WebM playback through a loopback proxy, resume and progress reporting.
+- **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
+- **Stay local.** SQLite is the source of truth. TMDB and Jellyfin tokens live in Windows Credential Manager. No telemetry.
+
+## Playback boundary
+
+Paid services are never embedded, scraped or resolved. Marquee opens the official service page and keeps the progress in your local library.
+
+Playable in Marquee:
+
+- Jellyfin direct streams that the WebView can play: MP4, M4V and WebM with H.264 or VP9 and AAC or Opus.
+- Public-domain films from the Internet Archive.
+- The built-in browser samples used for player checks.
+
+A Jellyfin file that needs transcoding shows a clear "This file needs transcoding" panel with an **Open in Jellyfin** action. There is no fake Play button.
+
+## Stack
+
+- Tauri 2 and Rust for the shell, SQLite, TMDB, Jellyfin, keyring and the loopback proxy.
+- Svelte 5 with runes, TypeScript, Vite and Tailwind CSS 4 for the interface.
+- SQLite in WAL mode. One database file, checked-in migrations.
+- Bundled Fraunces and Inter. No runtime font fetch.
+- Planned: Plex, AniList and Trakt sync, image cache, QuickJS extension host, libmpv or server-side transcoding for advanced formats.
 
 ## Run
 
 ```bash
 pnpm install
-pnpm dev
-pnpm check
-pnpm build
-```
-
-Desktop shell:
-
-```bash
-cd src-tauri
-cargo check
-```
-
-To launch the Tauri window:
-
-```bash
 pnpm tauri dev
 ```
 
-## What is here
+Browser preview with the demo catalogue:
 
-- Ember Cinema v2 tokens, bundled Fraunces and Inter, one inline icon set.
-- Custom Windows titlebar with drag region and real window controls.
-- Home with the Dune hero, source strip, Resume, Up next, Trending and Top 10.
-- Source filtering with honest SUB and LOCAL states.
-- Breaking Bad series detail with season tabs and manual watched state.
-- Film detail for Dune and a reusable layout for the rest of the catalogue.
-- My List, History, Search, Settings, Help and the Ctrl K command palette.
-- Designed first run, loading, empty and missing-backdrop states.
-- Typed IPC boundary with an `app_info` command. Demo data stays in the frontend.
+```bash
+pnpm dev
+```
+
+Checks:
+
+```bash
+pnpm check
+pnpm build
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+## Configuration
+
+**TMDB.** Open Settings, paste a TMDB v3 API key or v4 read access token, test it and save. The key goes to Windows Credential Manager and never enters the repo.
+
+**Jellyfin.** Open Settings, add the server URL, username and password, grant LAN access when asked, then connect. The access token stays in Windows Credential Manager.
+
+The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue and says so.
+
+## Status
+
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player and Jellyfin browsing plus direct playback.
+
+Still open: live verification against a real TMDB key and a real Jellyfin server, Plex, image caching, libmpv or transcoding, AniList and Trakt, and the QuickJS extension host.
 
 ## Docs
 
-- [Implementation status](docs/IMPLEMENTATION-STATUS.md)
+- [Research](docs/RESEARCH.md): data sources, legal boundary, extension landscape.
+- [Plan](docs/PLAN.md): architecture, schema, IPC, extension API and milestones.
+- [Decisions](docs/DECISIONS.md): baseline choices and defaults.
+- [IPC contract](docs/IPC-V1.md): implemented commands and types.
+- [Implementation status](docs/IMPLEMENTATION-STATUS.md): what works and what is stubbed.
+- [Parking lot](docs/PARKING-LOT.md): current stopping point and next tasks.
+- [Design](docs/design/DESIGN-DIRECTIONS.md): Ember Cinema, critique and v2 mockups.
 
 ## Attribution
 
-This product uses the TMDB API but is not endorsed or certified by TMDB.
-Availability data by JustWatch. Artwork and metadata in this build are demo
-data served from the TMDB image CDN.
+This product uses the TMDB API but is not endorsed or certified by TMDB. Availability data by JustWatch. Jellyfin is a separate project and is not affiliated with Marquee. Night of the Living Dead (1968) is public domain in the United States.
+
+## License
+
+Private project. No license is granted yet.
