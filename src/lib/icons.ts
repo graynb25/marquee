@@ -21,6 +21,7 @@ export type IconName =
   | "arrow-left"
   | "arrow-right"
   | "info"
+  | "alert"
   | "trash"
   | "moon"
   | "globe"

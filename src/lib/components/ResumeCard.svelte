@@ -6,31 +6,37 @@
     formatRemaining,
     positionPercent,
   } from "../format";
-  import type { PlaybackProgress, ResumeSeed, Title } from "../types";
+  import type { PlaybackProgress, ProviderId, Title } from "../types";
   import Artwork from "./Artwork.svelte";
   import ProviderMark from "./ProviderMark.svelte";
 
   let {
-    seed,
     title,
     progress,
+    providerId,
+    season,
+    episode,
   }: {
-    seed: ResumeSeed;
     title: Title;
     progress: PlaybackProgress;
+    providerId?: ProviderId;
+    season?: number;
+    episode?: number;
   } = $props();
 
-  const provider = $derived(providerById(seed.providerId));
+  const provider = $derived(
+    providerId ? providerById(providerId) : undefined,
+  );
   const remaining = $derived(Math.max(0, progress.totalMin - progress.positionMin));
   const percent = $derived(positionPercent(progress.positionMin, progress.totalMin));
   const meta = $derived(
-    seed.season && seed.episode
-      ? `${formatEpisodeCode(seed.season, seed.episode)} · ${progress.positionMin} of ${progress.totalMin} min`
+    season !== undefined && episode !== undefined
+      ? `${formatEpisodeCode(season, episode)} · ${progress.positionMin} of ${progress.totalMin} min`
       : `Film · ${progress.positionMin} of ${progress.totalMin} min`,
   );
 </script>
 
-<a class="resume-card" href={`#/detail/${title.id}`} aria-label={`Resume ${title.title}, ${formatRemaining(remaining)}`}>
+<a class="resume-card" href={`#/detail/${encodeURIComponent(title.id)}`} aria-label={`Resume ${title.title}, ${formatRemaining(remaining)}`}>
   <span class="thumb">
     <Artwork
       src={title.backdropPath ? thumbUrl(title.backdropPath) : ""}
@@ -39,9 +45,11 @@
       accent={title.accent}
       objectPosition="center 38%"
     />
-    <span class="prov" aria-label={`On ${provider.name}`}>
-      <ProviderMark provider={provider} height={13} showLocalName={false} />
-    </span>
+    {#if provider}
+      <span class="prov" aria-label={`On ${provider.name}`}>
+        <ProviderMark provider={provider} height={13} showLocalName={false} />
+      </span>
+    {/if}
     <span class="remain num">{formatRemaining(remaining)}</span>
     <span class="bar" aria-hidden="true"><i style:width="{percent}%"></i></span>
   </span>

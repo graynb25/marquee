@@ -13,7 +13,13 @@
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
 
-  const pool = $derived(catalogue.titles.length > 0 ? catalogue.titles : demoTitles);
+  const pool = $derived(
+    catalogue.titles.length > 0
+      ? catalogue.titles
+      : app.demo
+        ? demoTitles
+        : [],
+  );
   const results = $derived(searchLocal(query, pool));
   const flat = $derived(flattenResults(results));
 
@@ -158,7 +164,7 @@
             <span class="no-icon"><Icon name="search" size={22} /></span>
             <div>
               <h3>No matches for "{query}"</h3>
-              <p>Try a title, genre, year or an action like Settings.</p>
+              <p>Try a title, genre, year or an action like Settings. Full search also covers TMDB.</p>
             </div>
           </div>
         {:else}
@@ -232,7 +238,11 @@
         <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
         <span><kbd>Enter</kbd> open</span>
         <span><kbd>Esc</kbd> close</span>
-        <span class="hint-end">Local demo search. No remote calls.</span>
+        <span class="hint-end">
+          {app.demo
+            ? "Local demo search. No remote calls."
+            : "Searches titles loaded on Home. Full search covers TMDB."}
+        </span>
       </p>
     </div>
   </div>

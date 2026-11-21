@@ -1,20 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import type { CatalogueTitle } from "../api";
   import { catalogue } from "../data/catalogue.svelte";
-  import {
-    episodeKey,
-    providerById,
-    resumeSeeds,
-    titleById,
-    topTenIds,
-    trendingIds,
-    upNextSeeds,
-  } from "../data/demo";
+  import { providerById, titleById } from "../data/demo";
   import { positionPercent } from "../format";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
-  import type { PlaybackProgress, ResumeSeed, Title } from "../types";
+  import { home } from "../state/home.svelte";
+  import type { Title } from "../types";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import FirstRun from "./FirstRun.svelte";
   import Hero from "./Hero.svelte";
   import InlineEmpty from "./InlineEmpty.svelte";
@@ -27,36 +22,47 @@
   import UpNextCard from "./UpNextCard.svelte";
 
   onMount(() => {
-    catalogue.load();
+    void home.load();
   });
 
-  interface ResumeEntry {
-    seed: ResumeSeed;
-    title: Title;
-    progress: PlaybackProgress;
-  }
-
-  const ready = $derived(catalogue.status === "ready");
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
-  const availableTitles = $derived(
-    catalogue.titles.filter((title) => app.matchesSource(title, app.activeSource)),
+  const ready = $derived(home.status === "ready");
+  const hasSections = $derived(catalogue.sections.length > 0);
+  const showSkeleton = $derived(!ready && !hasSections);
+
+  const trendingSection = $derived(
+    catalogue.sections.find((section) => section.id === "trending-today") ??
+      catalogue.sections.find((section) => section.title.toLowerCase().includes("trending")) ??
+      catalogue.sections[0],
+  );
+  const topSection = $derived(
+    catalogue.sections.find((section) => section.id === "top-rated-week") ??
+      catalogue.sections.find((section) => section.kind === "top10") ??
+      catalogue.sections[1],
+  );
+
+  const trendingTitles = $derived(
+    (trendingSection?.items ?? []).filter((title) =>
+      app.matchesSource(title, app.activeSource),
+    ),
+  );
+  const topTitles = $derived(
+    (topSection?.items ?? [])
+      .filter((title) => app.matchesSource(title, app.activeSource))
+      .slice(0, 10),
   );
 
   const heroTitle = $derived.by(() => {
-    const pool =
-      catalogue.titles.length > 0
-        ? availableTitles
-        : // Paint the spotlight immediately while the demo catalogue settles.
-          [];
-    if (app.activeSource === "all") {
-      return titleById("dune-part-two") ?? pool[0];
+    if (app.activeSource === "all" && catalogue.demo) {
+      return titleById("dune-part-two") ?? trendingTitles[0];
     }
-    if (pool.length === 0) return undefined;
-    return [...pool].sort((a, b) => {
-      const artScore = Number(Boolean(b.backdropPath)) - Number(Boolean(a.backdropPath));
-      return artScore !== 0 ? artScore : b.score - a.score;
+    if (trendingTitles.length === 0) return undefined;
+    return [...trendingTitles].sort((left, right) => {
+      const artScore =
+        Number(Boolean(right.backdropPath)) - Number(Boolean(left.backdropPath));
+      return artScore !== 0 ? artScore : right.score - left.score;
     })[0];
   });
 
@@ -64,50 +70,18 @@
     heroTitle ? app.getProgress(heroTitle.id) : undefined,
   );
 
-  const resumeItems = $derived.by(() => {
-    const items: ResumeEntry[] = [];
-    for (const seed of resumeSeeds) {
-      if (app.activeSource !== "all" && seed.providerId !== app.activeSource) {
-        continue;
-      }
-      const title = titleById(seed.titleId);
-      const progress = app.getProgress(seed.titleId);
-      if (!title || !progress) continue;
-      if (progress.positionMin <= 0 || progress.positionMin >= progress.totalMin) {
-        continue;
-      }
-      items.push({ seed, title, progress });
-    }
-    return items;
-  });
+  const resumeItems = $derived(
+    home.resume.filter(
+      (entry) =>
+        app.activeSource === "all" || entry.providerId === app.activeSource,
+    ),
+  );
 
   const upNext = $derived(
-    upNextSeeds
-      .filter((item) => app.isInMyList(item.titleId))
-      .filter(
-        (item) =>
-          app.activeSource === "all" || item.providerId === app.activeSource,
-      )
-      .map((item) => ({
-        item,
-        watched: app.watchedEpisodes.includes(
-          episodeKey(item.titleId, item.season, item.number),
-        ),
-      })),
-  );
-
-  const trendingTitles = $derived(
-    trendingIds.flatMap((id) => {
-      const title = titleById(id);
-      return title && app.matchesSource(title, app.activeSource) ? [title] : [];
-    }),
-  );
-
-  const topTitles = $derived(
-    topTenIds.flatMap((id) => {
-      const title = titleById(id);
-      return title && app.matchesSource(title, app.activeSource) ? [title] : [];
-    }),
+    home.upNext.filter(
+      (item) =>
+        app.activeSource === "all" || item.providerId === app.activeSource,
+    ),
   );
 
   function progressPercentFor(title: Title): number | undefined {
@@ -118,6 +92,14 @@
       progress.positionMin < progress.totalMin
     ) {
       return positionPercent(progress.positionMin, progress.totalMin);
+    }
+    const summary = (title as CatalogueTitle).progress;
+    if (
+      summary &&
+      summary.positionSec > 0 &&
+      summary.positionSec < summary.durationSec
+    ) {
+      return summary.percent;
     }
     if (title.episodeCount && title.episodeCount > 0) {
       const watched = app.watchedCount(title.id);
@@ -141,6 +123,10 @@
       block: "start",
     });
   }
+
+  function retry(): void {
+    void home.load();
+  }
 </script>
 
 {#if !app.hasSources}
@@ -152,32 +138,59 @@
 
   <ServiceStrip />
 
-  {#if !ready}
-    <p class="sr-only" role="status">Loading the demo catalogue</p>
+  {#if catalogue.status === "error"}
+    <div class="notice-wrap">
+      <DataNotice
+        title={catalogue.offline ? "You are offline" : "The catalogue could not refresh"}
+        body={`${catalogue.error}${hasSections ? " Showing the last catalogue that loaded." : ""}`}
+        actionLabel="Try again"
+        onAction={retry}
+        secondaryLabel={app.liveData ? "Use demo catalogue" : undefined}
+        onSecondary={app.liveData ? () => app.useDemoCatalogue() : undefined}
+      />
+    </div>
+  {:else if catalogue.stale}
+    <div class="status-row">
+      <span class="status-badge">Stale cache</span>
+      <span>Some sections came from the local cache.</span>
+      <button class="status-retry" onclick={retry}>Refresh</button>
+    </div>
+  {/if}
+
+  {#if showSkeleton}
+    <p class="sr-only" role="status">Loading the catalogue</p>
+  {:else if !ready && hasSections}
+    <p class="sr-only" role="status">Refreshing the catalogue</p>
   {/if}
 
   <Rail title="Resume" subtitle="Pick up where you left off" seeAllPath="/history">
-    {#if !ready}
+    {#if showSkeleton}
       <SkeletonRail variant="wide" count={4} />
     {:else if resumeItems.length === 0}
       <InlineEmpty
         icon="play"
         title="Nothing in progress"
         body={sourceName
-          ? `Nothing in progress on ${sourceName}. Clear the filter to see the rest of the demo catalogue.`
-          : "Pick a title from Trending and your resume row will fill in."}
+          ? `Nothing in progress on ${sourceName}. Clear the filter to see the rest of the catalogue.`
+          : "Pick a title and save progress to fill this row."}
         actionLabel={sourceName ? "Clear filter" : "Browse Trending"}
         onAction={sourceName ? clearFilter : scrollToTrending}
       />
     {:else}
-      {#each resumeItems as entry (entry.seed.titleId)}
-        <ResumeCard seed={entry.seed} title={entry.title} progress={entry.progress} />
+      {#each resumeItems as entry (entry.title.id)}
+        <ResumeCard
+          title={entry.title}
+          progress={entry.progress}
+          providerId={entry.providerId}
+          season={entry.season}
+          episode={entry.episode}
+        />
       {/each}
     {/if}
   </Rail>
 
   <Rail title="Up next" subtitle="New episodes from My List" seeAllPath="/my-list">
-    {#if !ready}
+    {#if showSkeleton}
       <SkeletonRail variant="wide" count={4} />
     {:else if upNext.length === 0}
       <InlineEmpty
@@ -190,23 +203,23 @@
         onAction={sourceName ? clearFilter : () => router.navigate("/my-list")}
       />
     {:else}
-      {#each upNext as entry (entry.item.id)}
-        <UpNextCard item={entry.item} watched={entry.watched} />
+      {#each upNext as entry (entry.id)}
+        <UpNextCard item={entry} />
       {/each}
     {/if}
   </Rail>
 
   <div id="trending-anchor">
     <Rail title="Trending" subtitle="TMDB trending today" seeAllPath="/movies">
-      {#if !ready}
+      {#if showSkeleton}
         <SkeletonRail variant="poster" count={7} />
       {:else if trendingTitles.length === 0}
         <InlineEmpty
           icon="film"
           title={sourceName ? `Nothing trending on ${sourceName}` : "Nothing trending yet"}
           body={sourceName
-            ? "The demo catalogue has no films or series for this source."
-            : "The demo catalogue is empty."}
+            ? "The catalogue has no films or series for this source."
+            : "The catalogue is empty."}
           actionLabel={sourceName ? "Clear filter" : undefined}
           onAction={sourceName ? clearFilter : undefined}
         />
@@ -219,7 +232,7 @@
   </div>
 
   <Rail title="Top 10" subtitle="TMDB top rated this week">
-    {#if !ready}
+    {#if showSkeleton}
       <SkeletonRail variant="poster" count={5} />
     {:else if topTitles.length === 0}
       <InlineEmpty
@@ -227,7 +240,7 @@
         title={sourceName ? `No top rated titles on ${sourceName}` : "No titles ranked yet"}
         body={sourceName
           ? "Clear the filter to see the full top ten."
-          : "The demo catalogue is empty."}
+          : "The catalogue is empty."}
         actionLabel={sourceName ? "Clear filter" : undefined}
         onAction={sourceName ? clearFilter : undefined}
       />
@@ -240,3 +253,41 @@
 {/if}
 
 <AttributionFooter />
+
+<style>
+  .notice-wrap {
+    padding: 20px 24px 0;
+  }
+
+  .status-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin: 20px 24px 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .status-badge {
+    padding: 2px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+
+  .status-retry {
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .status-retry:hover {
+    color: var(--ink);
+  }
+</style>

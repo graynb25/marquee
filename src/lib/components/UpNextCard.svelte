@@ -1,77 +1,78 @@
 <script lang="ts">
-  import { providerById, titleById } from "../data/demo";
+  import { providerById } from "../data/demo";
   import { thumbUrl } from "../data/tmdb";
   import { formatEpisodeCode } from "../format";
   import { app } from "../state/app.svelte";
-  import type { UpNextSeed } from "../types";
+  import type { UpNextView } from "../state/home.svelte";
   import Artwork from "./Artwork.svelte";
   import Icon from "./Icon.svelte";
 
   let {
     item,
-    watched,
   }: {
-    item: UpNextSeed;
-    watched: boolean;
+    item: UpNextView;
   } = $props();
 
-  const title = $derived(titleById(item.titleId));
-  const provider = $derived(providerById(item.providerId));
-  const inList = $derived(app.isInMyList(item.titleId));
+  const provider = $derived(
+    item.providerId ? providerById(item.providerId) : undefined,
+  );
+  const inList = $derived(app.isInMyList(item.title.id));
   const meta = $derived(
-    title
-      ? `${title.title} · ${provider.name} · aired ${item.airDate}`
-      : `aired ${item.airDate}`,
+    [
+      item.title.title,
+      provider?.name,
+      item.airDate ? `aired ${item.airDate}` : undefined,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(" · "),
   );
 </script>
 
-{#if title}
-  <article class="up-card" class:watched>
-    <a class="card-link" href={`#/detail/${title.id}`}>
-      <span class="thumb">
-        <Artwork
-          src={thumbUrl(item.stillPath)}
-          alt=""
-          title={item.episodeTitle}
-          accent={title.accent}
-          objectPosition="center 40%"
-        />
-        <span class="ep num">{formatEpisodeCode(item.season, item.number)}</span>
-        {#if item.flag === "next"}
-          <span class="flag next">NEXT</span>
-        {:else if item.flag === "new"}
-          <span class="flag new">NEW</span>
-        {/if}
-      </span>
-      <span class="copy">
-        <span class="name">{item.episodeTitle}</span>
-        <span class="meta">{meta}</span>
-      </span>
-    </a>
-    <div class="track-row">
-      <span class="track" class:is-watched={watched}>
-        {#if watched}
-          <Icon name="check" size={13} />
-          <span>Watched · in History</span>
-        {:else}
-          <span class="dot" aria-hidden="true"></span>
-          <span>Unwatched</span>
-        {/if}
-      </span>
-      <button
-        class="list-pill"
-        aria-pressed={inList}
-        aria-label={inList ? `Remove ${title.title} from My List` : `Add ${title.title} to My List`}
-        onclick={() => {
-          app.toggleMyList(title);
-        }}
-      >
-        <Icon name="bookmark" size={12} />
-        <span>{inList ? "In My List" : "My List"}</span>
-      </button>
-    </div>
-  </article>
-{/if}
+<article class="up-card" class:watched={item.watched}>
+  <a class="card-link" href={`#/detail/${encodeURIComponent(item.title.id)}`}>
+    <span class="thumb">
+      <Artwork
+        src={item.stillPath ? thumbUrl(item.stillPath) : ""}
+        alt=""
+        title={item.episodeTitle}
+        accent={item.title.accent}
+        objectPosition="center 40%"
+      />
+      <span class="ep num">{formatEpisodeCode(item.season, item.number)}</span>
+      {#if item.flag === "next"}
+        <span class="flag next">NEXT</span>
+      {:else if item.flag === "new"}
+        <span class="flag new">NEW</span>
+      {/if}
+    </span>
+    <span class="copy">
+      <span class="name">{item.episodeTitle}</span>
+      <span class="meta">{meta}</span>
+    </span>
+  </a>
+  <div class="track-row">
+    <span class="track" class:is-watched={item.watched}>
+      {#if item.watched}
+        <Icon name="check" size={13} />
+        <span>Watched · in History</span>
+      {:else}
+        <span class="dot" aria-hidden="true"></span>
+        <span>Unwatched</span>
+      {/if}
+    </span>
+    <button
+      class="list-pill"
+      aria-pressed={inList}
+      aria-label={inList ? `Remove ${item.title.title} from My List` : `Add ${item.title.title} to My List`}
+      onclick={() => {
+        void app.toggleMyList(item.title);
+      }}
+    >
+      <Icon name="bookmark" size={12} />
+      <span>{inList ? "In My List" : "My List"}</span>
+    </button>
+  </div>
+</article>
 
 <style>
   .up-card {

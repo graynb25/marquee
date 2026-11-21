@@ -5,6 +5,7 @@
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
+  import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import PageEmpty from "./PageEmpty.svelte";
   import PosterCard from "./PosterCard.svelte";
@@ -17,7 +18,7 @@
   } = $props();
 
   onMount(() => {
-    catalogue.load();
+    void catalogue.load();
   });
 
   const config = $derived.by(() => {
@@ -52,7 +53,10 @@
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
-  const ready = $derived(catalogue.status === "ready");
+  const ready = $derived(
+    catalogue.status === "ready" || catalogue.titles.length > 0,
+  );
+  const failed = $derived(catalogue.status === "error");
   const items = $derived(
     catalogue.titles
       .filter((title) => title.kind === scope)
@@ -79,10 +83,25 @@
 
   <div class="scaffold-note">
     <Icon name="info" size={17} />
-    <p>Catalogue browsing is scaffolded. Paging, sorting and full TMDB discovery come next.</p>
+    <p>
+      {catalogue.demo
+        ? "Catalogue browsing is scaffolded. Paging, sorting and full TMDB discovery come next."
+        : "Browsing covers the titles loaded on Home. Paging, sorting and full TMDB discovery come next."}
+    </p>
   </div>
 
-  {#if !ready}
+  {#if failed}
+    <div class="notice-wrap">
+      <DataNotice
+        title={catalogue.offline ? "You are offline" : "The catalogue could not load"}
+        body={catalogue.error}
+        actionLabel="Try again"
+        onAction={() => void catalogue.load(true)}
+      />
+    </div>
+  {/if}
+
+  {#if !ready && !failed}
     <p class="sr-only" role="status">Loading the demo catalogue</p>
     <div class="skeleton-wrap"><SkeletonRail variant="poster" count={7} /></div>
   {:else if items.length === 0}
@@ -90,8 +109,10 @@
       icon={scope === "film" ? "film" : scope === "series" ? "tv" : "sparkles"}
       title={sourceName ? `No ${config.noun} on ${sourceName}` : `No ${config.noun} yet`}
       body={sourceName
-        ? "This demo shelf has nothing for that source. Clear the filter to see the whole catalogue."
-        : "The demo catalogue has no titles in this section."}
+        ? "This shelf has nothing for that source. Clear the filter to see the whole catalogue."
+        : catalogue.demo
+          ? "The demo catalogue has no titles in this section."
+          : "The loaded catalogue has no titles in this section yet."}
       primaryLabel={sourceName ? "Clear filter" : "Go Home"}
       onPrimary={() => {
         if (sourceName) app.setSourceFilter("all");
@@ -180,6 +201,10 @@
 
   .skeleton-wrap {
     margin-top: 24px;
+  }
+
+  .notice-wrap {
+    margin-top: 16px;
   }
 
   @media (max-width: 1180px) {

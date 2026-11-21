@@ -90,6 +90,9 @@
   {:else if name === "info"}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 11v5M12 8h.01" />
+  {:else if name === "alert"}
+    <path d="M12 3 2.8 20h18.4L12 3Z" />
+    <path d="M12 9v5M12 17h.01" />
   {:else if name === "trash"}
     <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />
     <path d="M10 11v6M14 11v6" />

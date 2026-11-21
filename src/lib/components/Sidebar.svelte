@@ -31,25 +31,53 @@
         ),
   );
 
-  const nextTitle = $derived(nextItem ? titleById(nextItem.titleId) : undefined);
-  const unwatchedInList = $derived(
-    upNextSeeds.filter(
-      (item) =>
-        app.isInMyList(item.titleId) &&
-        !app.watchedEpisodes.includes(
-          episodeKey(item.titleId, item.season, item.number),
-        ),
-    ).length,
+  const nextTitle = $derived(
+    app.demo
+      ? nextItem
+        ? titleById(nextItem.titleId)
+        : undefined
+      : app.libraryEntries.find(
+          (entry) => entry.title && entry.progress && entry.title.kind !== "film",
+        )?.title,
   );
+  const liveProgress = $derived(
+    app.demo
+      ? undefined
+      : app.libraryEntries.find(
+          (entry) => entry.title && entry.progress && entry.title.kind !== "film",
+        )?.progress,
+  );
+  const unwatchedInList = $derived(
+    app.demo
+      ? upNextSeeds.filter(
+          (item) =>
+            app.isInMyList(item.titleId) &&
+            !app.watchedEpisodes.includes(
+              episodeKey(item.titleId, item.season, item.number),
+            ),
+        ).length
+      : app.libraryEntries.filter(
+          (entry) => entry.title && entry.title.kind === "series",
+        ).length,
+  );
+
+  function detailKind(): "film" | "series" | "anime" | undefined {
+    if (route.name !== "detail") return undefined;
+    const title = titleById(route.id);
+    if (title) return title.kind;
+    if (route.id.includes(":tv:")) return "series";
+    if (route.id.includes(":movie:")) return "film";
+    return undefined;
+  }
 
   function navActive(name: RouteName): boolean {
     if (route.name === name) return true;
     if (route.name !== "detail") return false;
-    const title = titleById(route.id);
-    if (!title) return false;
-    if (name === "movies") return title.kind === "film";
-    if (name === "shows") return title.kind === "series";
-    if (name === "anime") return title.kind === "anime";
+    const kind = detailKind();
+    if (!kind) return false;
+    if (name === "movies") return kind === "film";
+    if (name === "shows") return kind === "series";
+    if (name === "anime") return kind === "anime";
     return false;
   }
 
@@ -200,10 +228,14 @@
         <Icon name="close" size={14} />
       </button>
       <h2 id="side-promo-title">Up next</h2>
-      {#if nextItem && nextTitle}
+      {#if nextTitle}
         <p>
           <span class="promo-title">{nextTitle.title}</span>
-          <span class="num">S{nextItem.season} E{nextItem.number}</span>
+          {#if app.demo && nextItem}
+            <span class="num">S{nextItem.season} E{nextItem.number}</span>
+          {:else if liveProgress && liveProgress.season !== null && liveProgress.episode !== null}
+            <span class="num">S{liveProgress.season} E{liveProgress.episode}</span>
+          {/if}
           {#if unwatchedInList > 0}
             <span>· {unwatchedInList} unwatched {pluralize(unwatchedInList, "episode", "episodes")} in My List.</span>
           {:else}
