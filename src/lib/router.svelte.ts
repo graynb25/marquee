@@ -8,6 +8,8 @@ export type Route =
   | { name: "calendar" }
   | { name: "jellyfin" }
   | { name: "jellyfin-item"; serverId: string; itemId: string }
+  | { name: "plex" }
+  | { name: "plex-item"; serverId: string; itemId: string }
   | { name: "extensions" }
   | { name: "settings" }
   | { name: "help" }
@@ -62,6 +64,16 @@ function parseRoute(hash: string): Route {
       if (!serverId || !itemId) return { name: "jellyfin" };
       return {
         name: "jellyfin-item",
+        serverId: decode(serverId),
+        itemId: decode(itemId),
+      };
+    }
+    case "plex": {
+      const serverId = segments[1];
+      const itemId = segments[2];
+      if (!serverId || !itemId) return { name: "plex" };
+      return {
+        name: "plex-item",
         serverId: decode(serverId),
         itemId: decode(itemId),
       };

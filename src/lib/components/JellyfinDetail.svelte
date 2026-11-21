@@ -43,7 +43,9 @@
     episodes.filter((episode) => episode.season === selectedSeason),
   );
   const server = $derived(
-    app.mediaServers.find((entry) => entry.id === serverId) ?? app.jellyfinServer,
+    app.mediaServers.find(
+      (entry) => entry.kind === "jellyfin" && entry.id === serverId,
+    ) ?? app.jellyfinServer,
   );
   const bannerUrl = $derived(item?.backdropUrl ?? "");
   const posterUrl = $derived(item?.posterUrl ?? "");

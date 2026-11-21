@@ -12,6 +12,8 @@
   import MyListPage from "./MyListPage.svelte";
   import NotFound from "./NotFound.svelte";
   import Player from "./Player.svelte";
+  import PlexDetail from "./PlexDetail.svelte";
+  import PlexPage from "./PlexPage.svelte";
   import SearchPage from "./SearchPage.svelte";
   import SettingsPage from "./SettingsPage.svelte";
 
@@ -30,6 +32,10 @@
   <JellyfinPage />
 {:else if route.name === "jellyfin-item"}
   <JellyfinDetail serverId={route.serverId} itemId={route.itemId} />
+{:else if route.name === "plex"}
+  <PlexPage />
+{:else if route.name === "plex-item"}
+  <PlexDetail serverId={route.serverId} itemId={route.itemId} />
 {:else if route.name === "extensions"}
   <ExtensionsPage />
 {:else if route.name === "my-list"}

@@ -568,7 +568,7 @@ export interface TmdbTestResult {
   checkedAt: number;
 }
 
-export type MediaServerKind = "jellyfin";
+export type MediaServerKind = "jellyfin" | "plex";
 
 export interface MediaServerSummary {
   id: string;
@@ -578,6 +578,8 @@ export interface MediaServerSummary {
   userId: string;
   userName: string | null;
   version: string | null;
+  movieLibraries: number | null;
+  showLibraries: number | null;
   createdAt: number;
   lastSeenAt: number | null;
   tokenPresent: boolean;
@@ -585,8 +587,10 @@ export interface MediaServerSummary {
 
 export interface MediaServerAddInput {
   baseUrl: string;
-  username: string;
-  password: string;
+  kind?: MediaServerKind;
+  username?: string;
+  password?: string;
+  token?: string;
   name?: string | null;
   allowPrivateNetwork?: boolean;
 }
@@ -601,10 +605,13 @@ export interface MediaServerBrowseInput {
 
 export interface MediaServerHealth {
   serverId: string;
+  kind: MediaServerKind;
   ok: boolean;
   serverName: string;
   version: string;
   userName: string;
+  movieLibraries: number | null;
+  showLibraries: number | null;
   checkedAt: number;
   message: string;
 }
@@ -633,6 +640,7 @@ export interface MediaItem {
   season: number | null;
   episode: number | null;
   playedPercent: number | null;
+  libraryType?: "movie" | "show" | string | null;
   lastSyncedAt: number;
 }
 
@@ -650,6 +658,7 @@ export interface MediaItemPage {
 }
 
 export type DemoJellyfinState = "connected" | "empty" | "setup";
+export type DemoPlexState = "connected" | "empty" | "setup";
 
 export type ExtensionTrust = "builtin" | "verified" | "community" | "local";
 export type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
@@ -827,6 +836,7 @@ export interface CatalogueCalendarEntry extends Omit<ApiCalendarEntry, "title"> 
 
 const DEMO_NOW = Math.floor(Date.now() / 1000);
 const DEMO_JELLYFIN_SERVER_ID = "demo-jellyfin";
+const DEMO_PLEX_SERVER_ID = "demo-plex";
 const PREVIEW_EXTENSION_ID = "app.marquee.public-domain";
 
 const PREVIEW_EXTENSION_ITEMS: ExtensionCatalogItem[] = [
@@ -1153,6 +1163,7 @@ function previewExtensionError(message: string): ApiCallError {
 
 let demoCatalogueOverride = false;
 let demoJellyfinState: DemoJellyfinState = "connected";
+let demoPlexState: DemoPlexState = "connected";
 
 export function setDemoJellyfinState(value: DemoJellyfinState): void {
   demoJellyfinState = value;
@@ -1160,6 +1171,14 @@ export function setDemoJellyfinState(value: DemoJellyfinState): void {
 
 export function getDemoJellyfinState(): DemoJellyfinState {
   return demoJellyfinState;
+}
+
+export function setDemoPlexState(value: DemoPlexState): void {
+  demoPlexState = value;
+}
+
+export function getDemoPlexState(): DemoPlexState {
+  return demoPlexState;
 }
 
 export function setDemoCatalogueOverride(value: boolean): void {
@@ -1466,7 +1485,12 @@ export async function mediaServerTest(serverId: string): Promise<MediaServerHeal
 
 export async function mediaServerRemove(serverId: string): Promise<void> {
   if (!isTauri()) {
-    demoJellyfinState = "setup";
+    const server = demoMediaServerList().find((entry) => entry.id === serverId);
+    if (server?.kind === "plex") {
+      demoPlexState = "setup";
+    } else if (server?.kind === "jellyfin") {
+      demoJellyfinState = "setup";
+    }
     return;
   }
   await call<void>("media_server_remove", { serverId });
@@ -1787,9 +1811,9 @@ function demoBootstrap(): Bootstrap {
 }
 
 export function demoMediaServerList(): MediaServerSummary[] {
-  if (demoJellyfinState === "setup") return [];
-  return [
-    {
+  const servers: MediaServerSummary[] = [];
+  if (demoJellyfinState !== "setup") {
+    servers.push({
       id: DEMO_JELLYFIN_SERVER_ID,
       kind: "jellyfin",
       name: "Living Room Jellyfin",
@@ -1797,22 +1821,55 @@ export function demoMediaServerList(): MediaServerSummary[] {
       userId: "demo-user",
       userName: "alex",
       version: "10.10.7",
+      movieLibraries: 1,
+      showLibraries: 1,
       createdAt: DEMO_NOW - 86_400,
       lastSeenAt: DEMO_NOW - 120,
       tokenPresent: true,
-    },
-  ];
+    });
+  }
+  if (demoPlexState !== "setup") {
+    servers.push({
+      id: DEMO_PLEX_SERVER_ID,
+      kind: "plex",
+      name: "Living Room Plex",
+      baseUrl: "http://192.168.1.30:32400",
+      userId: "demo-plex-machine",
+      userName: null,
+      version: "1.41.4",
+      movieLibraries: 1,
+      showLibraries: 1,
+      createdAt: DEMO_NOW - 172_800,
+      lastSeenAt: DEMO_NOW - 240,
+      tokenPresent: true,
+    });
+  }
+  return servers;
 }
 
 function demoMediaServerAdd(input: MediaServerAddInput): MediaServerSummary {
+  const kind: MediaServerKind = input.kind ?? "jellyfin";
   if (input.baseUrl.trim().length === 0) {
     throw new ApiCallError({
       code: "MEDIA_SERVER_INVALID",
-      message: "Enter the Jellyfin server address.",
+      message: `Enter the ${kind === "plex" ? "Plex" : "Jellyfin"} server address.`,
       diagnosticsId: "browser-preview",
     });
   }
-  if (input.username.trim().length === 0 || input.password.length === 0) {
+  if (kind === "plex") {
+    if (!input.token || input.token.trim().length === 0) {
+      throw new ApiCallError({
+        code: "MEDIA_SERVER_INVALID",
+        message: "Enter the Plex token.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    demoPlexState = "connected";
+    const server = demoMediaServerList().find((item) => item.kind === "plex");
+    if (!server) throw new Error("The demo Plex server is unavailable.");
+    return { ...server, name: input.name?.trim() || server.name };
+  }
+  if ((input.username ?? "").trim().length === 0 || (input.password ?? "").length === 0) {
     throw new ApiCallError({
       code: "MEDIA_SERVER_INVALID",
       message: "Enter the Jellyfin username and password.",
@@ -1820,7 +1877,7 @@ function demoMediaServerAdd(input: MediaServerAddInput): MediaServerSummary {
     });
   }
   demoJellyfinState = "connected";
-  const server = demoMediaServerList()[0];
+  const server = demoMediaServerList().find((item) => item.kind === "jellyfin");
   if (!server) throw new Error("The demo server is unavailable.");
   return { ...server, name: input.name?.trim() || server.name };
 }
@@ -1830,18 +1887,21 @@ function demoMediaServerHealth(serverId: string): MediaServerHealth {
   if (!server) {
     throw new ApiCallError({
       code: "MEDIA_SERVER_AUTH",
-      message: "No Jellyfin access token is stored. Connect the server again.",
+      message: "No media server token is stored. Connect the server again.",
       diagnosticsId: "browser-preview",
     });
   }
   return {
     serverId,
+    kind: server.kind,
     ok: true,
     serverName: server.name,
     version: server.version ?? "",
     userName: server.userName ?? "",
+    movieLibraries: server.movieLibraries,
+    showLibraries: server.showLibraries,
     checkedAt: DEMO_NOW,
-    message: "Preview only. No Jellyfin server was contacted.",
+    message: `Preview only. No ${server.kind === "plex" ? "Plex" : "Jellyfin"} server was contacted.`,
   };
 }
 
@@ -1987,6 +2047,19 @@ function demoSeriesEpisodeItems(series: Title): MediaItem[] {
 }
 
 function demoMediaServerBrowse(input: MediaServerBrowseInput): MediaItemPage {
+  const server = demoMediaServerList().find((entry) => entry.id === input.serverId);
+  if (!server) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_AUTH",
+      message: "No preview server matches that connection. Connect the server again.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  if (server.kind === "plex") return demoPlexBrowse(input, server);
+  return demoJellyfinBrowse(input);
+}
+
+function demoJellyfinBrowse(input: MediaServerBrowseInput): MediaItemPage {
   const parentId = input.parentId ?? null;
   let parent: MediaItem | null = null;
   let items: MediaItem[] = [];
@@ -2037,6 +2110,208 @@ function demoMediaServerBrowse(input: MediaServerBrowseInput): MediaItemPage {
     hasNext: start + perPage < items.length,
     total: items.length,
     source: "Jellyfin",
+    stale: false,
+    fetchedAt: DEMO_NOW,
+  };
+}
+
+const DEMO_PLEX_MOVIES = "1";
+const DEMO_PLEX_SHOWS = "2";
+
+function demoPlexView(key: string, title: string, libraryType: "movie" | "show"): MediaItem {
+  return {
+    id: `plex:${DEMO_PLEX_SERVER_ID}:${key}`,
+    serverId: DEMO_PLEX_SERVER_ID,
+    itemId: key,
+    kind: "view",
+    title,
+    year: null,
+    overview: null,
+    posterUrl: null,
+    backdropUrl: null,
+    runtimeSec: null,
+    parentId: null,
+    seriesId: null,
+    season: null,
+    episode: null,
+    playedPercent: null,
+    libraryType,
+    lastSyncedAt: DEMO_NOW,
+  };
+}
+
+function demoPlexMovieKeys(): { id: string; key: string }[] {
+  return [
+    "dune-part-two",
+    "oppenheimer",
+    "mad-max-fury-road",
+    "interstellar",
+    "the-dark-knight",
+    "blade-runner-2049",
+    "the-matrix",
+    "fight-club",
+  ].map((id, index) => ({ id, key: String(1201 + index) }));
+}
+
+function demoPlexShowKeys(): { id: string; key: string }[] {
+  return [
+    "breaking-bad",
+    "severance",
+    "andor",
+    "arcane",
+  ].map((id, index) => ({ id, key: String(1301 + index) }));
+}
+
+function demoPlexItem(
+  title: Title,
+  kind: "movie" | "series",
+  key: string,
+): MediaItem {
+  const progress = demoProgress(title.id);
+  return {
+    id: `plex:${DEMO_PLEX_SERVER_ID}:${key}`,
+    serverId: DEMO_PLEX_SERVER_ID,
+    itemId: key,
+    kind,
+    title: title.title,
+    year: title.year,
+    overview: title.synopsis,
+    posterUrl: posterUrl(title.posterPath),
+    backdropUrl: backdropUrl(title.backdropPath),
+    runtimeSec: title.runtimeMin ? title.runtimeMin * 60 : null,
+    parentId: kind === "movie" ? DEMO_PLEX_MOVIES : DEMO_PLEX_SHOWS,
+    seriesId: null,
+    season: null,
+    episode: null,
+    playedPercent: progress?.percent ?? null,
+    lastSyncedAt: DEMO_NOW,
+  };
+}
+
+function demoPlexMovieLibrary(): MediaItem[] {
+  return demoPlexMovieKeys()
+    .map(({ id, key }) => {
+      const title = titleById(id);
+      return title ? demoPlexItem(title, "movie", key) : null;
+    })
+    .filter((item): item is MediaItem => item !== null);
+}
+
+function demoPlexShowLibrary(): MediaItem[] {
+  return demoPlexShowKeys()
+    .map(({ id, key }) => {
+      const title = titleById(id);
+      return title ? demoPlexItem(title, "series", key) : null;
+    })
+    .filter((item): item is MediaItem => item !== null);
+}
+
+function demoPlexEpisodeItems(series: Title, showKey: string): MediaItem[] {
+  const episodes =
+    series.id === "breaking-bad"
+      ? breakingBadEpisodes
+          .filter((episode) => episode.season === 5)
+          .map((episode) => ({
+            season: episode.season,
+            number: episode.number,
+            title: episode.title,
+            runtimeMin: episode.runtimeMin ?? 47,
+            watched: demoProfile.watchedEpisodes.includes(
+              episodeKey(series.id, episode.season, episode.number),
+            ),
+          }))
+      : (() => {
+          const seed = upNextSeeds.find((item) => item.titleId === series.id);
+          if (!seed) return [];
+          return [
+            {
+              season: seed.season,
+              number: seed.number,
+              title: seed.episodeTitle,
+              runtimeMin: series.avgEpisodeMin ?? 45,
+              watched: false,
+            },
+          ];
+        })();
+  return episodes.map((episode, index) => ({
+    id: `plex:${DEMO_PLEX_SERVER_ID}:${showKey}-${episode.season}-${episode.number}`,
+    serverId: DEMO_PLEX_SERVER_ID,
+    itemId: `${showKey}-${episode.season}-${episode.number}`,
+    kind: "episode",
+    title: episode.title,
+    year: series.year,
+    overview: episode.watched ? "Watched on Plex." : "Ready on the Living Room Plex server.",
+    posterUrl: null,
+    backdropUrl: backdropUrl(series.backdropPath),
+    runtimeSec: episode.runtimeMin * 60,
+    parentId: `${showKey}-s${episode.season}`,
+    seriesId: showKey,
+    season: episode.season,
+    episode: episode.number,
+    playedPercent: episode.watched ? 100 : index === 0 ? 34 : null,
+    lastSyncedAt: DEMO_NOW,
+  }));
+}
+
+function demoPlexBrowse(
+  input: MediaServerBrowseInput,
+  server: MediaServerSummary,
+): MediaItemPage {
+  const parentId = input.parentId ?? null;
+  const views = [
+    demoPlexView(DEMO_PLEX_MOVIES, "Movies", "movie"),
+    demoPlexView(DEMO_PLEX_SHOWS, "Shows", "show"),
+  ];
+  let parent: MediaItem | null = null;
+  let items: MediaItem[] = [];
+  let total = 0;
+
+  if (parentId === null || parentId.length === 0) {
+    items = views;
+    total = items.length;
+  } else if (parentId === DEMO_PLEX_MOVIES) {
+    parent = views[0] ?? null;
+    items = demoPlexMovieLibrary();
+    total = items.length;
+  } else if (parentId === DEMO_PLEX_SHOWS) {
+    parent = views[1] ?? null;
+    items = demoPlexShowLibrary();
+    total = items.length;
+  } else {
+    const show = demoPlexShowKeys().find(({ key }) => key === parentId);
+    const movie = demoPlexMovieKeys().find(({ key }) => key === parentId);
+    if (show) {
+      const title = titleById(show.id);
+      if (title) {
+        parent = demoPlexItem(title, "series", show.key);
+        items = demoPlexEpisodeItems(title, show.key);
+        total = items.length;
+      }
+    } else if (movie) {
+      const title = titleById(movie.id);
+      if (title) parent = demoPlexItem(title, "movie", movie.key);
+    }
+  }
+
+  if (demoPlexState === "empty" && parentId !== null) {
+    items = [];
+    total = 0;
+  }
+
+  const page = Math.max(1, input.page ?? 1);
+  const perPage = Math.max(1, input.perPage ?? 40);
+  const start = (page - 1) * perPage;
+  const sliced = items.slice(start, start + perPage);
+
+  return {
+    serverId: input.serverId,
+    parentId,
+    parent,
+    items: sliced,
+    page,
+    hasNext: start + perPage < total,
+    total,
+    source: `Plex · ${server.name}`,
     stale: false,
     fetchedAt: DEMO_NOW,
   };

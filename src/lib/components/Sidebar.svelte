@@ -10,16 +10,18 @@
   import ProviderMark from "./ProviderMark.svelte";
 
   const route = $derived(router.route);
-  const sidebarSources: ProviderId[] = ["netflix", "max", "plex"];
+  const sidebarSources: ProviderId[] = ["netflix", "max"];
   const jellyfin = providerById("jellyfin");
+  const plex = providerById("plex");
   const jellyfinActive = $derived(
     route.name === "jellyfin" || route.name === "jellyfin-item",
   );
+  const plexActive = $derived(
+    route.name === "plex" || route.name === "plex-item",
+  );
   const extensionsActive = $derived(route.name === "extensions");
   const otherSources = $derived(
-    app.subscribed.length +
-      app.localConnected.filter((id) => id !== "jellyfin").length >
-      0,
+    app.subscribed.length + app.localConnected.length > 0,
   );
 
   const nextItem = $derived(
@@ -109,6 +111,10 @@
     router.navigate("/jellyfin");
   }
 
+  function openPlex(): void {
+    router.navigate("/plex");
+  }
+
   const browseItems: { name: RouteName; label: string; icon: IconName }[] = [
     { name: "home", label: "Home", icon: "home" },
     { name: "movies", label: "Movies", icon: "film" },
@@ -196,6 +202,27 @@
       </button>
       <button
         class="nav-item source-item"
+        class:active={plexActive}
+        aria-current={plexActive ? "page" : undefined}
+        onclick={openPlex}
+        title={app.plexConnected
+          ? `Open ${app.plexServer?.name ?? "Plex"}`
+          : "Setup needed: add a Plex server in Settings"}
+      >
+        <span class="source-mark">
+          <ProviderMark provider={plex} height={16} showLocalName={false} />
+        </span>
+        <span class="source-name">Plex</span>
+        <span
+          class="src-state"
+          class:off={!app.plexConnected}
+          class:setup={!app.plexConnected}
+        >
+          {app.plexConnected ? "CONNECTED" : "SETUP NEEDED"}
+        </span>
+      </button>
+      <button
+        class="nav-item source-item"
         class:active={extensionsActive}
         aria-current={extensionsActive ? "page" : undefined}
         onclick={() => router.navigate("/extensions")}
@@ -241,7 +268,7 @@
           <Icon name="settings" size={14} />
           <span>Manage sources</span>
         </button>
-      {:else if !app.jellyfinConnected}
+      {:else if !app.jellyfinConnected && !app.plexConnected}
         <div class="source-empty">
           <p>No sources yet.</p>
           <button class="manage-link" onclick={() => router.navigate("/settings")}>

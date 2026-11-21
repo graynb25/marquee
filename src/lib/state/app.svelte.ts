@@ -10,6 +10,7 @@ import {
   progressSet,
   setDemoCatalogueOverride,
   setDemoJellyfinState,
+  setDemoPlexState,
   settingsUpdate,
   toCatalogueHistoryEntry,
   toCatalogueLibraryEntry,
@@ -19,6 +20,7 @@ import {
   type CatalogueLibraryEntry,
   type CatalogueTitle,
   type DemoJellyfinState,
+  type DemoPlexState,
   type DefaultQuality,
   type LibraryStatus,
   type MediaServerSummary,
@@ -127,6 +129,7 @@ class AppStore {
   catalogueEpoch = $state(0);
   mediaServers = $state<MediaServerSummary[]>([]);
   jellyfinEpoch = $state(0);
+  plexEpoch = $state(0);
 
   libraryEntries = $state<CatalogueLibraryEntry[]>([]);
   libraryState = $state<"idle" | "loading" | "ready" | "error">("idle");
@@ -151,28 +154,48 @@ class AppStore {
   }
 
   get localCount(): number {
-    return this.localConnected.length;
-  }
-
-  get hasSources(): boolean {
     return (
-      this.subscribed.length +
-        this.localConnected.length +
-        (this.jellyfinConnected ? 1 : 0) >
-      0
+      this.localConnected.length +
+      (this.jellyfinConnected ? 1 : 0) +
+      (this.plexConnected ? 1 : 0)
     );
   }
 
+  get hasSources(): boolean {
+    return this.subscribed.length + this.localCount > 0;
+  }
+
   get jellyfinConnected(): boolean {
-    return this.mediaServers.some((server) => server.tokenPresent);
+    return this.mediaServers.some(
+      (server) => server.kind === "jellyfin" && server.tokenPresent,
+    );
   }
 
   get jellyfinServer(): MediaServerSummary | undefined {
-    return this.mediaServers.find((server) => server.tokenPresent);
+    return this.mediaServers.find(
+      (server) => server.kind === "jellyfin" && server.tokenPresent,
+    );
+  }
+
+  get plexConnected(): boolean {
+    return this.mediaServers.some(
+      (server) => server.kind === "plex" && server.tokenPresent,
+    );
+  }
+
+  get plexServer(): MediaServerSummary | undefined {
+    return this.mediaServers.find(
+      (server) => server.kind === "plex" && server.tokenPresent,
+    );
   }
 
   get jellyfinServerCount(): number {
-    return this.mediaServers.length;
+    return this.mediaServers.filter((server) => server.kind === "jellyfin")
+      .length;
+  }
+
+  get plexServerCount(): number {
+    return this.mediaServers.filter((server) => server.kind === "plex").length;
   }
 
   get liveData(): boolean {
@@ -180,6 +203,8 @@ class AppStore {
   }
 
   sourceState(id: ProviderId): ServiceState {
+    if (id === "jellyfin" && this.jellyfinConnected) return "local";
+    if (id === "plex" && this.plexConnected) return "local";
     if (this.localConnected.includes(id)) return "local";
     if (this.subscribed.includes(id)) return "subscribed";
     return "none";
@@ -420,8 +445,9 @@ class AppStore {
     try {
       this.mediaServers = await mediaServerList();
       this.jellyfinEpoch += 1;
+      this.plexEpoch += 1;
     } catch (error) {
-      this.announce(`Could not read Jellyfin servers. ${describeApiError(error)}`);
+      this.announce(`Could not read media servers. ${describeApiError(error)}`);
     }
   }
 
@@ -435,6 +461,19 @@ class AppStore {
         : state === "empty"
           ? "Empty Jellyfin library preview ready"
           : "Jellyfin sample library ready",
+    );
+  }
+
+  async setPlexPreview(state: DemoPlexState): Promise<void> {
+    setDemoPlexState(state);
+    this.mediaServers = await mediaServerList();
+    this.plexEpoch += 1;
+    this.announce(
+      state === "setup"
+        ? "Plex setup preview ready"
+        : state === "empty"
+          ? "Empty Plex library preview ready"
+          : "Plex sample library ready",
     );
   }
 
@@ -773,10 +812,11 @@ class AppStore {
     this.onboardingComplete = payload.onboardingComplete;
     this.settings = payload.settings;
     this.subscribed = payload.settings.subscribedProviders.filter(isProviderId);
-    // Jellyfin state comes from media_servers, not the older local-server slug.
+    // Jellyfin and Plex state comes from media_servers, not the older
+    // local-server slug list.
     this.localConnected = payload.settings.localServers
       .filter(isProviderId)
-      .filter((id) => id !== "jellyfin");
+      .filter((id) => id !== "jellyfin" && id !== "plex");
     this.mediaServers = payload.mediaServers ?? [];
   }
 

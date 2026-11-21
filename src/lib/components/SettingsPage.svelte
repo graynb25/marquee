@@ -2,6 +2,8 @@
   import { onMount } from "svelte";
   import {
     describeApiError,
+    getDemoJellyfinState,
+    getDemoPlexState,
     mediaServerAdd,
     mediaServerRemove,
     mediaServerTest,
@@ -9,6 +11,7 @@
     tmdbSetKey,
     tmdbTestKey,
     type DemoJellyfinState,
+    type DemoPlexState,
     type DefaultQuality,
     type MediaServerSummary,
   } from "../api";
@@ -42,12 +45,20 @@
   let jellyfinTone = $state<"info" | "success" | "error">("info");
   let jellyfinTestId = $state("");
   let jellyfinRemoveId = $state("");
-  let jellyfinPreview = $state<DemoJellyfinState>("connected");
+  let jellyfinPreview = $state<DemoJellyfinState>(getDemoJellyfinState());
+
+  let plexUrl = $state("");
+  let plexToken = $state("");
+  let plexGrant = $state(false);
+  let plexAddOpen = $state(false);
+  let plexBusy = $state<"add" | "test" | "remove" | null>(null);
+  let plexMessage = $state("");
+  let plexTone = $state<"info" | "success" | "error">("info");
+  let plexTestId = $state("");
+  let plexRemoveId = $state("");
+  let plexPreview = $state<DemoPlexState>(getDemoPlexState());
 
   const streaming = $derived(providers.filter((provider) => !provider.local));
-  const local = $derived(
-    providers.filter((provider) => provider.local && provider.id !== "jellyfin"),
-  );
   const qualityOptions: { value: DefaultQuality; label: string }[] = [
     { value: "auto", label: "Auto" },
     { value: "4k", label: "4K" },
@@ -57,17 +68,32 @@
   ];
   const desktop = $derived(isTauri());
   const live = $derived(!app.demo);
-  const jellyfinServers = $derived(app.mediaServers);
+  const jellyfinServers = $derived(
+    app.mediaServers.filter((server) => server.kind === "jellyfin"),
+  );
+  const plexServers = $derived(
+    app.mediaServers.filter((server) => server.kind === "plex"),
+  );
   const jellyfinPrivate = $derived(isPrivateHostInput(jellyfinUrl));
   const jellyfinHost = $derived(hostFromUrl(jellyfinUrl) || "this address");
   const jellyfinConnected = $derived(
     jellyfinServers.filter((server) => server.tokenPresent).length,
+  );
+  const plexPrivate = $derived(isPrivateHostInput(plexUrl));
+  const plexHost = $derived(hostFromUrl(plexUrl) || "this address");
+  const plexConnected = $derived(
+    plexServers.filter((server) => server.tokenPresent).length,
   );
   const canConnect = $derived(
     jellyfinUrl.trim().length > 0 &&
       jellyfinUsername.trim().length > 0 &&
       jellyfinPassword.length > 0 &&
       (!jellyfinPrivate || jellyfinGrant),
+  );
+  const canConnectPlex = $derived(
+    plexUrl.trim().length > 0 &&
+      plexToken.trim().length > 0 &&
+      (!plexPrivate || plexGrant),
   );
 
   onMount(() => {
@@ -224,6 +250,7 @@
     jellyfinMessage = "";
     try {
       const server = await mediaServerAdd({
+        kind: "jellyfin",
         baseUrl: url,
         username: jellyfinUsername.trim(),
         password: jellyfinPassword,
@@ -301,6 +328,113 @@
           ? "Empty library preview. The server answers with no films or series."
           : "Sample library preview is back.";
     jellyfinTone = "info";
+  }
+
+  async function connectPlex(): Promise<void> {
+    const url = plexUrl.trim();
+    const token = plexToken.trim();
+    if (url.length === 0) {
+      plexMessage = "Enter the Plex server address.";
+      plexTone = "error";
+      return;
+    }
+    if (token.length === 0) {
+      plexMessage = "Enter the Plex token.";
+      plexTone = "error";
+      return;
+    }
+    if (plexPrivate && !plexGrant) {
+      plexMessage =
+        "Grant Marquee permission to contact this private network address before Connect.";
+      plexTone = "error";
+      return;
+    }
+
+    plexBusy = "add";
+    plexMessage = "";
+    try {
+      const server = await mediaServerAdd({
+        kind: "plex",
+        baseUrl: url,
+        token,
+        allowPrivateNetwork: plexPrivate ? plexGrant : false,
+      });
+      plexToken = "";
+      plexGrant = false;
+      plexAddOpen = false;
+      plexPreview = "connected";
+      await app.refreshMediaServers();
+      plexMessage = desktop
+        ? `${server.name} connected. Marquee can read its movie and show libraries.`
+        : "Sample Plex library connected in the preview. No server was contacted.";
+      plexTone = "success";
+    } catch (error) {
+      plexMessage = describeApiError(error);
+      plexTone = "error";
+    } finally {
+      plexBusy = null;
+    }
+  }
+
+  async function testPlex(server: MediaServerSummary): Promise<void> {
+    plexBusy = "test";
+    plexTestId = server.id;
+    plexRemoveId = "";
+    plexMessage = "";
+    try {
+      const health = await mediaServerTest(server.id);
+      await app.refreshMediaServers();
+      plexMessage = desktop
+        ? `${health.serverName} answered. Plex ${health.version || "version unknown"}. ${
+            health.movieLibraries ?? 0
+          } movie libraries and ${health.showLibraries ?? 0} show libraries.`
+        : health.message;
+      plexTone = "success";
+    } catch (error) {
+      plexMessage = describeApiError(error);
+      plexTone = "error";
+    } finally {
+      plexBusy = null;
+      plexTestId = "";
+    }
+  }
+
+  async function removePlex(server: MediaServerSummary): Promise<void> {
+    if (plexRemoveId !== server.id) {
+      plexRemoveId = server.id;
+      plexMessage = `Remove ${server.name}? Click Confirm remove to delete the saved connection.`;
+      plexTone = "info";
+      return;
+    }
+    plexBusy = "remove";
+    plexMessage = "";
+    try {
+      await mediaServerRemove(server.id);
+      plexRemoveId = "";
+      await app.refreshMediaServers();
+      plexPreview = app.plexConnected ? "connected" : "setup";
+      plexMessage = desktop
+        ? "Plex server removed. Its token was deleted from Windows Credential Manager."
+        : "Sample Plex server removed from the preview. No server or token was touched.";
+      plexTone = "info";
+    } catch (error) {
+      plexMessage = describeApiError(error);
+      plexTone = "error";
+    } finally {
+      plexBusy = null;
+    }
+  }
+
+  async function previewPlex(state: DemoPlexState): Promise<void> {
+    plexPreview = state;
+    await app.setPlexPreview(state);
+    plexMessage =
+      state === "setup"
+        ? "Setup preview. Add a Plex server in the form above."
+        : state === "empty"
+          ? "Empty library preview. The server answers with no films or series."
+          : "Sample Plex library preview is back.";
+    plexTone = "info";
   }
 
   async function previewFirstRun(): Promise<void> {
@@ -434,7 +568,7 @@
             <p>Declare subscriptions, or connect a local server.</p>
           </div>
           <span class="state-summary num">
-            {app.subscribedCount} subscribed · {app.localCount} local · {jellyfinConnected} Jellyfin
+            {app.subscribedCount} subscribed · {jellyfinConnected} Jellyfin · {plexConnected} Plex
           </span>
         </div>
 
@@ -462,28 +596,10 @@
 
         <div class="source-group local-group">
           <h3>Local servers</h3>
-          {#each local as provider (provider.id)}
-            {@const active = app.sourceState(provider.id) === "local"}
-            <div class="source-row">
-              <span class="source-logo local">
-                <ProviderMark provider={provider} height={18} showLocalName={false} />
-              </span>
-              <span class="source-name">{provider.name}</span>
-              <span class="source-state" class:on={active}>{active ? "LOCAL" : "OFF"}</span>
-              <button
-                class="switch"
-                role="switch"
-                aria-checked={active}
-                aria-label={`${active ? "Disconnect" : "Connect"} ${provider.name}`}
-                onclick={() => app.toggleLocal(provider.id)}
-              >
-                <span class="switch-thumb"></span>
-              </button>
-            </div>
-          {/each}
           <p class="panel-note">
-            Plex remains a saved toggle in this slice. Jellyfin has its own
-            connection panel below.
+            Jellyfin and Plex each have their own connection panel below. Their
+            state comes from Windows Credential Manager and the saved server
+            rows, not from this list.
           </p>
         </div>
       </section>
@@ -545,7 +661,7 @@
         {/each}
 
         {#if jellyfinServers.length === 0 || jellyfinAddOpen}
-          <div class="jellyfin-form">
+          <div class="server-form">
             <label class="field" for="jellyfin-url">
               <span class="field-icon"><Icon name="server" size={17} /></span>
               <span class="field-label">Server URL</span>
@@ -679,6 +795,200 @@
           {desktop
             ? "Marquee talks to the server directly. The access token is stored in Windows Credential Manager, sent only in the X-Emby-Token header and never written to the database or a URL. Playback, images and progress use a loopback proxy with a separate session token."
             : "This browser preview uses a sample Jellyfin library and a labelled sample clip for playback. The desktop app contacts the real server and keeps the access token in Windows Credential Manager."}
+        </p>
+      </section>
+
+      <section class="panel" aria-labelledby="plex-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="plex-title">Plex</h2>
+            <p>A server on your network, read with a Plex token.</p>
+          </div>
+          <span class="key-status">
+            {plexConnected > 0
+              ? `${plexConnected} connected`
+              : "Setup needed"}
+          </span>
+        </div>
+
+        {#each plexServers as server (server.id)}
+          <div class="server-card">
+            <div class="server-main">
+              <span class="server-logo">
+                <ProviderMark
+                  provider={providerById("plex")}
+                  height={18}
+                  showLocalName={false}
+                />
+              </span>
+              <span class="server-copy">
+                <b>{server.name}</b>
+                <span>{server.baseUrl}</span>
+                <span>
+                  Plex {server.version ?? "version unknown"} · Last seen
+                  {formatLastSeen(server.lastSeenAt)}
+                </span>
+                {#if server.movieLibraries !== null || server.showLibraries !== null}
+                  <span>
+                    {server.movieLibraries ?? 0} movie libraries · {server.showLibraries ?? 0} show libraries
+                  </span>
+                {/if}
+              </span>
+              <span class="server-state" class:on={server.tokenPresent}>
+                {server.tokenPresent ? "CONNECTED" : "SETUP NEEDED"}
+              </span>
+            </div>
+            <div class="server-actions">
+              <button
+                class="text-button"
+                onclick={() => void testPlex(server)}
+                disabled={plexBusy !== null || !server.tokenPresent}
+              >
+                {plexBusy === "test" && plexTestId === server.id
+                  ? "Testing..."
+                  : "Test"}
+              </button>
+              <button
+                class="text-button danger"
+                onclick={() => void removePlex(server)}
+                disabled={plexBusy !== null}
+              >
+                {plexRemoveId === server.id ? "Confirm remove" : "Remove"}
+              </button>
+            </div>
+          </div>
+        {/each}
+
+        {#if plexServers.length === 0 || plexAddOpen}
+          <div class="server-form">
+            <label class="field" for="plex-url">
+              <span class="field-icon"><Icon name="server" size={17} /></span>
+              <span class="field-label">Server URL</span>
+              <input
+                id="plex-url"
+                type="text"
+                inputmode="url"
+                placeholder="http://192.168.1.30:32400"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={plexUrl}
+                oninput={() => {
+                  plexGrant = false;
+                }}
+                disabled={plexBusy !== null}
+              />
+            </label>
+            <label class="field" for="plex-token">
+              <span class="field-icon"><Icon name="key" size={17} /></span>
+              <span class="field-label">Plex token</span>
+              <input
+                id="plex-token"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={plexToken}
+                disabled={plexBusy !== null}
+              />
+            </label>
+            <p class="token-help">
+              In the Plex web app, open a library item, choose Get Info, then View
+              XML. Copy the X-Plex-Token value from the address bar. The token is
+              cleared after Connect. Plex PIN sign-in is not built yet, so paste a
+              token for now.
+            </p>
+
+            {#if plexPrivate}
+              <div class="private-grant">
+                <p>
+                  <b>{plexHost}</b> is a private network address. Marquee will not
+                  contact it until you grant permission.
+                </p>
+                <label class="grant-check">
+                  <input type="checkbox" bind:checked={plexGrant} />
+                  <span>
+                    Allow Marquee to connect to this private network address.
+                    This grant covers only {plexHost}.
+                  </span>
+                </label>
+                {#if plexUrl.trim().toLowerCase().startsWith("http://")}
+                  <p class="http-warning">
+                    This address uses plain HTTP. The token and artwork are not
+                    encrypted on the network. Use HTTPS if the server supports
+                    it.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+
+            <div class="key-actions">
+              <button
+                class="button-line"
+                onclick={() => void connectPlex()}
+                disabled={!canConnectPlex || plexBusy !== null}
+              >
+                {plexBusy === "add" ? "Connecting..." : "Connect"}
+              </button>
+              {#if plexServers.length > 0}
+                <button
+                  class="text-button"
+                  onclick={() => {
+                    plexAddOpen = false;
+                    plexToken = "";
+                    plexGrant = false;
+                  }}
+                  disabled={plexBusy !== null}
+                >
+                  Cancel
+                </button>
+              {/if}
+            </div>
+          </div>
+        {:else}
+          <button class="button-line" onclick={() => (plexAddOpen = true)}>
+            <Icon name="plus" size={15} />
+            Add another server
+          </button>
+        {/if}
+
+        {#if plexMessage}
+          <p
+            class="key-message"
+            class:error={plexTone === "error"}
+            class:success={plexTone === "success"}
+            role="status"
+          >
+            {plexMessage}
+          </p>
+        {/if}
+
+        {#if !desktop}
+          <div class="preview-switch">
+            <span>Preview state</span>
+            <button
+              class:active={plexPreview === "connected"}
+              onclick={() => void previewPlex("connected")}
+            >
+              Connected library
+            </button>
+            <button
+              class:active={plexPreview === "empty"}
+              onclick={() => void previewPlex("empty")}
+            >
+              Empty library
+            </button>
+            <button
+              class:active={plexPreview === "setup"}
+              onclick={() => void previewPlex("setup")}
+            >
+              Setup needed
+            </button>
+          </div>
+        {/if}
+
+        <p class="panel-note">
+          {desktop
+            ? "Marquee reads Plex libraries with the token in the X-Plex-Token header. The token is stored in Windows Credential Manager under plex:<serverId> and never written to SQLite, a URL or a log line. Posters and stills use the loopback proxy. Playback arrives with the Plex player."
+            : "This browser preview uses a sample Plex library and never contacts a server. The desktop app stores the token in Windows Credential Manager and reads the real server."}
         </p>
       </section>
 
@@ -833,8 +1143,9 @@
           </p>
         {/if}
         <p class="panel-note about-note">
-          Jellyfin direct play, the public-domain player and the extension host
-          are in this build. Plex, transcoding, Trakt and AniList are not.
+          Jellyfin direct play, Plex library browsing, the public-domain player
+          and the extension host are in this build. Plex playback, transcoding,
+          Trakt and AniList are not.
         </p>
       </section>
 
@@ -1163,14 +1474,21 @@
     color: #e7a08b;
   }
 
-  .jellyfin-form {
+  .server-form {
     margin-top: 12px;
     padding-top: 12px;
     border-top: 1px solid var(--line);
   }
 
-  .jellyfin-form .field + .field {
+  .server-form .field + .field {
     margin-top: 8px;
+  }
+
+  .token-help {
+    margin-top: 9px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   .private-grant {
@@ -1323,11 +1641,6 @@
     background: rgb(247 239 227 / 0.08);
     --provider-filter: none;
     --provider-opacity: 1;
-  }
-
-  .source-logo.local {
-    width: 34px;
-    padding: 0;
   }
 
   .source-name {

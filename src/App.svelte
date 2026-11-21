@@ -22,6 +22,8 @@
         return `detail:${route.id}`;
       case "jellyfin-item":
         return `jellyfin:${route.serverId}:${route.itemId}`;
+      case "plex-item":
+        return `plex:${route.serverId}:${route.itemId}`;
       case "watch":
         return `watch:${route.id}`;
       case "search":
@@ -52,6 +54,8 @@
       calendar: "Calendar · Marquee",
       jellyfin: "Jellyfin · Marquee",
       "jellyfin-item": "Jellyfin · Marquee",
+      plex: "Plex · Marquee",
+      "plex-item": "Plex · Marquee",
       extensions: "Extensions · Marquee",
       settings: "Settings · Marquee",
       help: "Help · Marquee",

@@ -1,8 +1,16 @@
 import type { MediaItem, MediaItemKind, MediaServerSummary } from "./api";
+import { isPlexItemId, plexItemPath } from "./plex";
 import type { MediaKind, Title } from "./types";
 
 const JELLYFIN_ACCENT = "#1d4f5c";
+const PLEX_ACCENT = "#6b4a12";
 const JELLYFIN_PREFIX = "jellyfin:";
+
+export type MediaItemProvider = "jellyfin" | "plex";
+
+export function mediaItemProvider(item: MediaItem): MediaItemProvider {
+  return isPlexItemId(item.id) ? "plex" : "jellyfin";
+}
 
 export function jellyfinBoundaryId(serverId: string, itemId: string): string {
   return `${JELLYFIN_PREFIX}${serverId}:${itemId}`;
@@ -47,8 +55,9 @@ export function mediaItemKind(kind: MediaItemKind): MediaKind {
   return kind === "movie" ? "film" : "series";
 }
 
-/** Map a Jellyfin item onto the existing poster card contract. */
+/** Map a media server item onto the existing poster card contract. */
 export function mediaItemToTitle(item: MediaItem): Title {
+  const provider = mediaItemProvider(item);
   return {
     id: item.id,
     tmdbId: 0,
@@ -57,8 +66,8 @@ export function mediaItemToTitle(item: MediaItem): Title {
     year: item.year ?? 0,
     certification: "",
     runtimeMin: item.runtimeSec ? Math.max(1, Math.round(item.runtimeSec / 60)) : undefined,
-    status: "On Jellyfin",
-    network: "Jellyfin",
+    status: provider === "plex" ? "On Plex" : "On Jellyfin",
+    network: provider === "plex" ? "Plex" : "Jellyfin",
     creators: [],
     cast: [],
     genres: [],
@@ -67,14 +76,19 @@ export function mediaItemToTitle(item: MediaItem): Title {
     votes: 0,
     posterPath: item.posterUrl ?? "",
     backdropPath: item.backdropUrl ?? "",
-    accent: JELLYFIN_ACCENT,
-    providers: ["jellyfin"],
-    availability: [{ providerId: "jellyfin", type: "local" }],
+    accent: provider === "plex" ? PLEX_ACCENT : JELLYFIN_ACCENT,
+    providers: [provider],
+    availability: [{ providerId: provider, type: "local" }],
   };
 }
 
-export function jellyfinItemHref(item: MediaItem): string {
+export function mediaItemHref(item: MediaItem): string {
+  if (isPlexItemId(item.id)) return plexItemPath(item.serverId, item.itemId);
   return jellyfinItemPath(item.serverId, item.itemId);
+}
+
+export function jellyfinItemHref(item: MediaItem): string {
+  return mediaItemHref(item);
 }
 
 export function jellyfinWebItemUrl(baseUrl: string, itemId: string): string {
@@ -100,6 +114,7 @@ export function isPrivateHostInput(value: string): boolean {
   let host: string;
   try {
     host = new URL(candidate).hostname.trim().toLowerCase().replace(/\.$/, "");
+    host = host.replace(/^\[/, "").replace(/\]$/, "");
   } catch {
     return false;
   }
@@ -141,6 +156,7 @@ export function isPrivateHostInput(value: string): boolean {
     ".home.arpa",
     ".home",
     ".intranet",
+    ".plex.direct",
   ].some((suffix) => host.endsWith(suffix));
 }
 

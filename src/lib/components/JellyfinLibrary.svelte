@@ -38,7 +38,9 @@
 
   const jellyfin = providerById("jellyfin");
   const connectedServers = $derived(
-    app.mediaServers.filter((server) => server.tokenPresent),
+    app.mediaServers.filter(
+      (server) => server.kind === "jellyfin" && server.tokenPresent,
+    ),
   );
   const server = $derived<MediaServerSummary | undefined>(
     connectedServers.find((entry) => entry.id === serverId) ?? connectedServers[0],

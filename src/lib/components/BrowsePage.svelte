@@ -15,6 +15,7 @@
     type BrowseSort,
   } from "../browse";
   import { providerById } from "../data/demo";
+  import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import JellyfinLibrary from "./JellyfinLibrary.svelte";
   import { browsePool } from "../state/browse.svelte";
@@ -87,10 +88,10 @@
 
   const genreOptions = $derived(genresFor(browseScope));
   const years = $derived(browseYears());
-  const localSource = $derived(app.activeSource === "plex");
+  const plexSource = $derived(app.activeSource === "plex");
   const jellyfinSource = $derived(app.activeSource === "jellyfin");
   const requestService = $derived(
-    app.activeSource === "all" || localSource || jellyfinSource
+    app.activeSource === "all" || plexSource || jellyfinSource
       ? null
       : app.activeSource,
   );
@@ -117,10 +118,10 @@
 
   async function loadFirst(): Promise<void> {
     const run = ++seq;
-    if (jellyfinSource) {
+    if (jellyfinSource || plexSource) {
       items = [];
       status = "ready";
-      source = "Jellyfin";
+      source = jellyfinSource ? "Jellyfin" : "Plex";
       demo = app.demo;
       page = 1;
       totalPages = 1;
@@ -252,7 +253,7 @@
         <span class="dot" aria-hidden="true">·</span>
         <span>Source: <b>{source}</b></span>
       {/if}
-      {#if !jellyfinSource}
+      {#if !jellyfinSource && !plexSource}
         <span class="dot" aria-hidden="true">·</span>
         <span>Region: <b>{region}</b></span>
       {/if}
@@ -263,21 +264,22 @@
     <label class="field">
       <span>Service</span>
       <select
-        value={app.activeSource === "all" || localSource ? "all" : app.activeSource}
+        value={app.activeSource}
         onchange={(event) => setService(event.currentTarget.value)}
       >
         <option value="all">All services</option>
         <option value="jellyfin">Jellyfin</option>
+        <option value="plex">Plex</option>
         {#each app.subscribed as id}
           <option value={id}>{providerById(id).name}</option>
         {/each}
-        {#if app.activeSource !== "all" && app.activeSource !== "jellyfin" && !app.subscribed.includes(app.activeSource) && !localSource}
+        {#if app.activeSource !== "all" && app.activeSource !== "jellyfin" && app.activeSource !== "plex" && !app.subscribed.includes(app.activeSource)}
           <option value={app.activeSource}>{providerById(app.activeSource).name}</option>
         {/if}
       </select>
     </label>
 
-    {#if !jellyfinSource}
+    {#if !jellyfinSource && !plexSource}
       <label class="field">
         <span>Genre</span>
         <select
@@ -344,17 +346,19 @@
     <div class="jellyfin-wrap">
       <JellyfinLibrary />
     </div>
+  {:else if plexSource}
+    <PageEmpty
+      icon="server"
+      title="Plex lives on its own shelf"
+      body={app.plexConnected
+        ? "Browse your Plex movie and show libraries, posters and episodes there. Playback arrives with the Plex player."
+        : "Connect a Plex server in Settings to browse its libraries."}
+      primaryLabel={app.plexConnected ? "Open Plex" : "Open Settings"}
+      onPrimary={() => router.navigate(app.plexConnected ? "/plex" : "/settings")}
+      secondaryLabel={app.plexConnected ? "Manage server" : "Clear filter"}
+      onSecondary={() => router.navigate(app.plexConnected ? "/settings" : "/home")}
+    />
   {:else}
-  {#if localSource && sourceName}
-    <div class="status-row">
-      <span class="status-badge">Local source</span>
-      <span>
-        {sourceName} is active. TMDB discovery only filters streaming services, so this
-        page shows all services until the server client lands.
-      </span>
-    </div>
-  {/if}
-
   {#if demo}
     <div class="notice-wrap">
       <DataNotice
