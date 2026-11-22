@@ -69,6 +69,7 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `extension_toggle` | `{ extensionId: string; enabled: boolean }` | `ExtensionInfo` |
 | `extension_health` | `{ extensionId: string }` | `ExtensionHealth` |
 | `extension_run` | `{ extensionId: string; op: string; args?: object \| null }` | `ExtensionRunResult` |
+| `extension_open` | `{ extensionId: string; externalUrl: string }` | `ExtensionOpenResult` |
 | `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
@@ -905,7 +906,7 @@ permission sheet's Install action.
 
 ```ts
 type ExtensionTrust = "builtin" | "verified" | "community" | "local";
-type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
+type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream" | "pstream";
 type ExtensionSource = "builtin" | "sideload";
 type ExtensionLegalKind =
   | "public-domain"
@@ -913,6 +914,7 @@ type ExtensionLegalKind =
   | "user-library"
   | "official-free"
   | "local-files"
+  | "third-party-explicit"
   | "unknown";
 type ExtensionOp =
   | "health.check"
@@ -920,7 +922,8 @@ type ExtensionOp =
   | "catalog.search"
   | "metadata.get"
   | "availability.list"
-  | "stream.resolve";
+  | "stream.resolve"
+  | "pstream.resolve";
 
 type ExtensionHealth = {
   extensionId: string;
@@ -1024,6 +1027,25 @@ type ExtensionStream = {
   sourceName: string;
 };
 
+type PstreamHeader = {
+  name: string;
+  value: string;
+};
+
+type PstreamCaption = {
+  url: string;
+  lang: string;
+  label: string;
+};
+
+type PstreamStream = {
+  url: string;
+  kind: "mp4" | "hls";
+  headers: PstreamHeader[];
+  captions: PstreamCaption[];
+  needsProxy: boolean;
+};
+
 type ExtensionRunResult = {
   extensionId: string;
   op: ExtensionOp;
@@ -1031,8 +1053,15 @@ type ExtensionRunResult = {
   availability: ExtensionAvailabilityItem[];
   metadata: ExtensionCatalogItem | null;
   stream: ExtensionStream | null;
+  pstreams: PstreamStream[];
+  embeds: string[];
   health: ExtensionHealth | null;
   dropped: number;
+};
+
+type ExtensionOpenResult = {
+  url: string;
+  displayHost: string;
 };
 
 type ExtensionLogEntry = {
@@ -1046,10 +1075,12 @@ type ExtensionLogEntry = {
 `extension_health` returns a recorded result with `ok: false` for a runtime
 failure, so the page can show the last check. An unknown, disabled or untrusted
 package returns the matching typed command error. `extension_run` accepts only
-the six operations, requires the declared capability, and accepts no URL, code,
-path or manifest from the WebView. Built-in and community packages run through
+the seven operations, requires the declared capability, and accepts no URL, code,
+path or manifest from the WebView. `pstream.resolve` takes only TMDB and IMDb
+ids. Built-in and community packages run through
 the same host; `verified` and `local` have no install path and are refused with
-`EXT_UNTRUSTED`.
+`EXT_UNTRUSTED`. `extension_open` validates one source page handoff in Rust
+and opens it with `tauri-plugin-opener`.
 
 `extension_inspect` reads one local `.mqx` file selected by the page through
 `@tauri-apps/plugin-dialog` under the narrow `dialog:allow-open` capability. It

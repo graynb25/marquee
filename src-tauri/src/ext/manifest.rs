@@ -21,6 +21,7 @@ pub enum LegalKind {
     UserLibrary,
     OfficialFree,
     LocalFiles,
+    ThirdPartyExplicit,
 }
 
 impl LegalKind {
@@ -31,6 +32,7 @@ impl LegalKind {
             Self::UserLibrary => "user-library",
             Self::OfficialFree => "official-free",
             Self::LocalFiles => "local-files",
+            Self::ThirdPartyExplicit => "third-party-explicit",
         }
     }
 }
@@ -42,6 +44,7 @@ pub enum Capability {
     Metadata,
     Availability,
     Stream,
+    Pstream,
 }
 
 impl Capability {
@@ -51,6 +54,7 @@ impl Capability {
             Self::Metadata => "metadata",
             Self::Availability => "availability",
             Self::Stream => "stream",
+            Self::Pstream => "pstream",
         }
     }
 }
@@ -80,6 +84,7 @@ pub enum ExtensionOp {
     MetadataGet,
     AvailabilityList,
     StreamResolve,
+    PstreamResolve,
 }
 
 impl ExtensionOp {
@@ -91,6 +96,7 @@ impl ExtensionOp {
             "metadata.get" => Some(Self::MetadataGet),
             "availability.list" => Some(Self::AvailabilityList),
             "stream.resolve" => Some(Self::StreamResolve),
+            "pstream.resolve" => Some(Self::PstreamResolve),
             _ => None,
         }
     }
@@ -103,6 +109,7 @@ impl ExtensionOp {
             Self::MetadataGet => "metadata.get",
             Self::AvailabilityList => "availability.list",
             Self::StreamResolve => "stream.resolve",
+            Self::PstreamResolve => "pstream.resolve",
         }
     }
 
@@ -113,11 +120,12 @@ impl ExtensionOp {
             Self::MetadataGet => Some(Capability::Metadata),
             Self::AvailabilityList => Some(Capability::Availability),
             Self::StreamResolve => Some(Capability::Stream),
+            Self::PstreamResolve => Some(Capability::Pstream),
         }
     }
 
     pub fn is_resolve(self) -> bool {
-        matches!(self, Self::StreamResolve)
+        matches!(self, Self::StreamResolve | Self::PstreamResolve)
     }
 }
 
@@ -127,6 +135,7 @@ pub fn ops_for_capability(capability: Capability) -> &'static [&'static str] {
         Capability::Metadata => &["metadata.get"],
         Capability::Availability => &["availability.list"],
         Capability::Stream => &["stream.resolve"],
+        Capability::Pstream => &["pstream.resolve"],
     }
 }
 
@@ -214,8 +223,11 @@ impl Manifest {
             return Err(invalid("name must be 1 to 80 characters"));
         }
         validate_version(&self.version)?;
-        if self.api_version != "1.0" {
-            return Err(invalid("apiVersion must be 1.0"));
+        if self.api_version != "1.0" && self.api_version != "1.1" {
+            return Err(invalid("apiVersion must be 1.0 or 1.1"));
+        }
+        if self.capabilities.contains(&Capability::Pstream) && self.api_version != "1.1" {
+            return Err(invalid("pstream needs apiVersion 1.1"));
         }
         if self.kind != "provider" {
             return Err(invalid("kind must be provider"));
@@ -449,6 +461,7 @@ mod tests {
     fn rejects_unknown_api_kind_entry_and_capability() {
         for patch in [
             serde_json::json!({ "apiVersion": "0.9" }),
+            serde_json::json!({ "apiVersion": "2.0" }),
             serde_json::json!({ "kind": "metadata" }),
             serde_json::json!({ "entry": "../index.js" }),
         ] {
@@ -469,6 +482,36 @@ mod tests {
             "permissions": { "network": false, "mediaOrigins": ["https://example.com"], "storageKb": 64 }
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn accepts_api_1_1_with_opt_in_pstream() {
+        let manifest = manifest_with(serde_json::json!({
+            "apiVersion": "1.1",
+            "capabilities": ["pstream"],
+            "legal": { "kind": "third-party-explicit" }
+        }));
+        manifest.validate().expect("pstream on 1.1 is valid");
+        assert_eq!(manifest.capabilities(), vec!["pstream"]);
+        assert_eq!(manifest.legal.kind.as_str(), "third-party-explicit");
+    }
+
+    #[test]
+    fn pstream_needs_api_1_1() {
+        let manifest = manifest_with(serde_json::json!({
+            "apiVersion": "1.0",
+            "capabilities": ["pstream"]
+        }));
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_third_party_explicit_with_warning() {
+        let manifest = manifest_with(serde_json::json!({
+            "legal": { "kind": "third-party-explicit" }
+        }));
+        manifest.validate().expect("third-party-explicit is legal");
+        assert_eq!(manifest.legal.kind.as_str(), "third-party-explicit");
     }
 
     #[test]
@@ -544,8 +587,15 @@ mod tests {
             ExtensionOp::StreamResolve.required_capability(),
             Some(Capability::Stream)
         );
+        assert_eq!(
+            ExtensionOp::PstreamResolve.required_capability(),
+            Some(Capability::Pstream)
+        );
+        assert!(ExtensionOp::PstreamResolve.is_resolve());
+        assert!(ExtensionOp::StreamResolve.is_resolve());
         assert_eq!(ExtensionOp::HealthCheck.required_capability(), None);
         assert!(ExtensionOp::parse("catalog.list").is_some());
+        assert!(ExtensionOp::parse("pstream.resolve").is_some());
         assert!(ExtensionOp::parse("shell.exec").is_none());
     }
 

@@ -14,7 +14,7 @@ use crate::ext::host::{self, ExtLogger, ExtStorage, HostLimits};
 use crate::ext::install::{self, ExtensionInspect, PendingStore};
 use crate::ext::manifest::{ExtensionOp, Manifest};
 use crate::ext::package::{parse_package, ExtPackage};
-use crate::ext::result::{self, AvailabilityItem, CatalogItem, StreamItem};
+use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
 
 const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_QUERY_BYTES: usize = 200;
@@ -61,8 +61,17 @@ pub struct ExtensionRunResult {
     pub availability: Vec<AvailabilityItem>,
     pub metadata: Option<CatalogItem>,
     pub stream: Option<StreamItem>,
+    pub pstreams: Vec<PstreamStream>,
+    pub embeds: Vec<String>,
     pub health: Option<ExtensionHealth>,
     pub dropped: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionOpenResult {
+    pub url: String,
+    pub display_host: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,6 +252,38 @@ impl ExtensionService {
         result?
     }
 
+    pub async fn open(
+        &self,
+        extension_id: String,
+        external_url: String,
+    ) -> AppResult<ExtensionOpenResult> {
+        let trimmed = external_url.trim().to_string();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return Err(AppError::validation("That link is not valid."));
+        }
+        let row = self
+            .db
+            .run(move |conn| db::extensions::get(conn, &extension_id))
+            .await?
+            .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+        if !row.enabled {
+            return Err(AppError::extension_disabled());
+        }
+        if row.trust != "builtin" && row.trust != "community" {
+            return Err(AppError::extension_untrusted());
+        }
+        let url = crate::ext::net::public_https_url(&trimmed)
+            .ok_or_else(|| AppError::extension_denied("That link is not a public https link."))?;
+        let display = url.host_str().unwrap_or_default().to_string();
+        if display.is_empty() {
+            return Err(AppError::extension_invalid("That link has no host."));
+        }
+        Ok(ExtensionOpenResult {
+            url: url.to_string(),
+            display_host: display,
+        })
+    }
+
     async fn extension_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
@@ -276,9 +317,73 @@ fn normalize_args(op: ExtensionOp, args: Option<Value>) -> AppResult<Value> {
                 return Err(AppError::validation("A catalog item id is required."));
             }
         }
+        ExtensionOp::PstreamResolve => {
+            normalize_pstream_args(&args)?;
+        }
         _ => {}
     }
     Ok(args)
+}
+
+fn normalize_pstream_args(args: &Value) -> AppResult<()> {
+    let tmdb_id = args.get("tmdbId").and_then(Value::as_u64).unwrap_or(0);
+    if tmdb_id == 0 || tmdb_id > 100_000_000 {
+        return Err(AppError::validation("A TMDB id is required."));
+    }
+    let kind = args
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if kind != "movie" && kind != "series" {
+        return Err(AppError::validation(
+            "A type of movie or series is required.",
+        ));
+    }
+    let season = args.get("season").and_then(Value::as_i64);
+    let episode = args.get("episode").and_then(Value::as_i64);
+    if kind == "movie" {
+        if let Some(s) = season {
+            if s != 0 {
+                return Err(AppError::validation("A film takes no season."));
+            }
+        }
+        if let Some(e) = episode {
+            if e != 0 {
+                return Err(AppError::validation("A film takes no episode."));
+            }
+        }
+    } else {
+        let s = season.ok_or_else(|| AppError::validation("A series needs a season number."))?;
+        let e = episode.ok_or_else(|| AppError::validation("A series needs an episode number."))?;
+        if !(0..=99).contains(&s) {
+            return Err(AppError::validation("A season must be 0 to 99."));
+        }
+        if !(1..=999).contains(&e) {
+            return Err(AppError::validation("An episode must be 1 to 999."));
+        }
+    }
+    if let Some(imdb) = args.get("imdbId") {
+        if !imdb.is_null() {
+            let raw = imdb
+                .as_str()
+                .ok_or_else(|| AppError::validation("An IMDb id must be text."))?;
+            check_imdb_id(raw)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_imdb_id(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || trimmed.len() > 32 {
+        return Err(AppError::validation("That IMDb id is not usable."));
+    }
+    let (prefix, digits) = trimmed.split_at(2);
+    if prefix != "tt" || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::validation("That IMDb id is not usable."));
+    }
+    Ok(())
 }
 
 fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
@@ -455,6 +560,8 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         availability: Vec::new(),
         metadata: None,
         stream: None,
+        pstreams: Vec::new(),
+        embeds: Vec::new(),
         health: None,
         dropped: 0,
     };
@@ -477,6 +584,13 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         }
         ExtensionOp::StreamResolve => {
             run.stream = Some(result::validate_stream(&package, &output.value)?);
+        }
+        ExtensionOp::PstreamResolve => {
+            let validated = result::validate_pstream(&package, &output.value)?;
+            run.pstreams = validated.value.streams;
+            run.embeds = validated.value.embeds;
+            run.dropped = validated.dropped as u32;
+            log_warnings(&logger, &validated.warnings);
         }
         ExtensionOp::HealthCheck => {
             return Err(AppError::validation(
@@ -1128,5 +1242,108 @@ globalThis.marquee = {
             .await
             .expect_err("no id");
         assert_eq!(error.code.as_str(), "VALIDATION");
+    }
+
+    fn pstream_manifest() -> Manifest {
+        let mut manifest = community_manifest();
+        manifest.id = "app.marquee.pstream-test".to_string();
+        manifest.name = "Pstream Test".to_string();
+        manifest.api_version = "1.1".to_string();
+        manifest.capabilities = vec![crate::ext::manifest::Capability::Pstream];
+        manifest.legal.kind = crate::ext::manifest::LegalKind::ThirdPartyExplicit;
+        manifest.permissions.media_origins = vec!["https://example.com".to_string()];
+        manifest.permissions.network = true;
+        manifest
+    }
+
+    const PSTREAM_CODE: &str = r#"
+globalThis.marquee = {
+  "pstream.resolve"(args) {
+    return {
+      streams: [
+        {
+          url: "https://example.com/video.mp4",
+          kind: "mp4",
+          headers: { referer: "https://example.com/" },
+          captions: [
+            { url: "https://example.com/captions.vtt", lang: "en", label: "English" }
+          ]
+        },
+        { url: "https://other.example/video.mp4", kind: "mp4" }
+      ],
+      embeds: ["https://example.com/embed/1", "http://bad.example/"]
+    };
+  }
+};
+"#;
+
+    #[tokio::test]
+    async fn pstream_args_are_validated_without_running_code() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        for args in [
+            serde_json::json!({ "type": "movie" }),
+            serde_json::json!({ "tmdbId": 0, "type": "movie" }),
+            serde_json::json!({ "tmdbId": 550, "type": "clip" }),
+            serde_json::json!({ "tmdbId": 550, "type": "series" }),
+            serde_json::json!({ "tmdbId": 550, "type": "movie", "imdbId": "bad" }),
+        ] {
+            let error = service
+                .run(
+                    installed.id.clone(),
+                    "pstream.resolve".to_string(),
+                    Some(args),
+                )
+                .await
+                .expect_err("invalid args");
+            assert_eq!(error.code.as_str(), "VALIDATION");
+        }
+    }
+
+    #[tokio::test]
+    async fn pstream_run_drops_bad_rows_and_logs_warnings() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        let run = service
+            .run(
+                installed.id.clone(),
+                "pstream.resolve".to_string(),
+                Some(serde_json::json!({ "tmdbId": 550, "type": "movie", "imdbId": "tt0137523" })),
+            )
+            .await
+            .expect("pstream run");
+        assert_eq!(run.pstreams.len(), 1);
+        assert_eq!(run.embeds.len(), 1);
+        assert_eq!(run.dropped, 2);
+        assert!(run.pstreams[0].needs_proxy);
+        let logs = service
+            .logs(installed.id.clone(), Some(50))
+            .await
+            .expect("logs");
+        assert!(logs
+            .iter()
+            .any(|entry| entry.message.contains("dropped pstream")));
+    }
+
+    #[tokio::test]
+    async fn pstream_open_validates_a_handoff_url() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        let opened = service
+            .open(
+                installed.id.clone(),
+                "https://example.com/embed/1".to_string(),
+            )
+            .await
+            .expect("open");
+        assert_eq!(opened.display_host, "example.com");
+        let error = service
+            .open(installed.id.clone(), "http://192.168.1.20/x".to_string())
+            .await
+            .expect_err("private");
+        assert_eq!(error.code.as_str(), "EXT_DENIED");
     }
 }

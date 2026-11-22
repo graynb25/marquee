@@ -106,20 +106,21 @@ Validation rules:
 - `id` is 3 to 128 characters, lowercase reverse-DNS, starting with a letter.
   Dots, dashes and underscores are allowed.
 - `name` is 1 to 80 characters. `version` is `major.minor.patch`.
-- `apiVersion` must be `1.0`. `kind` must be `provider`. `entry` must be
-  `index.js`.
+- `apiVersion` must be `1.0` or `1.1`. `kind` must be `provider`. `entry` must be
+  `index.js`. `pstream` needs `1.1`.
 - `capabilities` is a non-empty, duplicate-free subset of `catalog`,
-  `metadata`, `availability` and `stream`. Unknown capabilities such as
-  `tracking` are rejected.
+  `metadata`, `availability`, `stream` and `pstream`. Unknown capabilities such as
+  `tracking` are rejected. `pstream` is opt-in and needs `apiVersion 1.1`.
 - `metadata.description` is 1 to 500 characters. `metadata.icon` is a safe
   relative file name. `metadata.homepage` is a public HTTPS URL.
 - `availability.regions` is an optional list of ISO 3166-1 alpha-2 codes,
   at most 40.
-- `stream.kinds` is a non-empty subset of `mp4` and `hls`.
+- `stream.kinds` is a non-empty subset of `mp4` and `hls`. It also gates
+  `pstream` kinds in slice 1.
 - `legal.kind` must be one of `public-domain`, `creative-commons`,
-  `user-library`, `official-free` or `local-files`. Values such as
-  `paid-service`, `drm` and `unknown` are rejected. Unknown manifest fields are
-  rejected.
+  `user-library`, `official-free`, `local-files` or `third-party-explicit`.
+  Values such as `paid-service`, `drm` and `unknown` are rejected. Unknown manifest fields are
+  rejected. `third-party-explicit` shows a warning in the permission sheet.
 - `permissions.storageKb` is 1 to 1024. One extension cannot use more than
   1 MB of storage.
 - `permissions.mediaOrigins` is 1 to 16 HTTPS host rules. The rule is an exact
@@ -147,7 +148,8 @@ globalThis.marquee = {
   "catalog.search"(args) {},
   "metadata.get"(args) {},
   "availability.list"() {},
-  "stream.resolve"(args) {}
+  "stream.resolve"(args) {},
+  "pstream.resolve"(args) {}
 };
 ```
 
@@ -163,6 +165,13 @@ required for each operation:
 | `metadata.get` | `metadata` | `{ "id": string }` | one `CatalogItem` |
 | `availability.list` | `availability` | `{}` | `{ "items": AvailabilityItem[] }` |
 | `stream.resolve` | `stream` | `{ "id": string }` | one `StreamItem` |
+| `pstream.resolve` | `pstream` | `{ "tmdbId": number, "type": "movie" \| "series", "season"?: number, "episode"?: number, "imdbId"?: string }` | `{ "streams": PstreamStream[], "embeds"?: string[] }` |
+
+`pstream.resolve` is opt-in. It needs `apiVersion 1.1` and the `pstream`
+capability. It uses the 15 second resolve deadline, 64 MB memory and 1 MB
+stack. Trust is computed by Rust. Sideload is `community`. No URL or code
+comes from the WebView. A source page opens only through `extension_open`
+after Rust validation.
 
 `CatalogItem`:
 
@@ -219,9 +228,47 @@ declared `stream.kinds` and must be allowed by `mediaOrigins`. The license label
 is required. A missing or invalid row returns `EXT_INVALID`; a host outside the
 manifest is `EXT_DENIED`.
 
+`PstreamStream`:
+
+```json
+{
+  "streams": [
+    {
+      "url": "https://example.com/video.mp4",
+      "kind": "mp4",
+      "headers": { "referer": "https://example.com/" },
+      "captions": [
+        { "url": "https://example.com/captions.vtt", "lang": "en", "label": "English" }
+      ]
+    }
+  ],
+  "embeds": ["https://example.com/embed/1"]
+}
+```
+
+Rules for `pstream.resolve` in slice 1:
+
+- Each playable URL must be public HTTPS with no userinfo, no non-default
+  port and no private host. It must sit inside `mediaOrigins`.
+- Each kind must be `mp4` or `hls` and must be declared in `stream.kinds`.
+- Headers are optional. Allowed keys are `accept`, `accept-language`,
+  `referer`, `origin` and `user-agent` only. At most 16 entries and 8 KB total.
+  Values strip CR, LF and NUL. Disallowed keys are stripped. No DRM headers,
+  no Widevine and no license proxying exist.
+- Captions are optional. Each caption URL must be public HTTPS inside
+  `mediaOrigins`. Captions map to WebVTT through the loopback proxy like Plex
+  text tracks. The WebView never fetches them direct with custom headers.
+- Streams with headers need the loopback proxy. The WebView never fetches
+  with custom headers direct. IP locked or CORS restricted streams go through
+  the proxy or they do not play.
+- No torrents in slice 1. Magnet and non-HTTPS URLs are dropped. No bundled
+  source list is shipped. The user installs one `.mqx` file.
+- Bad rows are dropped with a log line. A malformed whole result returns
+  `EXT_INVALID`. One bad row never crashes the app.
+
 Result validation happens in Rust after the runtime returns. The host trims
 strings, enforces length caps, rejects ids that are not strings, rejects
-non-HTTPS links and drops bad catalog or availability rows with a warning in
+non-HTTPS links and drops bad catalog, availability or pstream rows with a warning in
 the extension log. A malformed whole result is `EXT_INVALID`; one bad row never
 crashes the app.
 
@@ -232,7 +279,7 @@ runs. It is the only way out of QuickJS.
 
 | Global | API | Notes |
 |---|---|---|
-| `net` | `fetch(url, { method, headers, body })` | Public HTTPS, declared origins, `GET`/`POST`, headers `accept`, `accept-language`, `content-type`, 5 MB response cap, redirect recheck |
+| `net` | `fetch(url, { method, headers, body })` | Public HTTPS, declared origins, `GET`/`POST`, headers `accept`, `accept-language`, `content-type`, `referer`, `origin`, `user-agent`, 5 MB response cap, redirect recheck |
 | `html` | `select(html, selector)`, `attr(html, selector, name)` | Rust `scraper`; 4 MB input, 500 nodes, 64 KB text, 256 KB HTML, 64 attrs, 1 MB total, deadline checked |
 | `crypto` | `sha256(text)`, `hmac(key, data)`, `random(count)` | SHA-256 and HMAC-SHA256 hex, up to 4096 random bytes |
 | `base64` | `encode(text)`, `decode(text)` | UTF-8 strings only |
@@ -253,6 +300,7 @@ typed code and a short, safe message. The extension log keeps local diagnostics.
 |---|---|
 | Call deadline | 8 seconds |
 | `stream.resolve` deadline | 15 seconds |
+| `pstream.resolve` deadline | 15 seconds |
 | QuickJS memory | 64 MB |
 | QuickJS stack | 1 MB |
 | Host concurrency | 4 calls total, 1 call per extension id |
@@ -293,6 +341,7 @@ The interrupt handler stops a loop at the deadline. A memory failure maps to
 | `extension_toggle` | `{ extensionId, enabled }` | `ExtensionInfo` |
 | `extension_health` | `{ extensionId }` | `ExtensionHealth` |
 | `extension_run` | `{ extensionId, op, args? }` | `ExtensionRunResult` |
+| `extension_open` | `{ extensionId, externalUrl }` | `ExtensionOpenResult` |
 | `extension_logs` | `{ extensionId, limit? }` | `ExtensionLogEntry[]` |
 
 `ExtensionInfo` adds `source`, either `builtin` or `sideload`, alongside trust,
@@ -302,18 +351,24 @@ version, description, capabilities, legal kind, network flag, network hosts,
 media origins, storage quota, code and archive sizes, code SHA-256, icon
 presence, trust `community`, `existingId`, `existingTrust` and an update diff
 when the id is already installed. The page receives no file path back.
+The inspect sheet shows hosts and a warning for `third-party-explicit`.
 
 `extension_run` rejects any op outside the table in section 3, ignores unknown
 JSON fields, and cannot accept a URL, code string, path or manifest from the
 WebView. It loads the stored package by id, verifies the code hash, checks the
 enabled and trust state, then checks the capability. Built-in and community
 code go through the same host, bridge, deadlines, DPAPI storage and logs.
+`pstream.resolve` takes only TMDB and IMDb ids, never a URL.
+
+`extension_open` opens one source page in the browser. It validates the stored
+package and the public HTTPS handoff URL in Rust, then uses
+`tauri-plugin-opener`. The WebView never opens a link direct.
 
 ## 8. Errors
 
 | Code | Meaning |
 |---|---|
-| `EXT_TIMEOUT` | The extension exceeded 8 seconds, or 15 for a stream resolve |
+| `EXT_TIMEOUT` | The extension exceeded 8 seconds, or 15 for a stream or pstream resolve |
 | `EXT_OOM` | The QuickJS memory cap was hit |
 | `EXT_DENIED` | A capability, host, storage quota or media rule was denied |
 | `EXT_INVALID` | The package, manifest or result is not valid `.mqx` v1 |
@@ -331,14 +386,16 @@ malformed request.
 ## 9. Legal policy
 
 A package must declare a legal basis. The host accepts only catalog, metadata,
-availability and stream operations. A stream must have a license label and a
-public HTTPS media URL inside the declared media origins. The manifest validator
-rejects paid-service and DRM hosts even if they appear in `mediaOrigins`.
+availability, stream and pstream operations. A stream must have a license label and a
+public HTTPS media URL inside the declared media origins. A pstream row must
+meet the same origin rule plus the header and caption rules in section 3.
+The manifest validator rejects paid-service and DRM hosts even if they appear in `mediaOrigins`.
+No Widevine or license proxying exists. No torrents exist in slice 1.
 
 Sideloading does not relax that boundary. The inspect step validates the same
 manifest, the file picker accepts one `.mqx`, and install needs explicit
 consent. The permission sheet states that the package is unsigned, names the
-hosts and legal kind, and explains that QuickJS has no filesystem, process,
+hosts and legal kind, warns on `third-party-explicit`, and explains that QuickJS has no filesystem, process,
 environment or ambient network.
 
 Rejected by design:
@@ -348,6 +405,8 @@ Rejected by design:
 - Torrents, IPTV, `edl://` and arbitrary local paths.
 - Token access, credential sharing and tracking writes.
 - A public registry or remote code URL. This build has local sideload only.
+- A bundled source list. The user installs one `.mqx` file. No scraper URL is
+  shipped in code or docs.
 
 The built-in sample returns Night of the Living Dead from the Internet Archive,
 the Sintel trailer from W3C media examples under CC BY 3.0, and Flower from MDN
@@ -358,7 +417,10 @@ Unsigned and goes through the same inspect, consent and host path.
 
 ## 10. Next slice
 
-Sideload install is complete for this build. The next extension work is a
-rollback generation for a failed update, a developer `local` trust path behind
+Sideload install is complete for this build. Slice 1 of the pstream runner is
+complete: manifest `1.1` with `pstream` and `third-party-explicit`, the
+`pstream.resolve` contract, Rust validation, `extension_open` handoff and
+offline tests. The next extension work is a loopback proxy path for headered
+streams, a rollback generation for a failed update, a developer `local` trust path behind
 an explicit setting, and a signed curated registry with revocation in P1. No
 open registry, Plex extension or tracking capability is in scope.

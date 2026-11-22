@@ -92,6 +92,7 @@ pub fn run() {
             commands::extensions::extension_toggle,
             commands::extensions::extension_health,
             commands::extensions::extension_run,
+            commands::extensions::extension_open,
             commands::extensions::extension_logs,
             commands::media::media_server_add,
             commands::media::plex_pin_start,

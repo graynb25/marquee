@@ -7,6 +7,14 @@ use crate::ext::net::public_https_url;
 use crate::ext::package::ExtPackage;
 
 const MAX_ROWS: usize = 500;
+const MAX_PSTREAMS: usize = 100;
+const MAX_PSTREAM_EMBEDS: usize = 20;
+const MAX_PSTREAM_CAPTIONS: usize = 20;
+const MAX_PSTREAM_HEADERS: usize = 16;
+const MAX_PSTREAM_HEADER_BYTES: usize = 8 * 1024;
+const MAX_HEADER_VALUE_BYTES: usize = 1024;
+const MAX_CAPTION_LANG_BYTES: usize = 32;
+const MAX_CAPTION_LABEL_BYTES: usize = 200;
 const MAX_ID_BYTES: usize = 2048;
 const MAX_TITLE_BYTES: usize = 4096;
 const MAX_OVERVIEW_BYTES: usize = 32 * 1024;
@@ -56,6 +64,45 @@ pub struct StreamItem {
     pub source_page: String,
     #[serde(default)]
     pub source_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PstreamHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PstreamCaption {
+    pub url: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PstreamStream {
+    pub url: String,
+    pub kind: StreamKind,
+    #[serde(default)]
+    pub headers: Vec<PstreamHeader>,
+    #[serde(default)]
+    pub captions: Vec<PstreamCaption>,
+    #[serde(default)]
+    pub needs_proxy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PstreamResult {
+    #[serde(default)]
+    pub streams: Vec<PstreamStream>,
+    #[serde(default)]
+    pub embeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +238,224 @@ pub fn validate_stream(package: &ExtPackage, value: &Value) -> AppResult<StreamI
         license_label: label,
         ..stream
     })
+}
+
+pub fn validate_pstream(
+    package: &ExtPackage,
+    value: &Value,
+) -> AppResult<Validated<PstreamResult>> {
+    let streams = value
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::extension_invalid("pstream result has no streams array."))?;
+    let mut result = Validated {
+        value: PstreamResult {
+            streams: Vec::new(),
+            embeds: Vec::new(),
+        },
+        dropped: 0,
+        warnings: Vec::new(),
+    };
+    if streams.len() > MAX_PSTREAMS {
+        result.dropped += streams.len() - MAX_PSTREAMS;
+        result.warnings.push(format!(
+            "pstream result was truncated to {MAX_PSTREAMS} rows."
+        ));
+    }
+    for (index, row) in streams.iter().take(MAX_PSTREAMS).enumerate() {
+        match validate_pstream_row(package, row) {
+            Ok(stream) => result.value.streams.push(stream),
+            Err(reason) => {
+                result.dropped += 1;
+                result
+                    .warnings
+                    .push(format!("dropped pstream row {}: {reason}", index + 1));
+            }
+        }
+    }
+    let embeds = match value.get("embeds") {
+        None => Vec::new(),
+        Some(Value::Null) => Vec::new(),
+        Some(list) => list
+            .as_array()
+            .ok_or_else(|| AppError::extension_invalid("pstream embeds must be an array."))?
+            .clone(),
+    };
+    if embeds.len() > MAX_PSTREAM_EMBEDS {
+        result.dropped += embeds.len() - MAX_PSTREAM_EMBEDS;
+        result.warnings.push(format!(
+            "pstream embeds were truncated to {MAX_PSTREAM_EMBEDS} rows."
+        ));
+    }
+    for (index, raw) in embeds.iter().take(MAX_PSTREAM_EMBEDS).enumerate() {
+        match raw.as_str() {
+            Some(url) => {
+                let trimmed = url.trim();
+                if trimmed.len() > MAX_URL_BYTES || public_https_url(trimmed).is_none() {
+                    result.dropped += 1;
+                    result.warnings.push(format!(
+                        "dropped pstream embed {}: it is not public https.",
+                        index + 1
+                    ));
+                    continue;
+                }
+                result.value.embeds.push(trimmed.to_string());
+            }
+            None => {
+                result.dropped += 1;
+                result.warnings.push(format!(
+                    "dropped pstream embed {}: it is not a URL string.",
+                    index + 1
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn validate_pstream_row(package: &ExtPackage, row: &Value) -> Result<PstreamStream, String> {
+    let url = row
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("missing url")?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        return Err("url is not a safe length".to_string());
+    }
+    if trimmed.trim_start().starts_with('-') {
+        return Err("url is not safe".to_string());
+    }
+    if public_https_url(trimmed).is_none() {
+        return Err("url must be public https".to_string());
+    }
+    if !package.manifest.allows_media_url(trimmed) {
+        return Err("url is not in the manifest media origins".to_string());
+    }
+    let kind_raw = row
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or("missing kind")?;
+    let kind = match kind_raw {
+        "mp4" => StreamKind::Mp4,
+        "hls" => StreamKind::Hls,
+        _ => return Err("kind must be mp4 or hls".to_string()),
+    };
+    if !package.manifest.stream.kinds.contains(&kind) {
+        return Err("kind is not declared in the manifest".to_string());
+    }
+    let headers = validate_pstream_headers(row.get("headers"))?;
+    let captions = validate_pstream_captions(package, row.get("captions"))?;
+    let needs_proxy = !headers.is_empty();
+    Ok(PstreamStream {
+        url: trimmed.to_string(),
+        kind,
+        headers,
+        captions,
+        needs_proxy,
+    })
+}
+
+fn is_allowed_pstream_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept" | "accept-language" | "referer" | "origin" | "user-agent"
+    )
+}
+
+fn strip_header_value(raw: &str) -> String {
+    raw.replace(['\r', '\n', '\0'], "").trim().to_string()
+}
+
+fn validate_pstream_headers(raw: Option<&Value>) -> Result<Vec<PstreamHeader>, String> {
+    let Some(value) = raw else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let map = value.as_object().ok_or("headers must be an object")?;
+    if map.len() > MAX_PSTREAM_HEADERS {
+        return Err("too many headers".to_string());
+    }
+    let mut out = Vec::new();
+    let mut total: usize = 0;
+    for (key, val) in map {
+        let name = key.trim().to_ascii_lowercase();
+        if !is_allowed_pstream_header(&name) {
+            continue;
+        }
+        let text = val.as_str().ok_or("header value must be a string")?;
+        let cleaned = strip_header_value(text);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.len() > MAX_HEADER_VALUE_BYTES {
+            continue;
+        }
+        total += name.len() + cleaned.len();
+        if total > MAX_PSTREAM_HEADER_BYTES {
+            return Err("headers are larger than 8 KB".to_string());
+        }
+        out.push(PstreamHeader {
+            name,
+            value: cleaned,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_pstream_captions(
+    package: &ExtPackage,
+    raw: Option<&Value>,
+) -> Result<Vec<PstreamCaption>, String> {
+    let Some(value) = raw else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = value.as_array().ok_or("captions must be an array")?;
+    let mut out = Vec::new();
+    for entry in list.iter().take(MAX_PSTREAM_CAPTIONS) {
+        let Some(url) = entry.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_URL_BYTES
+            || public_https_url(trimmed).is_none()
+            || !package.manifest.allows_media_url(trimmed)
+        {
+            continue;
+        }
+        let lang = entry
+            .get("lang")
+            .and_then(Value::as_str)
+            .map(|v| v.trim().chars().take(32).collect::<String>())
+            .unwrap_or_default();
+        if lang.len() > MAX_CAPTION_LANG_BYTES {
+            continue;
+        }
+        let label = entry
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.chars().take(MAX_CAPTION_LABEL_BYTES).collect::<String>())
+            .unwrap_or_else(|| {
+                if lang.is_empty() {
+                    "Subtitles".to_string()
+                } else {
+                    lang.clone()
+                }
+            });
+        out.push(PstreamCaption {
+            url: trimmed.to_string(),
+            lang,
+            label,
+        });
+    }
+    Ok(out)
 }
 
 pub fn validate_health_value(value: &Value) -> (bool, String) {
@@ -454,5 +719,98 @@ mod tests {
         no_license["kind"] = json!("mp4");
         no_license["licenseLabel"] = json!("");
         assert!(validate_stream(&package, &no_license).is_err());
+    }
+
+    #[test]
+    fn pstream_keeps_good_rows_and_drops_bad_ones() {
+        let package = sample();
+        let value = json!({
+            "streams": [
+                {
+                    "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                    "kind": "mp4",
+                    "headers": { "referer": "https://media.w3.org/" },
+                    "captions": [
+                        {
+                            "url": "https://media.w3.org/2010/05/sintel/captions.vtt",
+                            "lang": "en",
+                            "label": "English"
+                        }
+                    ]
+                },
+                {
+                    "url": "https://evil.example/clip.mp4",
+                    "kind": "mp4"
+                },
+                {
+                    "url": "http://media.w3.org/trailer.mp4",
+                    "kind": "mp4"
+                }
+            ],
+            "embeds": ["https://media.w3.org/2010/05/sintel/", "http://bad.example/"]
+        });
+        let result = validate_pstream(&package, &value).expect("pstream");
+        assert_eq!(result.value.streams.len(), 1);
+        assert_eq!(result.value.streams[0].kind, StreamKind::Mp4);
+        assert!(result.value.streams[0].needs_proxy);
+        assert_eq!(result.value.streams[0].captions.len(), 1);
+        assert_eq!(result.value.embeds.len(), 1);
+        assert_eq!(result.dropped, 3);
+        assert_eq!(result.warnings.len(), 3);
+    }
+
+    #[test]
+    fn pstream_without_streams_is_invalid() {
+        let package = sample();
+        assert_eq!(
+            validate_pstream(&package, &json!({ "streams": "nope" }))
+                .expect_err("invalid")
+                .code
+                .as_str(),
+            "EXT_INVALID"
+        );
+        assert!(validate_pstream(&package, &json!({})).is_err());
+    }
+
+    #[test]
+    fn pstream_strips_headers_and_caps() {
+        let package = sample();
+        let value = json!({
+            "streams": [{
+                "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                "kind": "mp4",
+                "headers": {
+                    "referer": "https://media.w3.org/\r\n",
+                    "x-evil": "drop me",
+                    "origin": "https://media.w3.org"
+                }
+            }]
+        });
+        let result = validate_pstream(&package, &value).expect("headers");
+        assert_eq!(result.value.streams.len(), 1);
+        let headers = &result.value.streams[0].headers;
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|h| h.name != "x-evil"));
+        assert!(headers.iter().all(|h| !h.value.contains('\n')));
+    }
+
+    #[test]
+    fn pstream_rejects_too_many_headers() {
+        let package = sample();
+        let mut headers = serde_json::Map::new();
+        for i in 0..20 {
+            headers.insert(format!("x-{i}"), json!("v"));
+        }
+        headers.insert("referer".to_string(), json!("https://media.w3.org/"));
+        let value = json!({
+            "streams": [{
+                "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+                "kind": "mp4",
+                "headers": headers
+            }]
+        });
+        let result = validate_pstream(&package, &value).expect("checked");
+        assert_eq!(result.value.streams.len(), 0);
+        assert_eq!(result.dropped, 1);
     }
 }

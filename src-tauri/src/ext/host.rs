@@ -500,7 +500,12 @@ impl HostContext {
                 let lower = name.to_ascii_lowercase();
                 if !matches!(
                     lower.as_str(),
-                    "accept" | "accept-language" | "content-type"
+                    "accept"
+                        | "accept-language"
+                        | "content-type"
+                        | "referer"
+                        | "origin"
+                        | "user-agent"
                 ) {
                     return Err(BridgeError::new(
                         "BAD_OPTIONS",
@@ -1378,5 +1383,156 @@ mod tests {
         assert_eq!(truncate_utf8(&text, 8), "日日");
         assert_eq!(truncate_utf8("short", 100), "short");
         assert_eq!(truncate_utf8(&text, 0), "");
+    }
+
+    fn pstream_manifest() -> crate::ext::manifest::Manifest {
+        let mut manifest = valid_manifest();
+        manifest.api_version = "1.1".to_string();
+        manifest.capabilities = vec![Capability::Pstream];
+        manifest.permissions.network = true;
+        manifest
+    }
+
+    #[test]
+    fn pstream_uses_the_resolve_deadline() {
+        let limits = HostLimits::for_op(ExtensionOp::PstreamResolve);
+        assert_eq!(limits.timeout.as_secs(), RESOLVE_TIMEOUT_SECS);
+        assert_eq!(limits.memory_bytes, MEMORY_BYTES);
+        assert_eq!(limits.stack_bytes, STACK_BYTES);
+    }
+
+    #[test]
+    fn pstream_returns_streams_and_embeds() {
+        let package = package_with(
+            r#"
+            globalThis.marquee = {
+              "pstream.resolve"(args) {
+                return {
+                  streams: [{
+                    url: "https://example.com/video.mp4",
+                    kind: "mp4",
+                    headers: { referer: "https://example.com/" },
+                    captions: []
+                  }],
+                  embeds: ["https://example.com/embed/1"]
+                };
+              }
+            };
+            "#,
+            pstream_manifest(),
+        );
+        let out = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie", "imdbId": "tt0137523" }),
+            &limits(2000, 8 * 1024 * 1024),
+        )
+        .expect("pstream");
+        let validated =
+            crate::ext::result::validate_pstream(&package, &out).expect("valid pstream");
+        assert_eq!(validated.value.streams.len(), 1);
+        assert_eq!(validated.value.embeds.len(), 1);
+        assert!(validated.value.streams[0].needs_proxy);
+    }
+
+    #[test]
+    fn pstream_timeout_returns_typed_error() {
+        let package = package_with(
+            "globalThis.marquee = { \"pstream.resolve\": () => { while (true) {} } };",
+            pstream_manifest(),
+        );
+        let error = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie" }),
+            &limits(100, 8 * 1024 * 1024),
+        )
+        .expect_err("timeout");
+        assert_eq!(error.code.as_str(), "EXT_TIMEOUT");
+    }
+
+    #[test]
+    fn pstream_oom_maps_cleanly() {
+        let package = package_with(
+            r#"
+            globalThis.marquee = {
+              "pstream.resolve"() {
+                const rows = [];
+                while (true) rows.push("x".repeat(1024 * 1024));
+              }
+            };
+            "#,
+            pstream_manifest(),
+        );
+        let error = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie" }),
+            &limits(2000, 2 * 1024 * 1024),
+        )
+        .expect_err("oom");
+        assert_eq!(error.code.as_str(), "EXT_OOM");
+    }
+
+    #[test]
+    fn pstream_needs_its_capability() {
+        let package = package("globalThis.marquee = {};");
+        let error = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie" }),
+            &limits(1000, 8 * 1024 * 1024),
+        )
+        .expect_err("denied");
+        assert_eq!(error.code.as_str(), "EXT_DENIED");
+    }
+
+    #[test]
+    fn redirect_to_undeclared_host_fails_closed() {
+        let manifest = pstream_manifest();
+        assert!(manifest.allows_media_url("https://example.com/video.mp4"));
+        assert!(!manifest.allows_media_url("https://other.example/video.mp4"));
+        let package = package_with(
+            r#"
+            globalThis.marquee = {
+              "pstream.resolve"() {
+                net.fetch("https://other.example/video.mp4");
+                return { streams: [] };
+              }
+            };
+            "#,
+            manifest,
+        );
+        let error = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie" }),
+            &limits(1000, 8 * 1024 * 1024),
+        )
+        .expect_err("denied");
+        assert_eq!(error.code.as_str(), "EXT_DENIED");
+    }
+
+    #[test]
+    fn malformed_pstream_result_is_invalid() {
+        let package = package_with(
+            r#"
+            globalThis.marquee = {
+              "pstream.resolve"() {
+                return { nope: true };
+              }
+            };
+            "#,
+            pstream_manifest(),
+        );
+        let out = run(
+            &package,
+            ExtensionOp::PstreamResolve,
+            serde_json::json!({ "tmdbId": 550, "type": "movie" }),
+            &limits(1000, 8 * 1024 * 1024),
+        )
+        .expect("runs");
+        let error = crate::ext::result::validate_pstream(&package, &out).expect_err("invalid");
+        assert_eq!(error.code.as_str(), "EXT_INVALID");
     }
 }

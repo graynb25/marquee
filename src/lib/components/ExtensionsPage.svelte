@@ -468,12 +468,15 @@
         return "Official free";
       case "local-files":
         return "Local files";
+      case "third-party-explicit":
+        return "Third party explicit";
       default:
         return "Unknown";
     }
   }
 
   function capabilityLabel(capability: string): string {
+    if (capability === "pstream") return "Pstream";
     return capability.charAt(0).toUpperCase() + capability.slice(1);
   }
 
@@ -532,7 +535,7 @@
       </div>
       <h1 class="page-title">Extensions</h1>
       <p class="subtitle">
-        A narrow QuickJS host for legal catalogues, metadata and stream plans.
+        A narrow QuickJS host for legal catalogues, metadata, stream and pstream plans.
       </p>
     </div>
   </header>
@@ -1120,7 +1123,7 @@
             <p>The sandbox is enforced in Rust, not by the manifest.</p>
           </div>
         </div>
-        <div class="fact"><span>Deadline</span><span>8 s / 15 s for stream</span></div>
+        <div class="fact"><span>Deadline</span><span>8 s / 15 s for stream and pstream</span></div>
         <div class="fact"><span>Memory</span><span class="num">64 MB</span></div>
         <div class="fact"><span>Stack</span><span class="num">1 MB</span></div>
         <div class="fact"><span>Isolation</span><span>Fresh runtime per call</span></div>
@@ -1136,8 +1139,9 @@
           </div>
         </div>
         <p class="panel-note">
-          Only catalog, metadata, availability and stream operations exist. A
-          stream must be an allowlisted HTTPS media URL with a license label.
+          Only catalog, metadata, availability, stream and pstream operations
+          exist. A stream must be an allowlisted HTTPS media URL with a license
+          label. Pstream streams with custom headers need the loopback proxy.
           There is no DRM, paid-service stream, torrent, filesystem, process,
           environment or ambient network access.
         </p>

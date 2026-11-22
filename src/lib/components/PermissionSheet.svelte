@@ -94,6 +94,8 @@
         return "Official free";
       case "local-files":
         return "Local files";
+      case "third-party-explicit":
+        return "Third party explicit";
       default:
         return "Unknown";
     }
@@ -171,14 +173,15 @@
               file you choose: community and unsigned. No publisher signature or
               review is attached. The code runs in the QuickJS sandbox without a
               filesystem, a process, the environment or ambient network access.
-              It can only return catalog, metadata and stream data inside the
-              permissions below.
+              It can only return catalog, metadata, availability, stream and
+              pstream data inside the permissions below.
             {:else}
               Marquee computed its trust from the file you chose: community and
               unsigned. No publisher signature or review is attached. The code
               runs in the QuickJS sandbox without a filesystem, a process, the
               environment or ambient network access. It can only return catalog,
-              metadata and stream data inside the permissions below.
+              metadata, availability, stream and pstream data inside the
+              permissions below.
             {/if}
           </p>
         </div>
@@ -190,6 +193,17 @@
           <p>
             This id belongs to a built-in package. A sideload cannot replace or
             remove it. Choose a package with a different id.
+          </p>
+        </div>
+      {/if}
+
+      {#if inspection.legalKind === "third-party-explicit"}
+        <div class="callout warning" role="note">
+          <Icon name="alert" size={16} />
+          <p>
+            Third party explicit source. Only install from a publisher you trust.
+            Review every host below. Streams may carry custom headers and need
+            the loopback proxy. No DRM bypass is allowed.
           </p>
         </div>
       {/if}

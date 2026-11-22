@@ -1,9 +1,12 @@
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::ext::install::ExtensionInspect;
-use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionRunResult};
+use crate::ext::service::{
+    ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionOpenResult, ExtensionRunResult,
+};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -58,6 +61,20 @@ pub async fn extension_run(
     state: State<'_, AppState>,
 ) -> AppResult<ExtensionRunResult> {
     state.extensions.run(extension_id, op, args).await
+}
+
+#[tauri::command]
+pub async fn extension_open(
+    extension_id: String,
+    external_url: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<ExtensionOpenResult> {
+    let resolved = state.extensions.open(extension_id, external_url).await?;
+    app.opener()
+        .open_url(resolved.url.clone(), None::<&str>)
+        .map_err(|_| AppError::opener_error("Your default browser could not be opened."))?;
+    Ok(resolved)
 }
 
 #[tauri::command]

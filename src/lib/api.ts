@@ -672,20 +672,27 @@ export type DemoJellyfinState = "connected" | "empty" | "setup";
 export type DemoPlexState = "connected" | "empty" | "setup";
 
 export type ExtensionTrust = "builtin" | "verified" | "community" | "local";
-export type ExtensionCapability = "catalog" | "metadata" | "availability" | "stream";
+export type ExtensionCapability =
+  | "catalog"
+  | "metadata"
+  | "availability"
+  | "stream"
+  | "pstream";
 export type ExtensionOp =
   | "health.check"
   | "catalog.list"
   | "catalog.search"
   | "metadata.get"
   | "availability.list"
-  | "stream.resolve";
+  | "stream.resolve"
+  | "pstream.resolve";
 export type ExtensionLegalKind =
   | "public-domain"
   | "creative-commons"
   | "user-library"
   | "official-free"
   | "local-files"
+  | "third-party-explicit"
   | "unknown";
 
 export interface ExtensionHealth {
@@ -790,6 +797,25 @@ export interface ExtensionStream {
   sourceName: string;
 }
 
+export interface PstreamHeader {
+  name: string;
+  value: string;
+}
+
+export interface PstreamCaption {
+  url: string;
+  lang: string;
+  label: string;
+}
+
+export interface PstreamStream {
+  url: string;
+  kind: "mp4" | "hls";
+  headers: PstreamHeader[];
+  captions: PstreamCaption[];
+  needsProxy: boolean;
+}
+
 export interface ExtensionRunResult {
   extensionId: string;
   op: ExtensionOp;
@@ -797,6 +823,8 @@ export interface ExtensionRunResult {
   availability: ExtensionAvailabilityItem[];
   metadata: ExtensionCatalogItem | null;
   stream: ExtensionStream | null;
+  pstreams: PstreamStream[];
+  embeds: string[];
   health: ExtensionHealth | null;
   dropped: number;
 }
@@ -1211,6 +1239,8 @@ function previewExtensionRun(
     availability: [],
     metadata: null,
     stream: null,
+    pstreams: [],
+    embeds: [],
     health: null,
     dropped: 0,
   };
@@ -1257,6 +1287,9 @@ function previewExtensionRun(
       previewExtensionLog(extensionId, "info", `stream.resolve returned an allowlisted https mp4 for ${stream.id}.`);
       break;
     }
+    case "pstream.resolve":
+      previewExtensionLog(extensionId, "info", "pstream.resolve is desktop only in this preview.");
+      break;
     case "health.check":
       throw previewExtensionError("Use the Health check control for a health result.");
   }
@@ -1804,6 +1837,39 @@ export async function extensionRun(
     extensionId,
     op,
     args: args ?? null,
+  });
+}
+
+export async function extensionOpen(
+  extensionId: string,
+  externalUrl: string,
+): Promise<PlayerSourceOpenResult> {
+  const trimmed = externalUrl.trim();
+  if (!isTauri()) {
+    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
+    if (!opened) {
+      throw new ApiCallError({
+        code: "OPENER_ERROR",
+        message: "The browser blocked the new tab. Allow pop-ups and try again.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    try {
+      opened.opener = null;
+    } catch {
+      // Cross origin windows may refuse the assignment. The tab is open.
+    }
+    let displayHost = "the extension service";
+    try {
+      displayHost = new URL(trimmed).hostname;
+    } catch {
+      // Keep the fallback host when the URL cannot parse here. Rust validates.
+    }
+    return { url: trimmed, displayHost };
+  }
+  return call<PlayerSourceOpenResult>("extension_open", {
+    extensionId,
+    externalUrl: trimmed,
   });
 }
 
