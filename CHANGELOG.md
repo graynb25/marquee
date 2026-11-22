@@ -3,12 +3,57 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.89.0` is the 89th commit. It contains the Plex sign-in and transcode
-fallback commits below plus this release commit. The 0.86.0 section records Plex
-text subtitles and search, 0.83.0 the Plex JSON metadata fix, 0.81.0 Plex HLS
-transcoding, 0.76.0 Plex direct playback, 0.72.0 the My List fix, 0.70.0 Plex
-browsing, 0.66.0 the image cache, 0.62.0 the sideload flow, and 0.55.0 the 54
-commits before the first release.
+`0.91.0` is the 91st commit. It contains the Plex image subtitle burn-in commit
+below plus this release commit. The 0.89.0 section records Plex sign-in and the
+transcode fallback, 0.86.0 Plex text subtitles and search, 0.83.0 the Plex JSON
+metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback, 0.72.0
+the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the
+sideload flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.91.0 - 2026-11-21
+
+### Added
+
+- Plex image subtitle tracks (PGS, VOBSUB and DVD subtitles) travel in direct
+  and HLS plans as burn-in entries with no fetchable URL. Text subtitle behavior
+  is unchanged.
+- Selecting an image track re-plans the item as a Plex HLS transcode at the
+  current position with `subtitles=burn` and `subtitleStreamID=<id>`. Selecting
+  Off or a text track clears the burn decision and reloads the normal plan at
+  the same position.
+- The player menu labels image tracks as Burn-in and never attaches them as
+  `<track>` elements. Progress, keyboard controls, timeline and stop survive a
+  re-plan.
+- The proxy validates burn and none subtitle decisions and forwards the active
+  `X-Plex-Session-Identifier`, so a burn-in decision does not leak into a later
+  normal transcode.
+
+### Verified
+
+- Real Plex 1.43.5 direct MP4 test: normal direct play, then Burn-in started HLS
+  with `subtitles=burn&subtitleStreamID=14&offset=3`. The burned text was
+  visible, the menu marked the image track active, keyboard seek still worked,
+  a text track re-planned back to direct play with 5 WebVTT cues, and Off
+  returned to direct play at the same position.
+- Real Plex 1.43.5 HLS MKV test: selecting Burn-in stopped the old session and
+  started a new one with `subtitles=burn&subtitleStreamID=9&offset=3`. The image
+  subtitle was visible. Off started a normal HLS session at the current position
+  with `subtitles=none` and no burned subtitle. Timeline, stopped and scrobble
+  still reported.
+- The real Plex token was not present in the SQLite database, app log or Plex
+  log. Plans and proxy URLs contain only the random proxy path and transcode
+  session.
+
+### Deferred
+
+- Jellyfin image subtitle burn-in, Plex next-up, a real in-app Plex sign-in
+  completion, an XML-only Plex server, Jellyfin transcoding and libmpv.
+
+### Commit trail
+
+- `630be95` feat: add Plex image subtitle burn-in
+
+The release commit adds this section and the version and README changes.
 
 ## 0.89.0 - 2026-11-21
 
