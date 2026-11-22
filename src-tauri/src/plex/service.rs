@@ -133,11 +133,9 @@ impl PlexService {
                     "Plex searches are limited to 200 characters.",
                 ));
             }
-            return Err(AppError::media_server_invalid(
-                "Plex search is not wired yet. Browse a library for now.",
-            ));
         }
 
+        let start = (page - 1) * per_page;
         let key = format!(
             "{}|{}|{}|{}|{}",
             server.id,
@@ -151,8 +149,28 @@ impl PlexService {
         }
 
         let client = client_for(server, version)?;
+        if let Some(query) = query.as_deref() {
+            // Plex limits the search per hub, not by global page. Read the
+            // largest page it supports and paginate the flattened result here.
+            let raw = client.search(token, query, 100).await?;
+            let start_index = start.min(raw.items.len() as i64) as usize;
+            let end_index = (start + per_page).min(raw.items.len() as i64) as usize;
+            let result = MediaItemPage {
+                server_id: server.id.clone(),
+                parent_id: None,
+                parent: None,
+                items: raw.items[start_index..end_index].to_vec(),
+                page,
+                has_next: start + per_page < raw.total,
+                total: raw.total,
+                source: "Plex".to_string(),
+                stale: false,
+                fetched_at: now_secs(),
+            };
+            self.store_page(key, result.clone());
+            return Ok(result);
+        }
         let sections = self.sections(server, token, version).await?;
-        let start = (page - 1) * per_page;
 
         let (parent, items, total) = match parent_id.as_deref() {
             None => {
@@ -915,6 +933,73 @@ mod tests {
             .expect("cached");
         assert_eq!(cached.items.len(), 1);
         assert_eq!(mock.requests().len(), before);
+    }
+
+    #[tokio::test]
+    async fn search_returns_a_flat_page_without_sections() {
+        let mock = MockJellyfin::start(|request| {
+            if request.path.starts_with("/hubs/search?") {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":1,"Hub":[
+                        {"type":"movie","title":"Movies","size":2,"Metadata":[
+                          {"ratingKey":"1","type":"movie","title":"Marquee Direct Play Test","year":2026},
+                          {"ratingKey":"2","type":"movie","title":"Marquee Transcode Test","year":2026}
+                        ]}
+                    ]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let page = service
+            .browse(
+                &row,
+                "tok",
+                &MediaServerBrowseInput {
+                    server_id: "px_test".to_string(),
+                    query: Some("Marquee".to_string()),
+                    per_page: Some(10),
+                    ..MediaServerBrowseInput::default()
+                },
+                "0.67.0",
+            )
+            .await
+            .expect("search");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total, 2);
+        assert!(page.parent.is_none());
+        assert_eq!(page.source, "Plex");
+        let paths: Vec<String> = mock
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert!(paths.iter().any(|path| path.starts_with("/hubs/search?")));
+        assert!(!paths
+            .iter()
+            .any(|path| path.starts_with("/library/sections")));
+
+        let second = service
+            .browse(
+                &row,
+                "tok",
+                &MediaServerBrowseInput {
+                    server_id: "px_test".to_string(),
+                    query: Some("Marquee".to_string()),
+                    page: Some(2),
+                    per_page: Some(1),
+                    ..MediaServerBrowseInput::default()
+                },
+                "0.67.0",
+            )
+            .await
+            .expect("search page two");
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].item_id, "2");
+        assert!(!second.has_next);
     }
 
     #[tokio::test]

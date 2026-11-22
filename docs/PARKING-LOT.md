@@ -3,11 +3,11 @@
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
 playback, authenticated images and progress, Plex connection, library browsing,
-direct-play playback, Plex HLS transcoding and Plex text subtitles verified
-against a real Plex Media Server 1.43.5, timeline and scrobble, playback quality
-selection, the TMDB disk image cache, and the QuickJS extension foundation with
-`.mqx` sideload are on `master`. Jellyfin transcoding, Plex PIN/JWT and Plex
-search are not. A local
+direct-play playback, Plex HLS transcoding, Plex text subtitles and Plex search
+verified against a real Plex Media Server 1.43.5, timeline and scrobble,
+playback quality selection, the TMDB disk image cache, and the QuickJS extension
+foundation with `.mqx` sideload are on `master`. Jellyfin transcoding and Plex
+PIN/JWT are not. A local
 Plex test server (`Marquee Test Server`) and the dev app are running for
 verification; the test clips live in `D:\Data\Dev\PlexTest\Movies`.
 
@@ -328,12 +328,12 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Plex is verified against a real server for connect, browse, direct play,
-   HLS start, child playlist, segments, timeline, scrobble, stop on back, stop
-   on end and text subtitles on both paths. Add hls.js level selection and Plex
-   image subtitle burn-in, then verify offset resume with a nonzero server
-   position, a failed start and an XML-only server. Keep PIN/JWT and Plex search
-   deferred.
+1. Plex is verified against a real server for connect, browse, search, direct
+   play, HLS start, child playlist, segments, offset resume, timeline, scrobble,
+   stop on back, stop on end and text subtitles on both paths. Add Plex image
+   subtitle burn-in, then verify a real failed transcode start and an XML-only
+   server. Plex HLS returns one variant, so an hls.js level picker has nothing
+   to select. Keep PIN/JWT deferred.
 2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
    the transcode panel against a real Jellyfin server.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
@@ -361,10 +361,11 @@ otherwise.
   on each view. Only TMDB artwork is written to the disk cache.
 - No Jellyfin transcoding, hls.js level selection, image subtitle burn-in or
   libmpv. A Jellyfin file outside the direct-play matrix opens in Jellyfin. Plex
-  HLS transcodes play one `Transcoded` option. Plex text subtitle tracks work
-  on direct play and HLS; Plex image subtitles such as PGS and VOBSUB and
-  burn-in are not wired. Plex PIN/JWT and Plex search are not implemented. The
-  current player is HTML5 MP4 and WebM plus hls.js for Plex HLS in the WebView.
+  HLS transcodes play one `Transcoded` option; Plex returns one variant for the
+  current query, so there is no level picker. Plex text subtitle tracks work on
+  direct play and HLS; Plex image subtitles such as PGS and VOBSUB and burn-in
+  are not wired. Plex PIN/JWT is not implemented. The current player is HTML5
+  MP4 and WebM plus hls.js for Plex HLS in the WebView.
 - Plex HLS resume relies on the server `offset` and a post-load seek. If Plex
   ignores both, the transcode starts at zero; the local progress row and
   direct-play resume are not changed.
@@ -378,8 +379,12 @@ otherwise.
   HLS: the English SRT track appears, renders above the control bar, and can be
   disabled. The proxy converts SRT to WebVTT and sends the token only in the
   header. Plex image subtitles and burn-in remain unverified.
-- Plex browse does not accept a query yet; the command returns a typed message
-  that Plex search is not wired yet. Plex next-up and Continue are not wired.
+- Plex search is verified against the real server: "Marquee" returned both test
+  movies, Clear restored the library, and a no-match query showed the empty
+  state. HLS resume with a saved 20 second position carried `offset=20` and
+  started at 20.25 seconds.
+- Plex search is capped at 100 titles and does not page beyond that. Plex
+  next-up and Continue are not wired.
 - No extension rollback generation, signed registry, revocation or developer
   `local` trust. Local `.mqx` install, same-id update, enable, disable and remove
   are implemented. The desktop install flow has not been exercised through a

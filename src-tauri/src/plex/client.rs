@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -265,6 +265,35 @@ impl PlexClient {
             .into_iter()
             .filter_map(|node| self.map_item(node, fallback))
             .collect();
+        Ok(RawPage { items, total })
+    }
+
+    /// Plex search returns hubs, each with Metadata or Directory items. Flatten
+    /// the movie, show, season and episode hubs into one page and drop
+    /// duplicates that appear in more than one hub.
+    pub async fn search(&self, token: &str, query: &str, limit: i64) -> AppResult<RawPage> {
+        let container = self
+            .get_container(
+                token,
+                "hubs/search",
+                &[
+                    ("query", query.to_string()),
+                    ("limit", limit.clamp(1, 100).to_string()),
+                ],
+            )
+            .await?;
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        for hub in container.children_named(&["Hub"]) {
+            for node in hub.children_named(&["Metadata", "Directory", "Video"]) {
+                if let Some(item) = self.map_item(node, "movie") {
+                    if seen.insert(item.item_id.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+        let total = items.len() as i64;
         Ok(RawPage { items, total })
     }
 
@@ -1407,6 +1436,45 @@ mod tests {
             Some("tok")
         );
         assert!(!item_request.path.contains("tok"));
+    }
+
+    #[tokio::test]
+    async fn search_flattens_hubs_and_drops_duplicates() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/hubs/search?") {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"size":2,"Hub":[
+                        {"type":"movie","title":"Movies","size":2,"Metadata":[
+                          {"ratingKey":"1","type":"movie","title":"Marquee Direct Play Test","year":2026},
+                          {"ratingKey":"2","type":"movie","title":"Marquee Transcode Test","year":2026}
+                        ]},
+                        {"type":"show","title":"Shows","size":1,"Metadata":[
+                          {"ratingKey":"1","type":"movie","title":"Duplicate"}
+                        ]}
+                    ]}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let page = client(&server)
+            .search("plex-secret-123", "Marquee", 20)
+            .await
+            .expect("search");
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].item_id, "1");
+        assert_eq!(page.items[1].item_id, "2");
+        assert_eq!(page.items[0].kind, "movie");
+        let request = server.requests().pop().expect("search request");
+        assert!(request.path.contains("query=Marquee"));
+        assert!(request.path.contains("limit=20"));
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert!(!request.path.contains("plex-secret-123"));
     }
 
     #[tokio::test]

@@ -33,6 +33,8 @@
   let page = $state(1);
   let hasNext = $state(false);
   let total = $state(0);
+  let query = $state("");
+  let search = $state("");
   let seq = 0;
   let seenEpoch = 0;
 
@@ -76,6 +78,8 @@
     const epoch = app.plexEpoch;
     if (epoch === seenEpoch) return;
     seenEpoch = epoch;
+    search = "";
+    query = "";
     void ensure(true);
   });
 
@@ -161,16 +165,84 @@
     }
   }
 
+  async function loadSearchPage(
+    forServer: string,
+    term: string,
+    append: boolean,
+    run = seq,
+  ): Promise<void> {
+    if (!append) {
+      status = "loading";
+      items = [];
+    } else {
+      loadingMore = true;
+    }
+    try {
+      const payload = await mediaServerBrowse({
+        serverId: forServer,
+        query: term,
+        page: append ? page + 1 : 1,
+        perPage: 40,
+      });
+      if (run !== seq) return;
+      items = append ? [...items, ...payload.items] : payload.items;
+      total = payload.total;
+      hasNext = payload.hasNext;
+      page = payload.page;
+      status = "ready";
+      error = "";
+    } catch (cause) {
+      if (run !== seq) return;
+      error = describeApiError(cause);
+      status = items.length > 0 ? "ready" : "error";
+    } finally {
+      if (run === seq) loadingMore = false;
+    }
+  }
+
+  async function runSearch(term: string): Promise<void> {
+    const next = server;
+    const value = term.trim();
+    if (!next) return;
+    if (!value) {
+      clearSearch();
+      return;
+    }
+    search = value;
+    query = value;
+    await loadSearchPage(next.id, value, false, ++seq);
+  }
+
+  function clearSearch(): void {
+    search = "";
+    query = "";
+    if (!server) {
+      void ensure(true);
+      return;
+    }
+    if (selectedLibraryId) {
+      const run = ++seq;
+      void loadLibrary(server.id, selectedLibraryId, false, run);
+    } else {
+      void ensure(true);
+    }
+  }
+
   function selectLibrary(libraryId: string): void {
     if (!server || libraryId === selectedLibraryId) return;
+    search = "";
+    query = "";
     selectedLibraryId = libraryId;
-    void loadLibrary(server.id, libraryId, false);
+    const run = ++seq;
+    void loadLibrary(server.id, libraryId, false, run);
   }
 
   function selectServer(id: string): void {
     if (id === serverId) return;
     serverId = id;
     selectedLibraryId = "";
+    search = "";
+    query = "";
     void ensure(true);
   }
 
@@ -180,11 +252,20 @@
 
   async function refresh(): Promise<void> {
     await app.refreshMediaServers();
+    if (search) {
+      await runSearch(search);
+      return;
+    }
     await ensure(true);
   }
 
   function loadMore(): void {
-    if (!server || !selectedLibraryId || loadingMore) return;
+    if (!server || loadingMore) return;
+    if (search) {
+      void loadSearchPage(server.id, search, true);
+      return;
+    }
+    if (!selectedLibraryId) return;
     void loadLibrary(server.id, selectedLibraryId, true);
   }
 
@@ -287,6 +368,39 @@
     </div>
   {/if}
 
+  {#if desktop}
+    <form
+      class="search-bar"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void runSearch(query);
+      }}
+    >
+      <Icon name="search" size={17} />
+      <input
+        type="search"
+        bind:value={query}
+        placeholder="Search this Plex server"
+        aria-label="Search this Plex server"
+        spellcheck="false"
+        disabled={status === "loading"}
+      />
+      {#if search}
+        <button type="button" class="button-line" onclick={clearSearch}>
+          Clear
+        </button>
+      {:else}
+        <button
+          type="submit"
+          class="button-line"
+          disabled={!query.trim() || status === "loading"}
+        >
+          Search
+        </button>
+      {/if}
+    </form>
+  {/if}
+
   {#if libraries.length > 0}
     <div class="libraries" role="group" aria-label="Plex libraries">
       {#each libraries as library (library.id)}
@@ -303,7 +417,11 @@
   {/if}
 
   <p class="library-meta">
-    {#if selectedLibrary}
+    {#if search}
+      Search results for <b>{search}</b>
+      {#if total > 0} · <span class="num">{total}</span> results{/if}
+      {#if server} · {hostFromUrl(server.baseUrl)}{/if}
+    {:else if selectedLibrary}
       {selectedLibrary.title}
       {#if total > 0} · <span class="num">{total}</span> items{/if}
       {#if server} · {hostFromUrl(server.baseUrl)}{/if}
@@ -317,13 +435,19 @@
     <div class="skeleton-wrap"><SkeletonRail variant="poster" count={8} /></div>
   {:else if items.length === 0}
     <PageEmpty
-      icon="server"
-      title={libraryKind === "show" ? "No shows in this Plex library" : "This Plex library is empty"}
-      body={selectedLibrary
-        ? `Marquee found no ${libraryKind === "show" ? "series" : "films"} in ${selectedLibrary.title}. Add media to Plex or choose another library.`
-        : "Marquee found no movie or show libraries on this Plex server. Check the Plex libraries and try again."}
-      primaryLabel="Refresh"
-      onPrimary={retry}
+      icon={search ? "search" : "server"}
+      title={search
+        ? "No Plex results"
+        : libraryKind === "show"
+          ? "No shows in this Plex library"
+          : "This Plex library is empty"}
+      body={search
+        ? `No titles matched "${search}" on this server. Try another title or clear the search.`
+        : selectedLibrary
+          ? `Marquee found no ${libraryKind === "show" ? "series" : "films"} in ${selectedLibrary.title}. Add media to Plex or choose another library.`
+          : "Marquee found no movie or show libraries on this Plex server. Check the Plex libraries and try again."}
+      primaryLabel={search ? "Clear search" : "Refresh"}
+      onPrimary={search ? clearSearch : retry}
       secondaryLabel="Manage server"
       onSecondary={openSettings}
     />
@@ -512,6 +636,46 @@
 
   .notice-wrap {
     margin-top: 16px;
+  }
+
+  .search-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 14px;
+    padding: 5px 7px 5px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--muted);
+    transition: border-color 150ms ease-out;
+  }
+
+  .search-bar:focus-within {
+    border-color: var(--line-strong);
+  }
+
+  .search-bar input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .search-bar input:focus {
+    outline: none;
+  }
+
+  .search-bar input::placeholder {
+    color: var(--muted);
+  }
+
+  .search-bar .button-line {
+    min-height: 32px;
+    padding: 5px 11px;
   }
 
   .libraries {

@@ -41,7 +41,7 @@ Current build: **0.83.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
 - **Know where to watch.** Included, free, rent and buy offers with provider marks and allowlisted official links. No invented prices or quality badges.
 - **Track.** My List, progress, episode marks, history, Continue Watching and a weekly calendar.
-- **Watch what you own.** Jellyfin and Plex connection, library browsing, and MP4/WebM playback through a loopback proxy. Plex plays browser-compatible files directly and starts a server-side HLS transcode for the rest. Jellyfin files that need transcoding show an honest handoff.
+- **Watch what you own.** Jellyfin and Plex connection, library browsing, Plex search, and MP4/WebM playback through a loopback proxy. Plex plays browser-compatible files directly and starts a server-side HLS transcode for the rest. Jellyfin files that need transcoding show an honest handoff.
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
@@ -107,7 +107,7 @@ The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo cata
 
 Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, resume, timeline, scrobble and stop. Still open: live Jellyfin verification, Plex PIN/JWT sign-in and search, hls.js level selection and Plex image subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
+Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, search, resume, timeline, scrobble and stop. Still open: live Jellyfin verification, Plex PIN/JWT sign-in, Plex image subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 

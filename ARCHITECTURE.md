@@ -215,6 +215,9 @@ completion rule marks the film watched at 90 percent.
    when Plex returns it and XML otherwise, parsed into one neutral node shape.
    Plex JSON names item arrays `Metadata`, while XML uses `Video` or
    `Directory`; the client accepts all three. Every `ratingKey` stays TEXT.
+   Search calls `/hubs/search?query=<q>&limit=100`, flattens the movie, show,
+   season and episode hubs, drops duplicate rating keys and pages the flat
+   result locally. Search returns at most 100 titles.
 4. Pages and section lists are cached in memory for 30 seconds and persisted to
    `media_items` with `library_type` on a section row. Section counts are stored
    on `media_servers`.
@@ -326,8 +329,8 @@ current commits, sets the version to the next commit count and syncs the files.
   Range forwarding, playback plans, quality selection, the Plex client and
   section mapping, JSON and XML Plex parsing including `Metadata` item arrays,
   Plex image, media part and text subtitle paths, Plex direct-play selection,
-  text subtitle mapping and SRT to WebVTT conversion, Plex HLS
-  transcode plans, playlist rewriting,
+  text subtitle mapping and SRT to WebVTT conversion, Plex search hub
+  flattening and deduplication, Plex HLS transcode plans, playlist rewriting,
   session-scoped transcode proxy paths, Range forwarding, transcode stop,
   resume merge, timeline and scrobble payloads, the image cache and the QuickJS
   host.
@@ -344,7 +347,11 @@ current commits, sets the version to the next commit count and syncs the files.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.
-- Plex PIN/JWT sign-in and Plex search are not wired.
+- Plex HLS returns one variant for the current universal transcode query, so
+  there is no hls.js level picker. A bitrate picker would need a new transcode
+  profile and a session restart.
+- Plex PIN/JWT sign-in is not wired. Plex search is wired and capped at 100
+  results.
 - No Trakt or AniList sync yet.
 - The TMDB image cache is implemented. Jellyfin and Plex images still come from
   the live proxy and are not stored on disk. No blurhash or dominant-color paint

@@ -451,8 +451,9 @@ For Plex:
    `/library/metadata/{key}/allLeaves`, and return every episode with its season
    and episode number. A season returns its children; a movie returns no
    children.
-4. A query returns `MEDIA_SERVER_INVALID` with "Plex search is not wired yet."
-   Plex search is deferred.
+4. A query calls `/hubs/search?query=<q>&limit=100`, flattens the movie, show,
+   season and episode hubs, drops duplicate rating keys, and pages the flat list
+   locally. A search page has no parent and returns at most 100 titles.
 
 Plex responses are read as JSON when the server returns it and as XML otherwise.
 One neutral node parser keeps every `ratingKey` as TEXT. Pages and section lists
@@ -486,7 +487,8 @@ zero. A part outside that matrix starts a Plex universal HLS transcode instead:
 the plan has `kind: "hls"`, one `Transcoded` variant over the proxy, a random
 `playSessionId` and the same resume position. A transcode that cannot start
 returns `PLEX_TRANSCODE_FAILED` with a token-free Plex web item link. No token
-is returned, and Plex search remains deferred.
+is returned. Plex search uses the browse query shape above; PIN/JWT sign-in is
+still deferred.
 
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
@@ -757,7 +759,8 @@ item page on the stored Plex web app, for example
 The player shows "This file needs transcoding" and an "Open in Plex" button.
 `media_playback_open` validates the stored server and opens that link. An item
 with no media tree returns `PLEX_TRANSCODE_REQUIRED` with the same link. No
-token is returned. Plex PIN/JWT sign-in and Plex search remain deferred.
+token is returned. Plex search is implemented; Plex PIN/JWT sign-in remains
+deferred.
 
 `media_transcode_stop` calls
 `/video/:/transcode/universal/stop?session=<sessionId>` with the token header,
