@@ -72,6 +72,9 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
+| `plex_pin_start` | none | `PlexPinStart` |
+| `plex_pin_complete` | `{ pinId: string; allowPrivateNetwork: boolean }` | `MediaServerSummary` |
+| `plex_open_link` | none | `void` |
 | `media_server_test` | `{ serverId: string }` | `MediaServerHealth` |
 | `media_server_remove` | `{ serverId: string }` | `void` |
 | `media_server_browse` | `{ input: MediaServerBrowseInput }` | `MediaItemPage` |
@@ -369,6 +372,12 @@ type MediaServerBrowseInput = {
   perPage?: number;           // 1..100, default 40
 };
 
+type PlexPinStart = {
+  id: string;
+  code: string;               // 4 character code for plex.tv/link
+  expiresAt: string | null;
+};
+
 type MediaItemKind = "movie" | "series" | "season" | "episode" | "view" | "folder";
 
 type MediaItem = {
@@ -419,8 +428,11 @@ server row. Plex validates the pasted token, calls the server root or
 `/identity`, then `/library/sections`, and stores the token under
 `plex:<serverId>`. The Plex machine identifier is the stored `userId`, and the
 section counts are stored on `media_servers`. No token is stored in SQLite.
-Plex PIN/JWT sign-in is deferred; this slice accepts a user-provided token with
-help copy in Settings.
+Plex can also sign in with a short code: `plex_pin_start` creates a 4 character
+code, `plex_open_link` opens `https://plex.tv/link`, and `plex_pin_complete`
+polls for up to 300 seconds, reads the owned server resources, chooses an HTTPS
+local connection first, and reuses the same add path. The account token stays in
+Rust; only the chosen server access token is stored in Credential Manager.
 
 `media_server_test` calls `System/Info/Public` and `Users/Me` for Jellyfin. For
 Plex it calls the server root or `/identity` and `/library/sections`. It updates

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
@@ -14,6 +14,7 @@ use crate::jellyfin::client::{PlaybackReport, PlaybackReportEvent};
 use crate::jellyfin::service::{jellyfin_web_url, page_items, rewrite_page_image_urls};
 use crate::jellyfin::url::normalize_server_url;
 use crate::player::{PlaybackPlan, PlaybackSourceLink};
+use crate::plex::auth::{best_connection, first_owned_server, PlexAuthClient, PlexPinStart};
 use crate::plex::client::{plex_web_url, PlexClient};
 use crate::plex::service::rewrite_page_image_urls as rewrite_plex_image_urls;
 use crate::plex::url::{normalize_plex_url, validate_plex_token};
@@ -67,6 +68,49 @@ pub async fn media_server_add(
             "Media server kind must be jellyfin or plex.",
         )),
     }
+}
+
+#[tauri::command]
+pub async fn plex_pin_start(state: State<'_, AppState>) -> AppResult<PlexPinStart> {
+    PlexAuthClient::new(state.version)?.start_pin().await
+}
+
+#[tauri::command]
+pub async fn plex_pin_complete(
+    pin_id: String,
+    allow_private_network: bool,
+    state: State<'_, AppState>,
+) -> AppResult<MediaServerSummary> {
+    let pin = pin_id.trim();
+    if pin.is_empty() || pin.len() > 32 || !pin.chars().all(|character| character.is_ascii_digit())
+    {
+        return Err(AppError::media_server_auth(
+            "The Plex sign-in code is not valid.",
+        ));
+    }
+    let auth = PlexAuthClient::new(state.version)?;
+    let token = auth.wait_for_pin(pin, Duration::from_secs(300)).await?;
+    let servers = auth.resources(&token).await?;
+    let server = first_owned_server(&servers)?;
+    let connection = best_connection(server, allow_private_network)?;
+    let input = MediaServerAddInput {
+        base_url: connection.uri.clone(),
+        kind: Some("plex".to_string()),
+        username: String::new(),
+        password: String::new(),
+        token: Some(server.access_token.clone()),
+        name: Some(server.name.clone()),
+        allow_private_network,
+    };
+    add_plex(input, &state).await
+}
+
+#[tauri::command]
+pub async fn plex_open_link(app: tauri::AppHandle) -> AppResult<()> {
+    app.opener()
+        .open_url("https://plex.tv/link", None::<&str>)
+        .map_err(|_| AppError::opener_error("Your default browser could not be opened."))?;
+    Ok(())
 }
 
 async fn add_jellyfin(

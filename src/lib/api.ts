@@ -599,6 +599,12 @@ export interface MediaServerAddInput {
   allowPrivateNetwork?: boolean;
 }
 
+export interface PlexPinStart {
+  id: string;
+  code: string;
+  expiresAt: string | null;
+}
+
 export interface MediaServerBrowseInput {
   serverId: string;
   parentId?: string | null;
@@ -1501,6 +1507,44 @@ export async function mediaServerAdd(
 ): Promise<MediaServerSummary> {
   if (!isTauri()) return demoMediaServerAdd(input);
   return call<MediaServerSummary>("media_server_add", { input });
+}
+
+export async function plexPinStart(): Promise<PlexPinStart> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_INVALID",
+      message:
+        "Plex sign-in is available in the desktop app. The browser preview uses sample data.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<PlexPinStart>("plex_pin_start", {});
+}
+
+export async function plexPinComplete(
+  pinId: string,
+  allowPrivateNetwork: boolean,
+): Promise<MediaServerSummary> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "MEDIA_SERVER_INVALID",
+      message:
+        "Plex sign-in is available in the desktop app. The browser preview uses sample data.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<MediaServerSummary>("plex_pin_complete", {
+    pinId,
+    allowPrivateNetwork,
+  });
+}
+
+export async function plexOpenLink(): Promise<void> {
+  if (!isTauri()) {
+    window.open("https://plex.tv/link", "_blank", "noopener,noreferrer");
+    return;
+  }
+  await call<void>("plex_open_link", {});
 }
 
 export async function mediaServerTest(serverId: string): Promise<MediaServerHealth> {

@@ -203,9 +203,13 @@ completion rule marks the film watched at 90 percent.
 
 ### Plex
 
-1. The user adds a Plex server in Settings with a pasted Plex token and grants
-   LAN access for a private address. The token is validated, stored in Windows
-   Credential Manager under `plex:<serverId>` and never written to SQLite.
+1. The user adds a Plex server in Settings with a pasted Plex token, or uses
+   **Sign in with Plex**. Sign-in creates a short code, opens `plex.tv/link`,
+   polls the PIN and reads the owned server resources from `plex.tv`. The
+   account token stays in Rust for that command. The chosen server access token
+   is validated, stored in Windows Credential Manager under `plex:<serverId>`
+   and never written to SQLite. The page never receives an account or server
+   token.
 2. Rust normalizes the origin, calls the server root or `/identity` for the
    name, version and machine identifier, then `/library/sections` for the movie
    and show libraries. The machine identifier is the stored user id.
@@ -327,7 +331,8 @@ current commits, sets the version to the next commit count and syncs the files.
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
   Range forwarding, playback plans, quality selection, the Plex client and
-  section mapping, JSON and XML Plex parsing including `Metadata` item arrays,
+  section mapping, Plex PIN sign-in parsing and connection selection, JSON and
+  XML Plex parsing including `Metadata` item arrays,
   Plex image, media part and text subtitle paths, Plex direct-play selection,
   text subtitle mapping and SRT to WebVTT conversion, Plex search hub
   flattening and deduplication, Plex HLS transcode plans, playlist rewriting,
@@ -350,7 +355,8 @@ current commits, sets the version to the next commit count and syncs the files.
 - Plex HLS returns one variant for the current universal transcode query, so
   there is no hls.js level picker. A bitrate picker would need a new transcode
   profile and a session restart.
-- Plex PIN/JWT sign-in is not wired. Plex search is wired and capped at 100
+- Plex sign-in uses the PIN short-code flow. A real in-app completion still
+  needs one linked code when convenient. Plex search is wired and capped at 100
   results.
 - No Trakt or AniList sync yet.
 - The TMDB image cache is implemented. Jellyfin and Plex images still come from

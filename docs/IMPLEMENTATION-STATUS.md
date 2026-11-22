@@ -27,7 +27,9 @@ plays in the same player with hls.js. The transcode stops on end, back, unmount
 and a failed start. If the transcode cannot start or return a playlist, the
 player shows "This file needs transcoding" with a token-free Open in Plex
 button. Plex search reads `/hubs/search` across movie, show, season and episode
-hubs and pages the flat result. Plex PIN/JWT sign-in stays deferred. A real Plex Media
+hubs and pages the flat result. Plex can also sign in with a short code at
+plex.tv/link; the account token stays in Rust and only the server access token is
+stored. A real Plex Media
 Server 1.43.5 on Windows now verifies the whole path: both generated movie
 items browse, direct MP4 and an MKV/MPEG-2/AC3 HLS transcode play, timeline
 progress, scrobble and stop work. That test found that Plex JSON names item
@@ -69,7 +71,7 @@ libmpv remains the next advanced-format step.
   loaded on demand, and the startup bundle stays at 430 kB
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 249 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 252 passed, 1 ignored live TMDB smoke test
 - Plex client and service: token header, client id, root and identity info,
   section listing, movie items, season children, show `allLeaves`, TEXT rating
   keys, JSON and XML parsing, bad token, redirect and server error mapping,
@@ -107,6 +109,11 @@ libmpv remains the next advanced-format step.
 - Plex HLS resume: with a saved 20 second position, the transcode start carried
   `offset=20`, the player started at 20.25 seconds and showed "Resumed from
   0:20" with no media errors
+- Plex PIN sign-in: PIN start, pending poll, auth token parsing, owned resource
+  filtering, connection preference, private HTTP grant and token redaction pass
+  offline. The Settings panel showed a real 4 character code and waited for the
+  link. The waiting command was cancelled by an app restart before a completion
+  could be observed, so one real linked completion remains to verify
 - Plex URL policy: public HTTPS, LAN grant, credentials and query rejection,
   token shape, and token redaction pass offline
 - Proxy: Jellyfin and Plex header injection, Plex image and media part path
@@ -915,7 +922,8 @@ Reference screenshots live in `docs/screenshots/`:
   `Transcoded` option; Plex returns one variant for the current query, so there
   is nothing for an hls.js level picker to choose. Plex text subtitle tracks
   work; Plex image subtitles such as PGS and VOBSUB and burn-in are not wired.
-  Plex PIN/JWT sign-in is not implemented. No paid service is played or embedded.
+  Plex PIN sign-in is implemented; one real linked completion still needs
+  confirmation. No paid service is played or embedded.
 - Plex HLS resume is only as good as the server. Marquee sends the Plex
   `offset` and also seeks after metadata when the timeline starts at zero. If
   Plex honors neither, the transcode starts at zero; local progress and
@@ -943,8 +951,9 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
-- Plex next-up. Plex search is implemented and capped at 100 titles. A real
-  failed transcode start and an XML-only Plex server are still unverified.
+- Plex next-up. Plex search is implemented and capped at 100 titles. One real
+  linked Plex sign-in completion, a real failed transcode start and an XML-only
+  Plex server are still unverified.
 - Jellyfin and Plex image caching. Server posters and stills use the loopback
   proxy and are fetched again on each view. Only TMDB artwork is written to the
   disk cache, and a proxy failure falls back to the designed title artwork.

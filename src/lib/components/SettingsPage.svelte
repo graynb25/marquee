@@ -7,6 +7,9 @@
     mediaServerAdd,
     mediaServerRemove,
     mediaServerTest,
+    plexOpenLink,
+    plexPinComplete,
+    plexPinStart,
     tmdbClearKey,
     tmdbSetKey,
     tmdbTestKey,
@@ -51,7 +54,9 @@
   let plexToken = $state("");
   let plexGrant = $state(false);
   let plexAddOpen = $state(false);
-  let plexBusy = $state<"add" | "test" | "remove" | null>(null);
+  let plexBusy = $state<"add" | "test" | "remove" | "pin" | null>(null);
+  let plexSignInGrant = $state(false);
+  let plexPinCode = $state("");
   let plexMessage = $state("");
   let plexTone = $state<"info" | "success" | "error">("info");
   let plexTestId = $state("");
@@ -328,6 +333,34 @@
           ? "Empty library preview. The server answers with no films or series."
           : "Sample library preview is back.";
     jellyfinTone = "info";
+  }
+
+  async function startPlexSignIn(): Promise<void> {
+    if (!desktop || plexBusy !== null) return;
+    plexBusy = "pin";
+    plexPinCode = "";
+    plexMessage = "";
+    plexTone = "info";
+    try {
+      const pin = await plexPinStart();
+      plexPinCode = pin.code;
+      void plexOpenLink().catch(() => {
+        // The code is still shown; the user can open plex.tv/link manually.
+      });
+      const server = await plexPinComplete(pin.id, plexSignInGrant);
+      plexPinCode = "";
+      plexSignInGrant = false;
+      plexPreview = "connected";
+      await app.refreshMediaServers();
+      plexMessage = `${server.name} connected through Plex sign-in.`;
+      plexTone = "success";
+    } catch (error) {
+      plexPinCode = "";
+      plexMessage = describeApiError(error);
+      plexTone = "error";
+    } finally {
+      plexBusy = null;
+    }
   }
 
   async function connectPlex(): Promise<void> {
@@ -858,6 +891,64 @@
             </div>
           </div>
         {/each}
+
+        {#if desktop}
+          <div class="pin-block">
+            <div class="pin-head">
+              <div>
+                <b>Sign in with Plex</b>
+                <span>Use a short code at plex.tv/link. No token copy needed.</span>
+              </div>
+              {#if plexBusy === "pin"}
+                <span class="key-status">WAITING</span>
+              {/if}
+            </div>
+            {#if plexPinCode}
+              <p class="pin-code">
+                Enter <b class="pin-code-value">{plexPinCode}</b> at
+                <b>plex.tv/link</b>. The code expires in about 15 minutes.
+              </p>
+              <div class="pin-actions">
+                <button
+                  type="button"
+                  class="button-line"
+                  onclick={() => void plexOpenLink()}
+                >
+                  Open plex.tv/link
+                </button>
+                <span class="pin-wait">Waiting for Plex...</span>
+              </div>
+            {:else if plexBusy === "pin"}
+              <p class="pin-code">Starting the Plex sign-in...</p>
+            {:else}
+              <p class="pin-help">
+                Sign in with your Plex account and Marquee adds your server. The
+                sign-in token stays in Rust and never reaches the page.
+              </p>
+              <label class="grant-check">
+                <input
+                  type="checkbox"
+                  bind:checked={plexSignInGrant}
+                  disabled={plexBusy !== null}
+                />
+                <span>
+                  Allow Marquee to connect to a private network address. This
+                  covers a local Plex connection; a public HTTPS connection does
+                  not need it.
+                </span>
+              </label>
+              <div class="pin-actions">
+                <button
+                  class="button-line"
+                  onclick={() => void startPlexSignIn()}
+                  disabled={plexBusy !== null}
+                >
+                  Sign in with Plex
+                </button>
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         {#if plexServers.length === 0 || plexAddOpen}
           <div class="server-form">
@@ -1472,6 +1563,68 @@
 
   .text-button.danger:hover:not(:disabled) {
     color: #e7a08b;
+  }
+
+  .pin-block {
+    margin-top: 14px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-panel);
+    background: var(--bg-2);
+  }
+
+  .pin-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .pin-head b {
+    display: block;
+    font-size: 14px;
+  }
+
+  .pin-head span {
+    display: block;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .pin-help {
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
+  .pin-code {
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .pin-code-value {
+    color: var(--ink);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 22px;
+    letter-spacing: 0.18em;
+  }
+
+  .pin-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+  }
+
+  .pin-wait {
+    color: var(--muted);
+    font-size: 12px;
   }
 
   .server-form {
