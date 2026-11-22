@@ -26,6 +26,8 @@ const MAX_FORK_ENTRIES: usize = 64;
 
 const MOVIE_WEB_PROVIDERS_NPM: &str = "@movie-web/providers";
 
+const NPM_KNOWN_GOOD_VERSION: &str = "2.4.13";
+
 const FETCH_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
     "registry.npmjs.org",
@@ -452,6 +454,8 @@ fn registry_network_error(error: reqwest::Error) -> AppError {
 fn has_registry_marker(text: &str) -> bool {
     text.contains("gatherAllSources")
         || text.contains("gatherAllEmbeds")
+        || text.contains("makeSourcerer")
+        || text.contains("makeEmbed")
         || (text.contains("sources") && text.contains("embeds"))
 }
 
@@ -590,6 +594,15 @@ fn providers_api_guidance(npm_name: &str, npm_version: &str) -> Vec<String> {
     ]
 }
 
+fn npm_bundle_guidance(npm_name: &str, npm_version: &str) -> Vec<String> {
+    vec![
+        format!(
+            "That npm bundle is {npm_name}@{npm_version}. The entries below come from that bundle."
+        ),
+        "To use the API, deploy the Worker with PROXY_URL, a CORS allowlist and Turnstile keys, then paste the deployed /scrape base URL where asked. Preview never calls a deployed endpoint.".to_string(),
+    ]
+}
+
 async fn resolve_providers_api_fallback(
     owner: &str,
     repo: &str,
@@ -664,27 +677,44 @@ async fn resolve_npm(
     app_version: &str,
 ) -> AppResult<ResolvedRegistry> {
     let wanted = version.unwrap_or_else(|| "latest".to_string());
-    fetch_npm_bundle(name, &wanted, label, app_version).await
+    let mut resolved = fetch_npm_bundle(name, &wanted, label, app_version).await?;
+    resolved.guidance = npm_bundle_guidance(name, &resolved.version);
+    Ok(resolved)
 }
 
-async fn fetch_npm_bundle(
+fn parse_npm_latest_tag(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let latest = value
+        .get("dist-tags")?
+        .get("latest")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if crate::ext::aether::is_semver(&latest) {
+        Some(latest)
+    } else {
+        None
+    }
+}
+
+async fn fetch_npm_latest_tag(name: &str, app_version: &str) -> Option<String> {
+    let raw = format!("https://registry.npmjs.org/{name}");
+    let url = Url::parse(&raw).ok()?;
+    let text = fetch_text(&url, app_version, "application/json")
+        .await
+        .ok()?;
+    parse_npm_latest_tag(&text)
+}
+
+async fn fetch_npm_version_string(
     name: &str,
     wanted: &str,
-    label: &str,
     app_version: &str,
-) -> AppResult<ResolvedRegistry> {
-    let wanted = wanted.trim();
-    let wanted = if wanted.is_empty() { "latest" } else { wanted };
+) -> AppResult<String> {
     let meta_raw = format!("https://registry.npmjs.org/{name}/{wanted}");
     let meta_url = Url::parse(&meta_raw)
         .map_err(|_| AppError::validation("That npm package URL is not valid."))?;
-    let meta_text = match fetch_text(&meta_url, app_version, "application/json").await {
-        Ok(text) => text,
-        Err(error) if error.code == crate::error::ErrorCode::ForkNoSourceList => {
-            return Err(AppError::fork_no_source_list());
-        }
-        Err(error) => return Err(error),
-    };
+    let meta_text = fetch_text(&meta_url, app_version, "application/json").await?;
     let meta: serde_json::Value =
         serde_json::from_str(&meta_text).map_err(|_| AppError::fork_no_source_list())?;
     let resolved = meta
@@ -693,6 +723,15 @@ async fn fetch_npm_bundle(
         .map(|v| v.trim().to_string())
         .filter(|v| crate::ext::aether::is_semver(v))
         .ok_or_else(AppError::fork_no_source_list)?;
+    Ok(resolved)
+}
+
+async fn try_bundle_for_version(
+    name: &str,
+    resolved: &str,
+    label: &str,
+    app_version: &str,
+) -> AppResult<Option<ResolvedRegistry>> {
     let candidates = [
         format!("https://unpkg.com/{name}@{resolved}/src/all.ts"),
         format!("https://unpkg.com/{name}@{resolved}/all.ts"),
@@ -707,15 +746,82 @@ async fn fetch_npm_bundle(
         };
         match try_fetch_text(&url, app_version, "text/plain").await? {
             Some(text) if has_registry_marker(&text) => {
-                return Ok(ResolvedRegistry {
+                return Ok(Some(ResolvedRegistry {
                     label: label.to_string(),
                     file_url: raw.clone(),
                     text,
-                    version: resolved,
+                    version: resolved.to_string(),
                     guidance: Vec::new(),
-                });
+                }));
             }
             _ => continue,
+        }
+    }
+    Ok(None)
+}
+
+fn npm_fallback_versions(latest: Option<&str>, name: &str, tried: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(latest) = latest {
+        let latest = latest.trim();
+        if !latest.is_empty()
+            && !tried.iter().any(|v| v == latest)
+            && !out.iter().any(|v| v == latest)
+        {
+            out.push(latest.to_string());
+        }
+    }
+    if name == MOVIE_WEB_PROVIDERS_NPM
+        && !tried.iter().any(|v| v == NPM_KNOWN_GOOD_VERSION)
+        && !out.iter().any(|v| v == NPM_KNOWN_GOOD_VERSION)
+    {
+        out.push(NPM_KNOWN_GOOD_VERSION.to_string());
+    }
+    out
+}
+
+async fn fetch_npm_bundle(
+    name: &str,
+    wanted: &str,
+    label: &str,
+    app_version: &str,
+) -> AppResult<ResolvedRegistry> {
+    let wanted = wanted.trim();
+    let wanted = if wanted.is_empty() { "latest" } else { wanted };
+    let mut tried: Vec<String> = Vec::new();
+    match fetch_npm_version_string(name, wanted, app_version).await {
+        Ok(resolved) => {
+            tried.push(resolved.clone());
+            if let Some(found) = try_bundle_for_version(name, &resolved, label, app_version).await?
+            {
+                return Ok(found);
+            }
+        }
+        Err(error) if error.code == crate::error::ErrorCode::ForkNoSourceList => {}
+        Err(error) => return Err(error),
+    }
+    let latest_tag = if wanted == "latest" {
+        None
+    } else {
+        fetch_npm_latest_tag(name, app_version).await
+    };
+    let fallbacks = npm_fallback_versions(latest_tag.as_deref(), name, &tried);
+    for fallback in fallbacks {
+        let resolved_fallback = match fetch_npm_version_string(name, &fallback, app_version).await {
+            Ok(version) => version,
+            Err(error) if error.code == crate::error::ErrorCode::ForkNoSourceList => {
+                fallback.clone()
+            }
+            Err(error) => return Err(error),
+        };
+        if tried.iter().any(|v| v == &resolved_fallback) {
+            continue;
+        }
+        tried.push(resolved_fallback.clone());
+        if let Some(found) =
+            try_bundle_for_version(name, &resolved_fallback, label, app_version).await?
+        {
+            return Ok(found);
         }
     }
     Err(AppError::fork_no_source_list())
@@ -735,6 +841,8 @@ async fn first_marked_file(urls: &[Url], app_version: &str) -> AppResult<(String
 // Static scan of an all.ts style registry file. The file is read as text
 // and never executed. Only inline object entries inside sources and embeds
 // arrays are read. Scraper bodies, fetch calls and site code stay inert.
+// A bundled npm runtime has no all.ts list. It defines entries with
+// makeSourcerer and makeEmbed calls, so those object args are read too.
 pub(crate) fn parse_registry_text(
     text: &str,
     fallback_version: &str,
@@ -774,6 +882,25 @@ pub(crate) fn parse_registry_text(
             blocks.push((kind.clone(), open + 1 + start, open + 1 + end));
         }
     }
+    for (maker, kind) in [("makeSourcerer", "source"), ("makeEmbed", "embed")] {
+        let mut from = 0usize;
+        while let Some(found) = find_ident(text, maker, from) {
+            if let Some(open_paren) = find_open_paren(bytes, found + maker.len()) {
+                if let Some(open_brace) = find_object_arg(bytes, open_paren) {
+                    if let Some(close) = match_bracket(bytes, open_brace, b'{', b'}') {
+                        if close < text.len() {
+                            blocks.push((kind.to_string(), open_brace, close + 1));
+                        }
+                        from = close + 1;
+                        continue;
+                    }
+                }
+            }
+            from = found + maker.len();
+        }
+    }
+    blocks.sort_by_key(|(_, start, _)| *start);
+    blocks.dedup();
     if blocks.len() > MAX_FORK_ENTRIES {
         dropped += blocks.len() - MAX_FORK_ENTRIES;
         warnings.push(format!(
@@ -941,6 +1068,93 @@ fn find_open_bracket(bytes: &[u8], mut index: usize) -> Option<usize> {
                     index += 1;
                 }
             }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_open_paren(bytes: &[u8], mut index: usize) -> Option<usize> {
+    let mut state = ScanState::Normal;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            ScanState::Normal => {
+                if byte == b'(' {
+                    return Some(index);
+                }
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                    // Skip whitespace between the maker name and its call.
+                } else if byte == b'/' {
+                    if bytes.get(index + 1) == Some(&b'/') {
+                        state = ScanState::LineComment;
+                        index += 1;
+                    } else if bytes.get(index + 1) == Some(&b'*') {
+                        state = ScanState::BlockComment;
+                        index += 1;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ScanState::LineComment => {
+                if byte == b'\n' {
+                    state = ScanState::Normal;
+                }
+            }
+            ScanState::BlockComment => {
+                if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    state = ScanState::Normal;
+                    index += 1;
+                }
+            }
+            _ => return None,
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_object_arg(bytes: &[u8], open_paren: usize) -> Option<usize> {
+    let mut index = open_paren.saturating_add(1);
+    let mut state = ScanState::Normal;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            ScanState::Normal => {
+                if byte == b'{' {
+                    return Some(index);
+                }
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                    // Skip whitespace between the call and its object arg.
+                } else if byte == b'/' {
+                    if bytes.get(index + 1) == Some(&b'/') {
+                        state = ScanState::LineComment;
+                        index += 1;
+                    } else if bytes.get(index + 1) == Some(&b'*') {
+                        state = ScanState::BlockComment;
+                        index += 1;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ScanState::LineComment => {
+                if byte == b'\n' {
+                    state = ScanState::Normal;
+                }
+            }
+            ScanState::BlockComment => {
+                if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    state = ScanState::Normal;
+                    index += 1;
+                }
+            }
+            _ => return None,
         }
         index += 1;
     }
@@ -1998,5 +2212,146 @@ mod tests {
             .any(|w| w.contains("@movie-web/providers")));
         assert!(preview.warnings.iter().any(|w| w.contains("/scrape")));
         assert!(preview.warnings[0].contains("@movie-web/providers"));
+    }
+
+    fn maker_block(id: &str, maker: &str, hosts: &str) -> String {
+        format!(
+            "{maker}({{ id: \"{id}\", name: \"Example\", rank: 160, hosts: [{hosts}], code: `{code}` }})",
+            code = good_code()
+        )
+    }
+
+    #[test]
+    fn bundled_maker_blocks_parse_with_example_hosts() {
+        let text = format!(
+            "const a = {};\nconst b = {};\n",
+            maker_block(
+                "app.marquee.fork-bundle-source",
+                "makeSourcerer",
+                "\"https://media.example.com\""
+            ),
+            maker_block(
+                "app.marquee.fork-bundle-embed",
+                "makeEmbed",
+                "\"https://cdn.example.com\""
+            ),
+        );
+        assert!(has_registry_marker(&text));
+        let (entries, dropped, _) = parse_registry_text(&text, "2.4.13");
+        assert_eq!(dropped, 0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, "source");
+        assert_eq!(entries[1].kind, "embed");
+        assert_eq!(entries[0].id, "app.marquee.fork-bundle-source");
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: npm_bundle_guidance("@movie-web/providers", "2.4.13"),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(valid.len(), 2);
+        assert!(preview.sources.iter().all(|s| s.installable));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("@movie-web/providers")));
+    }
+
+    #[test]
+    fn bundled_runtime_without_hosts_drops_with_note() {
+        let text = "const whvxScraper = makeSourcerer({ id: \"whvx\", name: \"WHVX\", rank: 160, disabled: false, scrapeMovie: comboScraper, scrapeShow: comboScraper });".to_string();
+        assert!(has_registry_marker(&text));
+        let (entries, _, _) = parse_registry_text(&text, "2.4.13");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "whvx");
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: npm_bundle_guidance("@movie-web/providers", "2.4.13"),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert!(valid.is_empty());
+        assert_eq!(preview.sources.len(), 1);
+        assert!(!preview.sources[0].installable);
+    }
+
+    #[test]
+    fn bundled_maker_blocks_reject_paid_and_dedupe() {
+        let text = format!(
+            "{}, {}, {}",
+            maker_block(
+                "app.marquee.fork-good",
+                "makeSourcerer",
+                "\"https://media.example.com\""
+            ),
+            maker_block(
+                "app.marquee.fork-paid",
+                "makeEmbed",
+                "\"https://netflix.com\""
+            ),
+            maker_block(
+                "app.marquee.fork-good",
+                "makeSourcerer",
+                "\"https://media.example.com\""
+            ),
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].id, "app.marquee.fork-good");
+        assert!(preview.dropped >= 2);
+        assert!(preview.warnings.iter().any(|w| w.contains("duplicate")));
+    }
+
+    #[test]
+    fn latest_tag_parse_reads_dist_tag() {
+        let packument = r#"{
+            "name": "@movie-web/providers",
+            "dist-tags": { "latest": "2.4.13" }
+        }"#;
+        assert_eq!(parse_npm_latest_tag(packument).as_deref(), Some("2.4.13"));
+        let missing = r#"{"name": "example", "dist-tags": {}}"#;
+        assert!(parse_npm_latest_tag(missing).is_none());
+        assert!(parse_npm_latest_tag("not json").is_none());
+        let bad = r#"{"dist-tags": {"latest": "not-a-version"}}"#;
+        assert!(parse_npm_latest_tag(bad).is_none());
+    }
+
+    #[test]
+    fn fallback_versions_order_latest_then_known_good() {
+        let tried: Vec<String> = Vec::new();
+        let out = npm_fallback_versions(Some("2.4.13"), MOVIE_WEB_PROVIDERS_NPM, &tried);
+        assert_eq!(out, vec!["2.4.13".to_string()]);
+        let out = npm_fallback_versions(Some("2.3.1"), MOVIE_WEB_PROVIDERS_NPM, &tried);
+        assert_eq!(out, vec!["2.3.1".to_string(), "2.4.13".to_string()]);
+        let out = npm_fallback_versions(None, MOVIE_WEB_PROVIDERS_NPM, &tried);
+        assert_eq!(out, vec!["2.4.13".to_string()]);
+        let out = npm_fallback_versions(Some("1.0.0"), "example-pkg", &tried);
+        assert_eq!(out, vec!["1.0.0".to_string()]);
+        let tried = vec!["2.4.13".to_string()];
+        let out = npm_fallback_versions(Some("2.4.13"), MOVIE_WEB_PROVIDERS_NPM, &tried);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn npm_bundle_guidance_names_bundle_and_scrape() {
+        let guidance = npm_bundle_guidance("@movie-web/providers", "2.4.13");
+        assert!(guidance.iter().any(|w| w.contains("@movie-web/providers")));
+        assert!(guidance.iter().any(|w| w.contains("2.4.13")));
+        assert!(guidance.iter().any(|w| w.contains("/scrape")));
+        assert!(guidance.iter().any(|w| w.contains("Preview never calls")));
     }
 }

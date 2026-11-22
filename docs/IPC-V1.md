@@ -1182,9 +1182,14 @@ A providers-api style repo is a deployable Cloudflare Worker, not a source
 list. It has no src/all.ts. Its package.json on master depends on the npm
 bundle @movie-web/providers. The importer falls back to that npm bundle
 through registry.npmjs.org plus unpkg plus jsdelivr and parses bundled
-sources and embeds with the same text markers and validation. An npm package
-URL uses the same bundle path including lib/index.js. Preview guidance names
-the wrapped npm bundle and explains how to deploy the Worker or paste a
+sources and embeds with the same text markers and validation. A pinned
+2.2.0 meta 404 falls back to the latest dist-tag and then to 2.4.13.
+The bundled runtime defines entries with makeSourcerer and makeEmbed
+plus sources and embeds arrays. The parser reads id, name, hosts and
+kinds from those shapes with the same paid and DRM checks and dedupe.
+An npm package URL uses the same bundle path including lib/index.js.
+Preview guidance names the wrapped npm bundle in both the repo fallback
+and the direct npm path and explains how to deploy the Worker or paste a
 deployed /scrape base URL. Preview never calls a deployed endpoint.
 
 ### 6.6 Player quality selection
