@@ -1,6 +1,6 @@
 [package]
 name = "marquee"
-version = "0.83.0"
+version = "0.86.0"
 description = "A warm cinema shelf for everything you watch."
 edition = "2021"
 

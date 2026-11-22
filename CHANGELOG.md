@@ -3,11 +3,52 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.83.0` is the 83rd commit. It contains the Plex JSON metadata fix below plus
-this release commit. The 0.81.0 section records Plex HLS transcoding, 0.76.0
-Plex direct playback, 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the
-image cache, 0.62.0 the sideload flow, and 0.55.0 the 54 commits before the
-first release.
+`0.86.0` is the 86th commit. It contains the Plex text subtitle and search
+commits below plus this release commit. The 0.83.0 section records the Plex JSON
+metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback, 0.72.0
+the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the
+sideload flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.86.0 - 2026-11-21
+
+### Added
+
+- Plex text subtitle tracks on direct play and HLS. Text streams (`streamType=3`)
+  from the selected part travel in the plan with a stable id, language and
+  display label. Image codecs such as PGS and VOBSUB are skipped.
+- The loopback proxy accepts `/library/streams/<id>`, sends `X-Plex-Token` only
+  in the header and converts SRT to WebVTT as `text/vtt`. The player fetches the
+  proxied VTT into a same-origin blob track, because the WebView rejects a
+  direct cross-origin track URL.
+- The player subtitle menu selects tracks by id, so multiple tracks can share a
+  language. Cues render above the control bar with Ember styling.
+- Plex search from the Plex page. `/hubs/search` results are flattened across
+  movie, show, season and episode hubs, duplicate rating keys are dropped, and
+  the flat list pages locally with a 100 title cap.
+
+### Verified
+
+- Real Plex Media Server 1.43.5: both generated movies show the English track on
+  direct MP4 and MKV/MPEG-2 HLS playback, three cues load, Off disables it, and
+  the proxy requests carry no token in the URL.
+- Real Plex search for "Marquee" returned both test movies. Clear restored the
+  library and a no-match query showed the empty state.
+- Real HLS resume with a saved 20 second position sent `offset=20` in the
+  transcode start and started at 20.25 seconds.
+- Plex returns one variant for the current universal transcode query, so an
+  hls.js level picker has nothing to select.
+
+### Deferred
+
+- Plex image subtitles and burn-in, Plex PIN/JWT sign-in, a real failed
+  transcode start, an XML-only Plex server, Jellyfin transcoding and libmpv.
+
+### Commit trail
+
+- `3c7cbea` feat: play Plex text subtitles
+- `99e90f6` feat: search the Plex library
+
+The release commit adds this section and the version and README changes.
 
 ## 0.83.0 - 2026-11-21
 
