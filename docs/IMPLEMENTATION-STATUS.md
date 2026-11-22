@@ -21,10 +21,12 @@ a pasted Plex token, test it, browse movie and show libraries, open a title and
 read its seasons and episodes. Plex artwork uses the same loopback proxy with
 `X-Plex-Token`. On a Plex movie or episode, Play and Resume resolve the first
 browser-compatible direct-play part, stream it through the proxy, save the
-position locally and report to the Plex timeline and scrobble. A file that
-needs transcoding shows the same "This file needs transcoding" panel with an
-Open in Plex button. Plex PIN/JWT sign-in, Plex search and transcoding stay
-deferred. TMDB posters, backdrops, stills and provider marks
+position locally and report to the Plex timeline and scrobble. A file outside
+that matrix starts a Plex universal HLS transcode through the same proxy and
+plays in the same player with hls.js. The transcode stops on end, back, unmount
+and a failed start. If the transcode cannot start or return a playlist, the
+player shows "This file needs transcoding" with a token-free Open in Plex
+button. Plex PIN/JWT sign-in and Plex search stay deferred. TMDB posters, backdrops, stills and provider marks
 resolve through a Rust disk cache, are resized and written as WebP, and load
 through the Tauri asset protocol on repeat views. Settings shows the cache
 count, size, 512 MB limit and oldest entry.
@@ -47,8 +49,8 @@ The demo catalogue remains the fallback in the browser preview and whenever no
 TMDB key is stored. Paid offers open a validated browser link; no paid service
 is played or embedded in Marquee. The first in-app player streams Night of the
 Living Dead (1968) from the Internet Archive under its public-domain mark. HTML5
-video handles direct-play MP4 and WebM; libmpv remains the next advanced-format
-step.
+video handles direct-play MP4 and WebM; hls.js handles Plex HLS transcodes.
+libmpv remains the next advanced-format step.
 
 ## Verified
 
@@ -57,23 +59,32 @@ step.
 - `pnpm build`: production bundle succeeds
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 229 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 242 passed, 1 ignored live TMDB smoke test
 - Plex client and service: token header, client id, root and identity info,
   section listing, movie items, season children, show `allLeaves`, TEXT rating
   keys, JSON and XML parsing, bad token, redirect and server error mapping,
   token-free images, section counts and page caching all pass offline
 - Plex playback: MP4 and MKV metadata mapping, first compatible Media/Part
   selection, MP4/H.264/AAC and WebM/VP9/Opus acceptance, HEVC/AC3/MKV and
-  unsafe part rejection, the typed `PLEX_TRANSCODE_REQUIRED` error with a
-  token-free web link, proxy stream URLs, resume merge with local and Plex
-  timestamps, completed rows starting at zero, and timeline and scrobble
-  query values with the token only in the header
+  unsafe part rejection, direct play preferred over a transcode, the HLS
+  transcode plan with a random 32 hex session, `path`, `mediaIndex`,
+  `partIndex`, `protocol`, `directPlay`, `directStream`, `fastSeek`, `copyts`
+  and `offset` query values, no token in the URL, the typed
+  `PLEX_TRANSCODE_FAILED` error with a token-free web link, proxy stream URLs,
+  resume merge with local and Plex timestamps, completed rows starting at zero,
+  and timeline, scrobble, transcode start and stop headers with the token only
+  in the header
 - Plex URL policy: public HTTPS, LAN grant, credentials and query rejection,
   token shape, and token redaction pass offline
 - Proxy: Jellyfin and Plex header injection, Plex image and media part path
   validation, Plex Range and content headers, percent-encoded filenames, wrong
   path token, POST, foreign Host, path escape, non-media path, image Content-Type
   and cross-origin redirect rejection pass
+- Plex HLS proxy: the start playlist, a child playlist, an absolute and a
+  root-relative URL rewrite, `X-Plex-Token` query removal, segment Range and
+  206 forwarding, stop with session clearing, another session, path escape,
+  unsupported extension, POST, foreign Host, missing session and an unregistered
+  proxy rejection all pass offline
 - Migration 6: an old Jellyfin server, cached item and playback row survive the
   `media_servers` rebuild, and a `plex` row inserts cleanly
 - Extension host: manifest and zip safety, capability denial, ambient API
@@ -126,15 +137,27 @@ step.
 - Browser preview: the Plex player branch shows the labelled `Plex preview
   sample`, the one `Source` quality option with "This source has one quality.",
   the resume chip and the same Ember glass controls at 1440 by 900 with 0
-  console errors. Interstellar shows the `PLEX_TRANSCODE_REQUIRED` panel with
-  Open in Plex, and the action opens the token-free Plex web item URL. Captures
-  `plex-player-1440x900.png` and `plex-transcode-1440x900.png`.
+  console errors. The earlier incompatible-file pass captured the
+  `PLEX_TRANSCODE_REQUIRED` panel with Open in Plex in
+  `plex-transcode-1440x900.png`; the current preview opens the labelled HLS
+  sample instead. Captures `plex-player-1440x900.png` and
+  `plex-transcode-1440x900.png`.
 - Browser preview: the Plex settings panel shows server URL, a password token
   field, the token help copy, the LAN grant and the three preview states. Connect
   is disabled until the URL, token and LAN grant are present; Connect clears the
   token field and reports that no server was contacted. The Plex library and
   detail also render at 1100 by 720 with no horizontal overflow and 0 console
   errors.
+- Browser preview: the Interstellar sample plays the labelled
+  `Plex transcode preview sample` HLS test pattern at 1440 by 900 and 1100 by
+  720. The top bar says HLS, the quality menu has one Transcoded option, the
+  resume chip says `Resumed from 0:06`, the video reaches readyState 4 with no
+  media error and the run has 0 console errors. Captures
+  `plex-hls-player-1440x900.png` and `plex-hls-player-1100x720.png`.
+- Browser preview: aborting the preview HLS playlist request shows the
+  `PLEX_TRANSCODE_FAILED` "This file needs transcoding" panel with Open in Plex
+  and the honest HLS failure copy. Capture
+  `plex-transcode-failed-1440x900.png`.
 - Proxy tests: token header injection, wrong path token, POST, foreign Host,
   path escape, non-media path, Range forwarding with 206 headers, image
   Content-Type and a cross-origin redirect rejection
@@ -227,6 +250,9 @@ Reference screenshots live in `docs/screenshots/`:
 - `plex-shows-1440x900.png`
 - `plex-player-1440x900.png`
 - `plex-transcode-1440x900.png`
+- `plex-hls-player-1440x900.png`
+- `plex-hls-player-1100x720.png`
+- `plex-transcode-failed-1440x900.png`
 - `plex-library-1100x720.png`
 - `plex-detail-1100x720.png`
 - `home-jellyfin-rail-1440x900.png`
@@ -429,6 +455,12 @@ Reference screenshots live in `docs/screenshots/`:
   source has one quality." Selecting a variant keeps the position and play
   state, updates the time bar and duration, and shows a three second
   confirmation. A variant load failure uses the media error panel and Retry.
+- A Plex HLS plan attaches hls.js when the plan kind is `hls`. The player probes
+  the start playlist before attaching, keeps the same controls, keyboard map,
+  time bar, resume chip and progress reports, and lists one `Transcoded` quality
+  option. The Hls instance is destroyed on source change, back and unmount. End,
+  back, unmount, a failed probe and a fatal HLS error stop the Plex transcode. A
+  failed probe or unsupported HLS shows the transcode panel with Open in Plex.
 - Keyboard: Space or K toggles play, J and L seek 10 seconds, Left and Right
   seek 10 seconds, Shift plus either arrow seeks 60 seconds, M mutes, Q cycles
   variants when there is more than one, F toggles fullscreen and Escape closes
@@ -577,24 +609,42 @@ Reference screenshots live in `docs/screenshots/`:
   `viewOffset` using `lastViewedAt`. A completed local row, or a Plex item with
   `viewCount > 0`, starts at zero. The same `resumePositionSec` drives the player
   bar and time chip, and it survives a restart.
-- A part outside the direct-play matrix returns `PLEX_TRANSCODE_REQUIRED` with a
-  token-free Plex web item link. The player shows "This file needs transcoding"
-  and an Open in Plex button. No transcode URL, HLS manifest or fake Play exists.
+- A part outside the direct-play matrix starts a Plex universal HLS transcode.
+  The plan URL is `/video/:/transcode/universal/start.m3u8` on the loopback
+  proxy with `path=/library/metadata/<ratingKey>`, `mediaIndex=0`,
+  `partIndex=0`, `protocol=hls`, `directPlay=0`, `directStream=1`,
+  `fastSeek=1`, `copyts=1`, a random 32 hex session and an `offset` when the
+  item resumes. The plan has `kind: "hls"`, one `Transcoded` variant, the same
+  duration, title, year, proxied poster, server id, rating key, `playSessionId`
+  and `resumePositionSec`. The token is only in the upstream header. A start
+  that fails, returns no `#EXTM3U` playlist or redirects outside the session
+  returns `PLEX_TRANSCODE_FAILED` with the token-free Plex web item link.
+- `media_transcode_stop` calls
+  `/video/:/transcode/universal/stop?session=<sessionId>` with the token
+  header, treats 404 as already stopped and clears the proxy scope. The player
+  stops on end, back, unmount and a failed HLS start.
 - Plex progress saves to `media_playback` first, then reports `playing`,
   `progress` and `stopped` to `/:/timeline` with `ratingKey`, state, time and
   duration in milliseconds, the token header and
   `X-Plex-Client-Identifier`. A completed stop calls `/:/scrobble` with the
   library identifier. The token stays in the header and never enters a URL.
-- The loopback proxy accepts only the Plex image shape and
+- The loopback proxy accepts the Plex image shape,
   `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts,
-  preserves Range, 206 headers and percent-encoded filenames, injects
-  `X-Plex-Token`, and rejects another host, path escape, query string or file
-  extension.
+  and one registered HLS transcode session. The transcode shapes are the start
+  playlist, child playlists and segments under
+  `/video/:/transcode/universal/session/<session>/`, and the stop path. Start
+  playlists are buffered, capped and rewritten: same-origin absolute URLs become
+  proxy URLs, relative URLs stay relative, a foreign host or another session
+  fails with 502, and a token query value is removed. Segments preserve Range,
+  206 headers and percent-encoded filenames. Another host, path escape, query
+  string, extension or method is rejected.
 - The browser preview keeps a sample Plex server with Movies and Shows,
   season and episode data, plus Setup needed and Empty library states from the
   Settings panel. A Plex Play opens a labelled `Plex preview sample` with one
-  Source variant, and Interstellar shows the transcode panel. Every Plex screen
-  carries a Preview data notice that says no Plex server was contacted.
+  Source variant. Interstellar opens a labelled `Plex transcode preview sample`
+  that plays the generated HLS test pattern in `public/preview/hls/`; it is not a
+  real Plex transcode. Every Plex screen carries a Preview data notice that says
+  no Plex server was contacted.
 
 ### Extensions
 
@@ -778,21 +828,28 @@ Reference screenshots live in `docs/screenshots/`:
   per-kind token header injection (`X-Emby-Token` or `X-Plex-Token`), same-origin
   redirect limit, request and body caps, Range and 206 preservation, graceful
   shutdown and no token logging. A Plex session accepts only
-  `/library/metadata/<key>/thumb` or `/art` images and
-  `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts.
+  `/library/metadata/<key>/thumb` or `/art` images,
+  `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts,
+  and the start, child, segment and stop paths of one registered HLS transcode
+  session. Playlists are rewritten through the proxy and a foreign host, another
+  session or a path escape is rejected. CORS preflight and expose headers let
+  hls.js load the loopback origin.
 - Jellyfin direct-play plan and transcode error in the Jellyfin service, with a
   90 percent played flag and a local `media_playback` row for resume across
   restarts.
-- Plex direct-play plan, resume merge and transcode error in the Plex service.
-  The first compatible part becomes one `Source` variant over the proxy. The
-  newer of the Plex `viewOffset` and local `media_playback` wins, completed rows
-  start at zero, and a part outside the matrix returns `PLEX_TRANSCODE_REQUIRED`
-  with a token-free web link. Timeline and scrobble requests use the token
-  header; a completed stop is scrobbled once.
+- Plex direct-play plan, HLS transcode plan, resume merge and stop in the Plex
+  service. The first compatible part becomes one `Source` variant over the
+  proxy. A part outside the matrix starts a universal HLS transcode with a
+  random session and an offset, preflights the playlist and returns
+  `PLEX_TRANSCODE_FAILED` with a token-free web link on failure. The newer of
+  the Plex `viewOffset` and local `media_playback` wins, completed rows start at
+  zero. Timeline and scrobble requests use the token header; a completed stop is
+  scrobbled once, and the transcode stop is idempotent.
 - Local mock Jellyfin HTTP server for offline tests: auth success and failure,
   public info, views, items, runtime mapping, cache hits, image URLs, private
-  host policy, PlaybackInfo, raw image and MP4 bytes with Range replies, and
-  token redaction on requests and errors.
+  host policy, PlaybackInfo, raw image and MP4 bytes with Range replies, Plex
+  HLS start and child playlists, segments with Range, stop, and token redaction
+  on requests and errors.
 - Local library, progress, completion math (90 percent movie, 80 percent
   episode), append-only history with soft delete, and clear history.
 - Extension package store with `extensions`, `extension_storage` and
@@ -819,13 +876,16 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Blurhash and dominant-colour paint. The disk cache stores WebP after the
   first fetch, but the UI does not paint a blurhash placeholder yet.
-- Jellyfin and Plex transcoding, HLS and subtitle burn-in. A file outside the
-  direct-play matrix opens in Jellyfin or Plex. Plex PIN/JWT sign-in and Plex
-  search are not implemented. Plex text subtitle tracks are not wired yet; a
-  Plex plan with none simply shows no subtitle menu. No paid service is played
-  or embedded.
-- HLS playback and hls.js. The plan type and UI branch are typed, but no HLS
-  source ships. MP4 is the first target.
+- Jellyfin transcoding, HLS level selection and subtitle burn-in. A Jellyfin
+  file outside the direct-play matrix opens in Jellyfin. Plex HLS transcodes
+  play a whole file; there is no hls.js level picker beyond the one
+  `Transcoded` option. Plex PIN/JWT sign-in and Plex search are not implemented.
+  Plex text subtitle tracks are not wired yet; a Plex plan with none simply
+  shows no subtitle menu. No paid service is played or embedded.
+- Plex HLS resume is only as good as the server. Marquee sends the Plex
+  `offset` and also seeks after metadata when the timeline starts at zero. If
+  Plex honors neither, the transcode starts at zero; local progress and
+  direct-play resume remain intact.
 - Built-in subtitle tracks. The plan and player menu support them, but the
   public-domain film and both samples currently ship none.
 - Live Jellyfin resume is wired through `media_playback` and reports to the
@@ -872,7 +932,9 @@ Reference screenshots live in `docs/screenshots/`:
 
 1. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback,
    direct play, resume, timeline, scrobble and a restart against a real Plex
-   server. Keep the PIN/JWT flow deferred until the token path is proven.
+   server. Then verify an HLS transcode: start, child playlist, segments,
+   offset resume, stop on back, stop on end and a failed start. Keep the PIN/JWT
+   flow deferred until the token path is proven.
 2. Verify Jellyfin play, resume, progress, proxied images and the transcode panel
    against a real Jellyfin server, including several direct sources and every
    quality switch.

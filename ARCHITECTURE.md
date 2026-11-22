@@ -12,8 +12,9 @@ library they own. It is a tracker and a legal playback client, not a pirate
 streaming client.
 
 - Paid services: official search or watch page, opened in the default browser.
-- Playable: Jellyfin direct streams, the built-in public-domain film and the
-  bundled CC samples used for player checks.
+- Playable: Jellyfin direct streams, Plex direct streams and Plex HLS
+  transcodes, the built-in public-domain film and the bundled CC samples used
+  for player checks.
 - Not supported: DRM, paid-service embeds, scrapers, torrents, IPTV, arbitrary
   stream resolvers and a public extension registry.
 
@@ -28,10 +29,10 @@ streaming client.
 | Extensions | QuickJS through rquickjs |
 | Frontend | Svelte 5 with runes, TypeScript, Vite |
 | Styling | Tailwind CSS 4 with the Ember token set |
-| Player | HTML5 video for MP4 and WebM, direct Jellyfin and Plex streams |
+| Player | HTML5 video for MP4 and WebM, hls.js for Plex HLS transcodes |
 | Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
-| Media server | Jellyfin and Plex, library browsing and direct playback |
+| Media server | Jellyfin and Plex, library browsing, direct playback and Plex HLS transcodes |
 
 ## System map
 
@@ -45,9 +46,11 @@ Rust core (Tauri)
   |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
   |-- Jellyfin client: auth, views, items, playback info, progress
   |-- Plex client: token auth, sections, movies, shows, seasons, episodes,
-  |                 direct playback plans, timeline and scrobble
-  |-- Loopback proxy (axum): authenticated server images, Jellyfin streams and
-  |                 Plex media parts
+  |                 direct playback plans, HLS transcode plans and stop,
+  |                 timeline and scrobble
+  |-- Loopback proxy (axum): authenticated server images, Jellyfin streams,
+  |                 Plex media parts and Plex HLS transcode playlists and
+  |                 segments
   |-- QuickJS host (rquickjs): built-in, community and future provider packages
   |-- Windows Credential Manager: TMDB key, Jellyfin and Plex tokens
   |-- DPAPI: extension storage values
@@ -225,15 +228,30 @@ completion rule marks the film watched at 90 percent.
    id, rating key and a resume position. `viewOffset` is merged with the local
    `media_playback` row: the newer position wins and a completed row starts at
    zero. The token is never in the plan or URL.
-7. No compatible part returns `PLEX_TRANSCODE_REQUIRED` with a token-free Plex
-   web item link. Marquee does not build a transcode URL, HLS manifest or libmpv
-   session here.
-8. Progress saves locally first, then reports `playing`, `progress` and
+7. A part outside the direct-play matrix starts a Plex universal HLS transcode.
+   Rust builds a proxy URL for
+   `/video/:/transcode/universal/start.m3u8` with the item metadata path,
+   `mediaIndex=0`, `partIndex=0`, `protocol=hls`, `directPlay=0`,
+   `directStream=1`, `fastSeek=1`, `copyts=1`, a random session and an `offset`
+   for resume. The plan has `kind: "hls"`, one `Transcoded` variant, the same
+   duration, title, year, poster, server id, rating key, `playSessionId` and
+   resume position. The command preflights the start playlist, registers the
+   session with the proxy and returns `PLEX_TRANSCODE_FAILED` with a token-free
+   Plex web item link when it cannot start. The player probes the proxied
+   playlist, attaches hls.js, keeps the same controls and progress, and stops
+   the transcode on end, back, unmount or a failed start.
+8. The proxy scopes one active transcode session per Plex server. It forwards
+   the start, child playlists, segments and stop with the Plex token and client
+   headers. Playlist bodies are buffered and rewritten: same-origin absolute
+   URLs become proxy URLs, relative URLs stay relative, a foreign host or
+   another session fails with 502, and a token query value is removed. Segments
+   keep Range and 206 headers.
+9. Progress saves locally first, then reports `playing`, `progress` and
    `stopped` to `/:/timeline` with `ratingKey`, state, time and duration in
    milliseconds, the token header and `X-Plex-Client-Identifier`. A completed
    stop also calls `/:/scrobble` with the library identifier. Resume survives a
    restart from `media_playback`. Paid services are never reported.
-9. Plex PIN/JWT sign-in and search remain deferred.
+10. Plex PIN/JWT sign-in and search remain deferred.
 
 ### Extensions
 
@@ -261,6 +279,10 @@ enabled state and shows a diff. No public registry exists.
   is `X-Emby-Token` for Jellyfin and `X-Plex-Token` for Plex. A Plex session
   accepts only `/library/metadata/<key>/thumb` or `/art` images and
   `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts.
+  A Plex transcode session adds only the start playlist, child playlists,
+  segments and stop for its one registered session. Playlist rewriting rejects a
+  foreign host, another session or a path escape, and a token query is refused
+  on every proxy request.
 - URL handoff: HTTPS, no userinfo, no private host, no non-default port, strict
   allowlist, system browser only.
 - Media server origins: public hosts need HTTPS, credentials and query strings
@@ -271,6 +293,9 @@ enabled state and shows a diff. No public registry exists.
   memory cap and no ambient OS access.
 - CSP: no remote scripts. TMDB images, cached asset images and the media-server
   proxy are the only media and image origins needed by the current build.
+  `connect-src` allows the loopback proxy for hls.js, `media-src` allows `blob:`
+  for its MediaSource, and `worker-src` allows `'self'` and `blob:`. Nothing
+  else is widened.
 - Logs: tokens and cookies are redacted. Diagnostics are local.
 
 ## Versioning and build
@@ -291,8 +316,10 @@ current commits, sets the version to the next commit count and syncs the files.
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
   Range forwarding, playback plans, quality selection, the Plex client and
   section mapping, JSON and XML Plex parsing, Plex image and media part paths,
-  Plex direct-play selection, resume merge, timeline and scrobble payloads, the
-  image cache and the QuickJS host.
+  Plex direct-play selection, Plex HLS transcode plans, playlist rewriting,
+  session-scoped transcode proxy paths, Range forwarding, transcode stop,
+  resume merge, timeline and scrobble payloads, the image cache and the QuickJS
+  host.
 - `pnpm check` runs svelte-check and TypeScript.
 - `pnpm build` runs the production Vite build.
 - Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
@@ -300,9 +327,13 @@ current commits, sets the version to the next commit count and syncs the files.
 
 ## Current limits
 
-- Jellyfin and Plex direct play only. Transcoding, HLS, richer subtitles and
-  libmpv are next. Plex text subtitle tracks are not wired yet; a plan with no
-  subtitle tracks simply shows no subtitle menu.
+- Jellyfin direct play and Plex direct play or HLS transcode. Jellyfin
+  transcoding, hls.js level selection, subtitle burn-in and libmpv are next.
+  Plex text subtitle tracks are not wired yet; a plan with no subtitle tracks
+  simply shows no subtitle menu.
+- Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
+  both, the transcode starts at zero; local progress and direct-play resume are
+  unchanged.
 - Plex PIN/JWT sign-in and Plex search are not wired.
 - No Trakt or AniList sync yet.
 - The TMDB image cache is implemented. Jellyfin and Plex images still come from

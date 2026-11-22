@@ -76,6 +76,7 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `media_server_remove` | `{ serverId: string }` | `void` |
 | `media_server_browse` | `{ input: MediaServerBrowseInput }` | `MediaItemPage` |
 | `media_playback_plan` | `{ serverId: string; itemId: string }` | `PlaybackPlan` |
+| `media_transcode_stop` | `{ serverId: string; sessionId: string }` | `void` |
 | `media_progress_set` | `{ input: MediaProgressInput }` | `MediaProgressResult` |
 | `media_playback_open` | `{ serverId: string; itemId: string }` | `PlaybackSourceLink` |
 
@@ -471,18 +472,21 @@ proxy adds `X-Emby-Token` upstream for Jellyfin and `X-Plex-Token` for Plex.
 A Plex session accepts the image path shape and the direct media part shape. If
 the proxy cannot start, the direct URL is left in place and the designed
 artwork fallback still applies. The Tauri CSP allows `http://127.0.0.1:*` for
-media and `http` and `https` images.
+media and connect requests, `blob:` media and workers for hls.js, and `http` and
+`https` images.
 
 `media_playback_plan` accepts a Jellyfin or Plex server and item. For Plex it
-reads the item metadata, chooses the first direct-play Media/Part where the
+reads the item metadata and chooses the first direct-play Media/Part where the
 container is MP4, M4V or WebM, the video is H.264 or VP9 and the audio is AAC or
 Opus. It returns one `Source` variant over the loopback proxy with duration,
 title, year, proxied poster, `serverId`, `itemId` and a resume position. Plex
 rating keys and part ids stay TEXT. Resume uses the newer of the Plex
 `viewOffset` and the local `media_playback` position; a completed row starts at
-zero. No compatible part returns `PLEX_TRANSCODE_REQUIRED` with a token-free
-Plex web item link. No transcode URL, HLS manifest or token is returned, and
-Plex search remains deferred.
+zero. A part outside that matrix starts a Plex universal HLS transcode instead:
+the plan has `kind: "hls"`, one `Transcoded` variant over the proxy, a random
+`playSessionId` and the same resume position. A transcode that cannot start
+returns `PLEX_TRANSCODE_FAILED` with a token-free Plex web item link. No token
+is returned, and Plex search remains deferred.
 
 `Bootstrap` carries `appVersion`, `schemaVersion`, `demoMode`, `region`,
 `language`, `theme`, `onboardingComplete`, `settings`, `tmdbKeyPresent`,
@@ -725,14 +729,37 @@ with `viewCount > 0`, starts at zero. A position at or below 4 seconds or at or
 above 95 percent does not resume. The merged value is the single
 `resumePositionSec` used by the player bar and time chip.
 
-If no part is compatible, the command returns `PLEX_TRANSCODE_REQUIRED` with a
-readable message and `externalUrl` set to the item page on the stored Plex web
-app, for example
+If no part is compatible, the command starts a Plex universal HLS transcode.
+It builds a loopback proxy URL for
+`/video/:/transcode/universal/start.m3u8` with
+`path=/library/metadata/<ratingKey>`, `mediaIndex=0`, `partIndex=0`,
+`protocol=hls`, `directPlay=0`, `directStream=1`, `fastSeek=1`, `copyts=1`, a
+random 32 hex `session` and an `offset` in seconds when the item resumes. The
+Plex token is never in the URL; the proxy adds `X-Plex-Token`,
+`X-Plex-Client-Identifier`, `X-Plex-Product`, `X-Plex-Version` and
+`X-Plex-Platform`. The plan is one `PlaybackVariant` labelled `Transcoded` with
+`kind: "hls"`, the same duration, title, year, proxied poster, `serverId`,
+rating key, `playSessionId` and resume position. The Rust command preflights the
+start playlist before it returns the plan and registers the session with the
+proxy. A playlist that is missing, not `#EXTM3U`, fails its status or redirects
+outside the session returns `PLEX_TRANSCODE_FAILED` with `externalUrl` set to the
+item page on the stored Plex web app, for example
 `http://host:32400/web/index.html#!/server/<machineId>/details?key=%2Flibrary%2Fmetadata%2F<ratingKey>`.
 The player shows "This file needs transcoding" and an "Open in Plex" button.
-`media_playback_open` validates the stored server and opens that link. No
-transcoded stream, HLS manifest or token is returned. Plex PIN/JWT sign-in and
-Plex search remain deferred.
+`media_playback_open` validates the stored server and opens that link. An item
+with no media tree returns `PLEX_TRANSCODE_REQUIRED` with the same link. No
+token is returned. Plex PIN/JWT sign-in and Plex search remain deferred.
+
+`media_transcode_stop` calls
+`/video/:/transcode/universal/stop?session=<sessionId>` with the token header,
+treats 404 as already stopped, clears the proxy scope and is safe to call more
+than once. The player calls it on end, back, unmount and a failed HLS start.
+
+Plex HLS resume uses the `offset` query when the position is above 4 seconds and
+below 95 percent. The player also applies the resume position after the media
+metadata arrives when the transcode timeline starts at zero. If Plex ignores
+both, playback starts at zero; the local `media_playback` row and direct-play
+resume are not changed.
 
 ### 6.3 Loopback proxy
 
@@ -744,9 +771,30 @@ and `Audio/` paths and sends `X-Emby-Token`. A Plex session accepts only
 timestamp segment, and `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or
 `.webm` media parts, and sends `X-Plex-Token`. A Plex path with another id, a
 query string, a literal or encoded `..`, a backslash or another file extension
-is rejected before an upstream request is built. The proxy rejects another
+is rejected before an upstream request is built.
+
+A Plex session also accepts one active transcode session. The allowed shapes are
+`/video/:/transcode/universal/start.m3u8` (or `start`) with a
+`path=/library/metadata/<ratingKey>` query and the active `session`,
+`/video/:/transcode/universal/session/<active-session>/<child>` for `.m3u8`,
+`.ts`, `.m4s`, `.mp4` or `.vtt` children, and
+`/video/:/transcode/universal/stop?session=<active-session>`. Another session,
+another item path, an unsupported extension, a path escape or another method is
+rejected. Playlists are buffered, capped at 4 MiB and rewritten. Absolute or
+root-relative URLs on the stored server origin become proxy URLs; a foreign host
+or another session fails the playlist with 502. Relative child and segment URLs
+are left relative so they resolve against the proxy. Any `X-Plex-Token` query
+value is removed from a rewritten playlist. A proxy request whose own query
+contains `X-Plex-Token` is rejected before an upstream call. Segments keep
+Range, 206 and content headers. A successful proxy stop clears the active
+transcode scope.
+
+The proxy rejects another
 `Host`, other schemes or ports, paths outside the allowed shape, more than eight
 concurrent requests and responses over 32 MiB for images or 512 MiB for streams.
+It answers a CORS preflight with `GET, HEAD` and `Range, If-Range`, and
+`Access-Control-Allow-Origin: *` on proxied responses so hls.js can load the
+same loopback origin.
 The server token is read in Rust and added only as the kind's header; the
 WebView cannot supply an auth header. Range, If-Range, status 206, Content-Type,
 Content-Length, Content-Range and Accept-Ranges are preserved, including a
@@ -784,9 +832,9 @@ Jellyfin server can reach this command. No paid service reports progress.
 | completion | `GET /:/scrobble` | `key=<ratingKey>` and `identifier=com.plexapp.plugins.library` |
 
 Every Plex request carries the token in `X-Plex-Token` and
-`X-Plex-Client-Identifier: marquee-desktop`, plus `X-Plex-Product` and
-`X-Plex-Version`. The timeline and scrobble query strings never contain the
-token. The local `media_playback` row is written before the network call, so a
+`X-Plex-Client-Identifier: marquee-desktop`, plus `X-Plex-Product`,
+`X-Plex-Version` and `X-Plex-Platform: Windows`. The timeline, scrobble,
+transcode start and transcode stop query strings never contain the token. The local `media_playback` row is written before the network call, so a
 failed report keeps the position for the next resume. A completed stop records
 `played` locally and calls scrobble once. Only a connected Plex server can reach
 this path.
@@ -1020,9 +1068,16 @@ title. The public-domain title is a built-in local record: when it is not in the
 live database, the player and the detail screen use local storage and never
 write a synthetic title, library row or playback row into live tables.
 
-The first implementation is HTML5 `<video>` in the WebView for direct-play MP4
-and WebM. HLS is typed but no HLS source ships yet; `hls.js` is not bundled.
-Jellyfin files outside the direct-play matrix return
+The player uses HTML5 `<video>` for direct-play MP4 and WebM, and `hls.js` when
+`PlaybackPlan.kind` is `hls` and `Hls.isSupported()` is true. The HLS branch
+keeps the same Ember controls, time, keyboard map, resume chip, quality menu and
+progress reports. The plan lists one `Transcoded` option, so hls.js level
+selection is deferred. The player probes the start playlist before attaching
+hls.js; a failed probe, an unsupported browser or a fatal HLS error shows the
+"This file needs transcoding" panel with Open in Plex and stops the transcode.
+It destroys the Hls instance on source change, back and unmount. A preview
+sample uses a generated SMPTE test pattern, labelled as such, not a real Plex
+transcode. Jellyfin files outside the direct-play matrix return
 `JELLYFIN_TRANSCODE_REQUIRED` and open in Jellyfin rather than faking playback.
 libmpv remains the next advanced-format step for MKV, HDR, richer subtitles and
 DASH, per D-10.
@@ -1120,7 +1175,8 @@ Codes implemented by this slice:
 | `MEDIA_PLAYBACK_FAILED` | Jellyfin or Plex returned an incomplete item or media source |
 | `MEDIA_PLAYBACK_PROXY` | The loopback proxy could not start or is unavailable |
 | `JELLYFIN_TRANSCODE_REQUIRED` | No browser-compatible direct-play source; `externalUrl` points at the Jellyfin web item page |
-| `PLEX_TRANSCODE_REQUIRED` | No browser-compatible direct-play part; `externalUrl` points at the Plex web item page |
+| `PLEX_TRANSCODE_REQUIRED` | Plex returned no playable media tree; `externalUrl` points at the Plex web item page |
+| `PLEX_TRANSCODE_FAILED` | A Plex HLS transcode could not start or return a playlist; `externalUrl` points at the Plex web item page |
 | `MEDIA_SERVER_UNREACHABLE` | A Jellyfin or Plex server could not be reached, timed out or returned a server error |
 | `MEDIA_SERVER_AUTH` | A server rejected the sign-in or the stored token is missing or belongs to another account |
 | `MEDIA_SERVER_INVALID` | The server address, item id or response shape is not valid for that server |
@@ -1162,8 +1218,10 @@ There are three fallback paths:
    sample item returns the transcode error so the incompatible-file panel can be
    checked. A Plex movie or episode returns a labelled `Plex preview sample` plan
    with one `Source` variant and the same resume and keyboard behaviour. The
-   Interstellar sample returns `PLEX_TRANSCODE_REQUIRED` with a token-free Plex
-   web link. No preview progress reaches a server.
+   Interstellar sample returns a labelled `Plex transcode preview sample` plan
+   with `kind: "hls"`, one `Transcoded` variant and the generated
+   `public/preview/hls/plex-transcode.m3u8` test pattern. The preview never
+   claims that a real Plex transcode ran. No preview progress reaches a server.
 2. **Browser preview extensions.** `extension_list`, `extension_inspect`,
    `extension_health`, `extension_run` and `extension_logs` return the bundled
    Public Domain package, a labelled preview row for the community sample, a
