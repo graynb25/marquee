@@ -251,8 +251,9 @@ impl PlexClient {
         } else {
             "movie"
         };
+        // Plex names items Metadata in JSON and Video or Directory in XML.
         let items = container
-            .children_named(&["Video", "Directory"])
+            .children_named(&["Video", "Directory", "Metadata"])
             .into_iter()
             .filter_map(|node| self.map_item(node, fallback))
             .collect();
@@ -264,7 +265,7 @@ impl PlexClient {
         let path = format!("library/metadata/{key}");
         let container = self.get_container(token, &path, &[]).await?;
         let node = container
-            .children_named(&["Video", "Directory"])
+            .children_named(&["Video", "Directory", "Metadata"])
             .into_iter()
             .next()
             .ok_or_else(|| AppError::media_server_invalid("The Plex item could not be read."))?;
@@ -282,7 +283,7 @@ impl PlexClient {
         let path = format!("library/metadata/{key}/children");
         let container = self.get_container(token, &path, &[]).await?;
         Ok(container
-            .children_named(&["Video", "Directory"])
+            .children_named(&["Video", "Directory", "Metadata"])
             .into_iter()
             .filter_map(|node| self.map_item(node, fallback))
             .collect())
@@ -293,7 +294,7 @@ impl PlexClient {
         let path = format!("library/metadata/{key}/allLeaves");
         let container = self.get_container(token, &path, &[]).await?;
         Ok(container
-            .children_named(&["Video", "Directory"])
+            .children_named(&["Video", "Directory", "Metadata"])
             .into_iter()
             .filter_map(|node| self.map_item(node, "episode"))
             .collect())
@@ -311,7 +312,7 @@ impl PlexClient {
         let path = format!("library/metadata/{key}");
         let container = self.get_container(token, &path, &[]).await?;
         let node = container
-            .children_named(&["Video", "Directory"])
+            .children_named(&["Video", "Directory", "Metadata"])
             .into_iter()
             .next()
             .ok_or_else(|| AppError::media_server_invalid("The Plex item could not be read."))?;
@@ -1270,7 +1271,7 @@ mod tests {
             } else if request.path.starts_with("/library/sections/1/all?") {
                 Reply::json(
                     200,
-                    r#"{"MediaContainer":{"size":2,"totalSize":1,"Video":[{
+                    r#"{"MediaContainer":{"size":2,"totalSize":1,"Metadata":[{
                         "ratingKey":"000123",
                         "type":"movie",
                         "title":"A Film",
@@ -1337,7 +1338,7 @@ mod tests {
             if request.path == "/library/metadata/500" {
                 Reply::json(
                     200,
-                    r#"{"MediaContainer":{"Directory":[{
+                    r#"{"MediaContainer":{"Metadata":[{
                         "ratingKey":"500","type":"show","title":"A Show","year":2020,
                         "leafCount":8,"viewedLeafCount":2,
                         "thumb":"/library/metadata/500/thumb",
@@ -1347,7 +1348,7 @@ mod tests {
             } else if request.path == "/library/metadata/500/allLeaves" {
                 Reply::json(
                     200,
-                    r#"{"MediaContainer":{"size":2,"Video":[
+                    r#"{"MediaContainer":{"size":2,"Metadata":[
                         {"ratingKey":"501","type":"episode","title":"Pilot","parentIndex":1,
                          "index":1,"parentRatingKey":"600","grandparentRatingKey":"500",
                          "duration":2700000,"thumb":"/library/metadata/501/thumb"},
@@ -1407,7 +1408,7 @@ mod tests {
             if request.path == "/library/metadata/600/children" {
                 Reply::json(
                     200,
-                    r#"{"MediaContainer":{"size":1,"Video":[{
+                    r#"{"MediaContainer":{"size":1,"Metadata":[{
                         "ratingKey":"601","type":"episode","title":"Pilot","parentIndex":1,
                         "index":1,"parentRatingKey":"600","grandparentRatingKey":"500",
                         "duration":2700000
@@ -1545,7 +1546,7 @@ mod tests {
             if request.path == "/library/metadata/1001" {
                 Reply::json(
                     200,
-                    r#"{"MediaContainer":{"size":1,"Video":[{
+                    r#"{"MediaContainer":{"size":1,"Metadata":[{
                         "ratingKey":"1001","type":"movie","title":"A Film","year":2024,
                         "duration":7200000,"viewOffset":3600000,"lastViewedAt":1700000100,
                         "viewCount":0,"thumb":"/library/metadata/1001/thumb",
