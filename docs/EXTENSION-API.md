@@ -343,6 +343,8 @@ The interrupt handler stops a loop at the deadline. A memory failure maps to
 | `extension_run` | `{ extensionId, op, args? }` | `ExtensionRunResult` |
 | `extension_open` | `{ extensionId, externalUrl }` | `ExtensionOpenResult` |
 | `extension_logs` | `{ extensionId, limit? }` | `ExtensionLogEntry[]` |
+| `extension_plan` | `{ input: PstreamPlanInput }` | `PlaybackPlan` |
+| `extension_progress` | `{ input: PstreamProgressInput }` | `ProgressSummary` |
 
 `ExtensionInfo` adds `source`, either `builtin` or `sideload`, alongside trust,
 enabled, version, capabilities, legal kind and the last health result.
@@ -415,7 +417,21 @@ Web Docs under CC0 1.0. It makes no network request. The committed
 Sintel trailer and Flower under `app.marquee.community-sample`; it is labelled
 Unsigned and goes through the same inspect, consent and host path.
 
-## 10. Next slice
+## 10. Pstream playback slice
+
+`extension_plan` takes `extensionId`, `tmdbId`, `type`, `season`, `episode`
+and `streamIndex`. It reloads `pstream.resolve`, picks the index, checks a
+public HTTPS MP4 or HLS URL inside `mediaOrigins`, and returns a `PlaybackPlan`.
+A stream with headers returns a loopback proxy URL. The proxy injects the
+stored headers upstream and the page sends none. Captions return proxied WebVTT
+URLs through the same proxy with SRT to WebVTT conversion. HLS playlists are
+rewritten to proxy segment URLs with the same headers. Resume reads
+`playback_state`. `extension_progress` writes `playback_state` with origin
+`player` and history with `source_id` set to the extension id. Films complete
+at 90 percent and episodes at 80 percent. The newest write wins. No torrents.
+No DRM bypass. No bundled sources. No hardcoded hosts.
+
+## 11. Next slice
 
 Sideload install is complete for this build. Slice 1 of the pstream runner is
 complete: manifest `1.1` with `pstream` and `third-party-explicit`, the

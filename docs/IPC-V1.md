@@ -71,6 +71,8 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `extension_run` | `{ extensionId: string; op: string; args?: object \| null }` | `ExtensionRunResult` |
 | `extension_open` | `{ extensionId: string; externalUrl: string }` | `ExtensionOpenResult` |
 | `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
+| `extension_plan` | `{ input: PstreamPlanInput }` | `PlaybackPlan` |
+| `extension_progress` | `{ input: PstreamProgressInput }` | `ProgressSummary` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
 | `plex_pin_start` | none | `PlexPinStart` |
@@ -1112,6 +1114,14 @@ sample makes no network request. The manifest still lists its media origins:
 `extension_logs` returns newest first, up to 200 rows. The ring keeps 500 rows
 per extension and redacts token-like values before storage. The page loads the
 newest 50.
+
+`extension_plan` reloads `pstream.resolve` in Rust, picks one index, validates
+a public HTTPS MP4 or HLS URL inside `mediaOrigins`, and returns a
+`PlaybackPlan`. Streams with headers return a loopback proxy URL. The WebView
+never sends custom headers. Captions return proxied WebVTT URLs. Resume reads
+`playback_state`. `extension_progress` writes `playback_state` with origin
+`player` and a history row with `source_id` set to the extension id. Films
+complete at 90 percent and episodes at 80 percent. The newest write wins.
 
 ### 6.6 Player quality selection
 

@@ -5,14 +5,18 @@
     ApiCallError,
     apiErrorCode,
     describeApiError,
+    extensionPlan,
+    extensionProgressSet,
     mediaPlaybackOpen,
     mediaProgressSet,
     mediaTranscodeStop,
+    peekPendingPstreamSelection,
     peekPendingStremioSelection,
     playerSource,
     progressSet,
     stremioAddonPlan,
     stremioAddonProgressSet,
+    takePendingPstreamSelection,
     takePendingStremioSelection,
     titleDetail,
     type MediaPlaybackPlanOptions,
@@ -86,8 +90,19 @@
   const isMediaServerPlan = $derived(
     Boolean(plan?.serverId && plan?.itemId),
   );
+  const isPstreamPlan = $derived(
+    Boolean(
+      plan &&
+        !plan.serverId &&
+        plan.itemId &&
+        plan.itemId.startsWith("pstream:") &&
+        plan.sourceName,
+    ),
+  );
   const isStremioPlan = $derived(
-    Boolean(plan && !plan.serverId && plan.itemId && plan.sourceName),
+    Boolean(
+      plan && !plan.serverId && plan.itemId && plan.sourceName && !isPstreamPlan,
+    ),
   );
   const isPlexTitle = $derived(parsePlexItemId(id) !== null);
   const mediaServerTitle = $derived(
@@ -324,17 +339,32 @@
       startPositionSec: options.startPositionSec ?? null,
     };
     try {
-      const pending = peekPendingStremioSelection();
-      const stremioForThisTitle = pending !== null && pending.titleId === id;
+      const pendingStremio = peekPendingStremioSelection();
+      const stremioForThisTitle = pendingStremio !== null && pendingStremio.titleId === id;
       if (stremioForThisTitle) {
         takePendingStremioSelection();
       }
+      const pendingPstream = peekPendingPstreamSelection();
+      const pstreamForThisTitle = pendingPstream !== null && pendingPstream.titleId === id;
+      if (pstreamForThisTitle) {
+        takePendingPstreamSelection();
+      }
       let fetched: PlaybackPlan;
-      if (stremioForThisTitle && pending !== null) {
+      if (stremioForThisTitle && pendingStremio !== null) {
         fetched = await stremioAddonPlan({
-          addonId: pending.addonId,
-          videoId: pending.videoId,
-          streamIndex: pending.streamIndex,
+          addonId: pendingStremio.addonId,
+          videoId: pendingStremio.videoId,
+          streamIndex: pendingStremio.streamIndex,
+          startPositionSec: options.startPositionSec ?? null,
+        });
+      } else if (pstreamForThisTitle && pendingPstream !== null) {
+        fetched = await extensionPlan({
+          extensionId: pendingPstream.extensionId,
+          tmdbId: pendingPstream.tmdbId,
+          type: pendingPstream.type,
+          season: pendingPstream.season,
+          episode: pendingPstream.episode,
+          streamIndex: pendingPstream.streamIndex,
           startPositionSec: options.startPositionSec ?? null,
         });
       } else {
@@ -542,6 +572,29 @@
     }, 5000);
   }
 
+  function parsePstreamItemId(itemId: string): {
+    tmdbId: number;
+    type: "movie" | "series";
+    season: number | null;
+    episode: number | null;
+  } | null {
+    const parts = itemId.split(":");
+    if (parts.length !== 6 || parts[0] !== "pstream") return null;
+    const tmdbId = Number.parseInt(parts[1] ?? "", 10);
+    const type = parts[2];
+    if (!Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+    if (type !== "movie" && type !== "series") return null;
+    const season = Number.parseInt(parts[3] ?? "", 10);
+    const episode = Number.parseInt(parts[4] ?? "", 10);
+    if (!Number.isFinite(season) || !Number.isFinite(episode)) return null;
+    return {
+      tmdbId,
+      type,
+      season: type === "series" ? season : null,
+      episode: type === "series" ? episode : null,
+    };
+  }
+
   async function persist(
     completed = false,
     event: "progress" | "stopped" = "progress",
@@ -605,6 +658,34 @@
         }
       }
       return;
+    }
+
+    if (isPstreamPlan && plan.itemId && plan.sourceName) {
+      const parsed = parsePstreamItemId(plan.itemId);
+      if (parsed) {
+        if (event === "stopped" && serverStopped) return;
+        if (event === "stopped") serverStopped = true;
+        app.recordPlayerProgress(plan.titleId, position, total);
+        lastSaved = position;
+        try {
+          await extensionProgressSet({
+            extensionId: plan.sourceName,
+            tmdbId: parsed.tmdbId,
+            type: parsed.type,
+            season: parsed.season,
+            episode: parsed.episode,
+            event,
+            positionSec: Math.round(position),
+            durationSec: Math.round(total),
+            paused: event === "progress" && !playing,
+          });
+        } catch (error) {
+          if (event === "stopped") {
+            app.announce(`Could not save extension progress. ${describeApiError(error)}`);
+          }
+        }
+        return;
+      }
     }
 
     const local = app.demo || isBuiltinPlayableTitle(plan.titleId);
@@ -678,6 +759,34 @@
         });
       } catch {
         // A missed start report is retried by the 10 second progress cadence.
+      }
+      return;
+    }
+    if (isPstreamPlan && plan.itemId && plan.sourceName) {
+      const parsed = parsePstreamItemId(plan.itemId);
+      if (parsed) {
+        const total =
+          plan.kind === "hls" && plan.durationSec > 0
+            ? plan.durationSec
+            : Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
+              ? (videoEl?.duration ?? 0)
+              : plan.durationSec;
+        try {
+          await extensionProgressSet({
+            extensionId: plan.sourceName,
+            tmdbId: parsed.tmdbId,
+            type: parsed.type,
+            season: parsed.season,
+            episode: parsed.episode,
+            event: "playing",
+            positionSec: Math.round(videoEl?.currentTime ?? 0),
+            durationSec: Math.round(total),
+            paused: false,
+          });
+        } catch {
+          // A missed start report is retried by the 10 second progress cadence.
+        }
+        return;
       }
     }
   }

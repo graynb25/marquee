@@ -4,5 +4,7 @@ pub mod install;
 pub mod manifest;
 pub mod net;
 pub mod package;
+pub mod pstream;
+pub mod pstream_proxy;
 pub mod result;
 pub mod service;

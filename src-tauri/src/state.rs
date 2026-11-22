@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use crate::db::Db;
 use crate::error::AppResult;
+use crate::ext::pstream_proxy::PstreamProxy;
 use crate::ext::service::ExtensionService;
 use crate::image_cache::ImageCache;
 use crate::jellyfin::service::JellyfinService;
@@ -17,6 +20,7 @@ pub struct AppState {
     pub extensions: ExtensionService,
     pub stremio: StremioService,
     pub proxy: ProxyManager,
+    pub pstream_proxy: Arc<PstreamProxy>,
     pub images: ImageCache,
     pub version: &'static str,
 }
@@ -54,6 +58,7 @@ impl AppState {
             extensions: ExtensionService::new(db.clone()),
             stremio: StremioService::new(db.clone(), version),
             proxy: ProxyManager::new(),
+            pstream_proxy: Arc::new(PstreamProxy::new()),
             images,
             version,
         })

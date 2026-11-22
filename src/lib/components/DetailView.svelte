@@ -36,6 +36,7 @@
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
+  import PstreamStreams from "./PstreamStreams.svelte";
   import StremioStreams from "./StremioStreams.svelte";
 
   let {
@@ -167,6 +168,21 @@
     if (nextEpisode && nextEpisode.season === stremioSeason) return nextEpisode.number;
     if (detail.nextUp && detail.nextUp.season === stremioSeason) return detail.nextUp.episode;
     return 1;
+  });
+  const pstreamTmdbId = $derived.by(() => {
+    const found = detail.externalIds.find((entry) => entry.source === "tmdb");
+    if (!found) return null;
+    const parsed = Number.parseInt(found.id, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    return parsed;
+  });
+  const pstreamType = $derived.by((): "movie" | "series" => {
+    return detail.kind === "film" ? "movie" : "series";
+  });
+  const pstreamImdbId = $derived.by(() => {
+    const found = detail.externalIds.find((entry) => entry.source === "imdb");
+    if (!found || found.id.trim().length === 0) return null;
+    return found.id.trim();
   });
   const primaryTile = $derived(
     firstActionableTile(watchGroups, app.subscribed),
@@ -767,7 +783,7 @@
                 <h3 class="watch-group-title">Your extensions</h3>
                 {#if !desktop}
                   <p class="panel-note">
-                    Preview data. The desktop app queries your enabled Stremio addons for this title. Disabled addons are never queried.
+                    Preview data. The desktop app queries your enabled Stremio addons and P-Stream extensions for this title. Disabled packages are never queried.
                   </p>
                 {:else if isSeries}
                   <p class="panel-note num">
@@ -775,6 +791,15 @@
                   </p>
                 {/if}
                 <StremioStreams titleId={detail.id} season={stremioSeason} episode={stremioEpisode} />
+                <h4 class="watch-subgroup-title">P-Stream</h4>
+                <PstreamStreams
+                  titleId={detail.id}
+                  tmdbId={pstreamTmdbId}
+                  mediaType={pstreamType}
+                  season={stremioSeason}
+                  episode={stremioEpisode}
+                  imdbId={pstreamImdbId}
+                />
               </div>
 
               <div class="watch-group">

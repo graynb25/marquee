@@ -9,12 +9,17 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::db;
 use crate::db::extensions::{ExtensionLogRow, ExtensionRow};
 use crate::db::Db;
+use crate::domain::ProgressSummary;
 use crate::error::{AppError, AppResult};
 use crate::ext::host::{self, ExtLogger, ExtStorage, HostLimits};
 use crate::ext::install::{self, ExtensionInspect, PendingStore};
 use crate::ext::manifest::{ExtensionOp, Manifest};
 use crate::ext::package::{parse_package, ExtPackage};
+use crate::ext::pstream::{tmdb_kind_for, validate_plan_input, validate_progress_input};
+use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
+use crate::ext::pstream_proxy::PstreamProxy;
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
+use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant};
 
 const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_QUERY_BYTES: usize = 200;
@@ -282,6 +287,296 @@ impl ExtensionService {
             url: url.to_string(),
             display_host: display,
         })
+    }
+
+    pub async fn plan(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        input: PstreamPlanInput,
+    ) -> AppResult<PlaybackPlan> {
+        let (extension_id, media_type, season, episode, index, start) =
+            validate_plan_input(&input)?;
+        let tmdb_id = input.tmdb_id;
+        let package = self
+            .db
+            .run({
+                let extension_id = extension_id.clone();
+                move |conn| {
+                    let row = db::extensions::get(conn, &extension_id)?
+                        .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                    if !row.enabled {
+                        return Err(AppError::extension_disabled());
+                    }
+                    if row.trust != "builtin" && row.trust != "community" {
+                        return Err(AppError::extension_untrusted());
+                    }
+                    row.manifest().map(|manifest| (row.name.clone(), manifest))
+                }
+            })
+            .await?;
+        let (extension_name, manifest) = package;
+        if !manifest.capabilities().contains(&"pstream") {
+            return Err(AppError::extension_denied(
+                "That extension has no pstream capability.",
+            ));
+        }
+        if manifest.api_version != "1.1" {
+            return Err(AppError::extension_denied("Pstream needs apiVersion 1.1."));
+        }
+        let tmdb_kind = tmdb_kind_for(&media_type).to_string();
+        let media_type_for_rows = media_type.clone();
+        let resolved = self
+            .db
+            .run(move |conn| {
+                use rusqlite::OptionalExtension;
+                let tmdb_text = tmdb_id.to_string();
+                let internal: Option<i64> = conn
+                    .query_row(
+                        "SELECT title_id FROM external_ids
+                          WHERE source = 'tmdb' AND external_id = ?1 AND kind = ?2 LIMIT 1",
+                        rusqlite::params![tmdb_text, tmdb_kind],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let internal = internal.ok_or_else(|| {
+                    AppError::not_found("That title is not in the local catalogue yet.")
+                })?;
+                let boundary = crate::db::stremio::boundary_id_for_title(conn, internal)?;
+                let (title, year, runtime_min, _) = crate::db::stremio::title_meta(conn, internal)?;
+                let episode_row = match (&media_type_for_rows as &str, season, episode) {
+                    ("series", s, e) => crate::db::stremio::episode_row_for(conn, internal, s, e)?,
+                    _ => None,
+                };
+                let imdb = crate::db::stremio::imdb_id_for_title(conn, internal)?;
+                Ok::<_, AppError>((
+                    internal,
+                    boundary,
+                    title,
+                    year,
+                    runtime_min * 60,
+                    episode_row,
+                    imdb,
+                ))
+            })
+            .await?;
+        let (internal_id, boundary, title, year, runtime_sec, episode_row, imdb) = resolved;
+        let episode_id = episode_row.map(|(id, _)| id).unwrap_or(0);
+        let mut args = serde_json::json!({
+            "tmdbId": tmdb_id,
+            "type": media_type,
+        });
+        if media_type == "series" {
+            args["season"] = serde_json::json!(season);
+            args["episode"] = serde_json::json!(episode);
+        }
+        if let Some(imdb) = imdb {
+            args["imdbId"] = serde_json::json!(imdb);
+        }
+        let run = self
+            .run(
+                extension_id.clone(),
+                "pstream.resolve".to_string(),
+                Some(args),
+            )
+            .await?;
+        let picked = run
+            .pstreams
+            .get(index)
+            .ok_or_else(|| AppError::validation("That stream index is not valid."))?;
+        let parsed = reqwest::Url::parse(&picked.url)
+            .map_err(|_| AppError::playback_rejected("That stream link is not valid."))?;
+        if parsed.to_string().len() > 2048 {
+            return Err(AppError::playback_rejected("That stream link is too long."));
+        }
+        let playback_kind = match picked.kind {
+            crate::ext::manifest::StreamKind::Mp4 => PlaybackKind::Mp4,
+            crate::ext::manifest::StreamKind::Hls => PlaybackKind::Hls,
+        };
+        let headers: Vec<(String, String)> = picked
+            .headers
+            .iter()
+            .map(|header| (header.name.clone(), header.value.clone()))
+            .collect();
+        let stream_url = if picked.needs_proxy || !headers.is_empty() {
+            let id = proxy.register(parsed.clone(), headers.clone());
+            proxy.proxy_url_for(&id).await?
+        } else {
+            parsed.to_string()
+        };
+        let mut subtitles: Vec<PlaybackSubtitle> = Vec::new();
+        for (caption_index, caption) in picked.captions.iter().take(8).enumerate() {
+            let Ok(caption_url) = reqwest::Url::parse(&caption.url) else {
+                continue;
+            };
+            let caption_id = proxy.register(caption_url, headers.clone());
+            let Ok(caption_proxy) = proxy.proxy_url_for(&caption_id).await else {
+                continue;
+            };
+            let language = if caption.lang.trim().is_empty() {
+                "und".to_string()
+            } else {
+                caption.lang.trim().to_ascii_lowercase()
+            };
+            let label = if caption.label.trim().is_empty() {
+                if language == "und" {
+                    "Subtitles".to_string()
+                } else {
+                    language.clone()
+                }
+            } else {
+                caption.label.trim().chars().take(64).collect::<String>()
+            };
+            subtitles.push(PlaybackSubtitle {
+                id: format!("pstream-{index}-{caption_index}"),
+                language,
+                label,
+                url: caption_proxy,
+                burn_in: false,
+            });
+        }
+        let duration_sec = episode_row.map(|(_, secs)| secs).unwrap_or(runtime_sec);
+        let stored =
+            self.db
+                .run(move |conn| {
+                    use rusqlite::OptionalExtension;
+                    let stored: Option<(i64, i64, i64)> = conn
+                        .query_row(
+                            "SELECT position_sec, duration_sec, completed FROM playback_state
+                          WHERE title_id = ?1 AND episode_id = ?2",
+                            rusqlite::params![internal_id, episode_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?;
+                    Ok::<_, AppError>(stored.map(|(position, duration, completed)| {
+                        (position, duration, completed == 1)
+                    }))
+                })
+                .await?;
+        let resume_position_sec = match start {
+            Some(value) => {
+                let duration = if duration_sec > 0 {
+                    duration_sec
+                } else {
+                    value.max(1)
+                };
+                if value > 4 && (duration <= 0 || (value as f64) < (duration as f64) * 0.95) {
+                    Some(value)
+                } else if value == 0 {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            None => stored.and_then(|(position, duration, completed)| {
+                if completed {
+                    return None;
+                }
+                let total = if duration > 0 { duration } else { duration_sec };
+                if position > 4 && (total <= 0 || (position as f64) < (total as f64) * 0.95) {
+                    Some(position)
+                } else {
+                    None
+                }
+            }),
+        };
+        let resume_position_sec = resume_position_sec.filter(|value| *value > 0);
+        let kind_label = match playback_kind {
+            PlaybackKind::Mp4 => "MP4",
+            PlaybackKind::Webm => "WebM",
+            PlaybackKind::Hls => "HLS",
+        };
+        let variant_label = if picked.needs_proxy || !headers.is_empty() {
+            format!("{kind_label} via proxy")
+        } else {
+            format!("{kind_label} source")
+        };
+        let variant_id = format!("pstream-{index}");
+        let variant = PlaybackVariant {
+            id: variant_id.clone(),
+            label: variant_label,
+            url: stream_url.clone(),
+            kind: playback_kind,
+            height: None,
+            bitrate: None,
+        };
+        let source_page = run.embeds.first().cloned().unwrap_or_default();
+        let item_id = format!("pstream:{tmdb_id}:{media_type}:{season}:{episode}:{index}");
+        Ok(PlaybackPlan {
+            title_id: boundary,
+            title,
+            year,
+            url: stream_url,
+            kind: playback_kind,
+            variants: vec![variant],
+            default_variant_id: variant_id,
+            duration_sec,
+            poster: String::new(),
+            subtitles,
+            headers: Vec::new(),
+            license_label: format!("{extension_name} Pstream stream"),
+            license_url: String::new(),
+            source_page,
+            source_name: extension_id,
+            play_session_id: None,
+            item_id: Some(item_id),
+            server_id: None,
+            resume_position_sec,
+        })
+    }
+
+    pub async fn progress(&self, input: PstreamProgressInput) -> AppResult<ProgressSummary> {
+        let (extension_id, event, season, episode) = validate_progress_input(&input)?;
+        let tmdb_id = input.tmdb_id;
+        let media_type = input.media_type.trim().to_string();
+        let _paused = input.paused;
+        let position = input.position_sec.clamp(0, 100 * 60 * 60);
+        let duration = input.duration_sec.clamp(0, 100 * 60 * 60);
+        let played_hint =
+            duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(90);
+        let db = self.db.clone();
+        db.run(move |conn| {
+            use rusqlite::OptionalExtension;
+            let tmdb_kind = tmdb_kind_for(&media_type).to_string();
+            let tmdb_text = tmdb_id.to_string();
+            let internal: Option<i64> = conn
+                .query_row(
+                    "SELECT title_id FROM external_ids
+                      WHERE source = 'tmdb' AND external_id = ?1 AND kind = ?2 LIMIT 1",
+                    rusqlite::params![tmdb_text, tmdb_kind],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let internal = internal.ok_or_else(|| {
+                AppError::not_found("That title is not in the local catalogue yet.")
+            })?;
+            let stored_imdb: Option<String> = None;
+            let _ = stored_imdb;
+            let row = db::extensions::get(conn, &extension_id)?
+                .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+            let _ = row;
+            let episode_id = if media_type == "series" {
+                crate::db::stremio::episode_row_for(conn, internal, season, episode)?
+                    .map(|(id, _)| id)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let completed = if event == "stopped" && played_hint {
+                Some(true)
+            } else {
+                None
+            };
+            crate::db::stremio::stremio_progress_set(
+                conn,
+                internal,
+                episode_id,
+                position,
+                duration,
+                completed,
+                &extension_id,
+            )
+        })
+        .await
     }
 
     async fn extension_lock(&self, id: &str) -> Arc<Mutex<()>> {

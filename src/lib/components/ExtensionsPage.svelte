@@ -620,6 +620,11 @@
                     {/each}
                     <span class="chip legal">{legalLabel(extension.legalKind)}</span>
                   </div>
+                  {#if extension.capabilities.includes("pstream")}
+                    <p class="panel-note pstream-note num">
+                      Pstream capability. Streams with custom headers need the loopback proxy. API {extension.apiVersion}.
+                    </p>
+                  {/if}
                 </div>
               </div>
 
@@ -1301,6 +1306,10 @@
 
   .desktop-note {
     margin-top: 10px;
+  }
+
+  .pstream-note {
+    margin-top: 8px;
   }
 
   .extension-card {

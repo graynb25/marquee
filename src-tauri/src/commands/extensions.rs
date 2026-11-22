@@ -2,11 +2,14 @@ use serde_json::Value;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::domain::ProgressSummary;
 use crate::error::{AppError, AppResult};
 use crate::ext::install::ExtensionInspect;
+use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
 use crate::ext::service::{
     ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionOpenResult, ExtensionRunResult,
 };
+use crate::player::PlaybackPlan;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -84,4 +87,23 @@ pub async fn extension_logs(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ExtensionLogEntry>> {
     state.extensions.logs(extension_id, limit).await
+}
+
+#[tauri::command]
+pub async fn extension_plan(
+    input: PstreamPlanInput,
+    state: State<'_, AppState>,
+) -> AppResult<PlaybackPlan> {
+    state
+        .extensions
+        .plan(state.pstream_proxy.clone(), input)
+        .await
+}
+
+#[tauri::command]
+pub async fn extension_progress(
+    input: PstreamProgressInput,
+    state: State<'_, AppState>,
+) -> AppResult<ProgressSummary> {
+    state.extensions.progress(input).await
 }

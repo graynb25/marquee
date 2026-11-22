@@ -814,6 +814,72 @@ export interface PstreamStream {
   headers: PstreamHeader[];
   captions: PstreamCaption[];
   needsProxy: boolean;
+  sourceLabel?: string;
+}
+
+export interface PstreamPickerCaption {
+  url: string;
+  lang: string;
+  label: string;
+}
+
+export interface PstreamPickerStream {
+  url: string;
+  kind: "mp4" | "hls";
+  needsProxy: boolean;
+  hasCaptions: boolean;
+  captions: PstreamPickerCaption[];
+  sourceLabel: string;
+  extensionId: string;
+  extensionName: string;
+  streamIndex: number;
+}
+
+export interface PstreamPickerGroup {
+  extensionId: string;
+  extensionName: string;
+  streams: PstreamPickerStream[];
+  embeds: string[];
+}
+
+export interface ExtensionPstreamInput {
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  imdbId?: string | null;
+}
+
+export interface ExtensionPlanInput {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  streamIndex: number;
+  startPositionSec?: number | null;
+}
+
+export interface ExtensionProgressInput {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  event: "playing" | "progress" | "stopped";
+  positionSec: number;
+  durationSec: number;
+  paused?: boolean;
+}
+
+export interface PstreamPendingSelection {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season: number | null;
+  episode: number | null;
+  streamIndex: number;
+  titleId: string;
 }
 
 export interface ExtensionRunResult {
@@ -1884,6 +1950,95 @@ export async function extensionLogs(
     return (previewExtensionLogs[extensionId] ?? []).slice(0, limit);
   }
   return call<ExtensionLogEntry[]>("extension_logs", { extensionId, limit });
+}
+
+export async function extensionRunPstream(
+  extensionId: string,
+  input: ExtensionPstreamInput,
+): Promise<ExtensionRunResult> {
+  const args: Record<string, unknown> = {
+    tmdbId: input.tmdbId,
+    type: input.type,
+  };
+  if (input.type === "series") {
+    args.season = input.season ?? 0;
+    args.episode = input.episode ?? 1;
+  }
+  if (input.imdbId && input.imdbId.trim().length > 0) {
+    args.imdbId = input.imdbId.trim();
+  }
+  return extensionRun(extensionId, "pstream.resolve", args);
+}
+
+export async function extensionPlan(input: ExtensionPlanInput): Promise<PlaybackPlan> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "PLAYBACK_REJECTED",
+      message: "P-Stream playback runs in the desktop app. This preview keeps a desktop only note.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<PlaybackPlan>("extension_plan", {
+    input: {
+      extensionId: input.extensionId,
+      tmdbId: input.tmdbId,
+      type: input.type,
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      streamIndex: input.streamIndex,
+      startPositionSec: input.startPositionSec ?? null,
+    },
+  });
+}
+
+export async function extensionProgressSet(
+  input: ExtensionProgressInput,
+): Promise<ProgressSummary> {
+  if (!isTauri()) {
+    const durationSec = Math.max(0, input.durationSec);
+    const positionSec =
+      durationSec > 0
+        ? Math.min(Math.max(0, input.positionSec), durationSec)
+        : Math.max(0, input.positionSec);
+    return {
+      episodeId: null,
+      season: null,
+      episode: null,
+      positionSec,
+      durationSec,
+      percent: durationSec > 0 ? Math.round((positionSec / durationSec) * 100) : 0,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+  }
+  return call<ProgressSummary>("extension_progress", {
+    input: {
+      extensionId: input.extensionId,
+      tmdbId: input.tmdbId,
+      type: input.type,
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      event: input.event,
+      positionSec: input.positionSec,
+      durationSec: input.durationSec,
+      paused: input.paused ?? false,
+    },
+  });
+}
+
+let pendingPstreamSelection: PstreamPendingSelection | null = null;
+
+export function setPendingPstreamSelection(selection: PstreamPendingSelection): void {
+  pendingPstreamSelection = selection;
+}
+
+export function takePendingPstreamSelection(): PstreamPendingSelection | null {
+  const next = pendingPstreamSelection;
+  pendingPstreamSelection = null;
+  return next;
+}
+
+export function peekPendingPstreamSelection(): PstreamPendingSelection | null {
+  return pendingPstreamSelection;
 }
 
 function stremioPreviewError(message: string): ApiCallError {
