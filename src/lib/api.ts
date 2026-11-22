@@ -746,6 +746,7 @@ export interface ForkRegistryEntryPreview {
   hosts: string[];
   meta: AetherMeta | null;
   installable: boolean;
+  generated: boolean;
   note: string | null;
 }
 
@@ -2080,7 +2081,8 @@ function previewForkRegistry(): ForkRegistryPreview {
         hosts: ["https://media.example.com"],
         meta: { fourK: true, dualAudio: false, subtitles: true, ads: false },
         installable: true,
-        note: null,
+        generated: true,
+        note: "Generated bridge code. Review hosts before enabling.",
       },
       {
         id: "app.marquee.fork-embed",
@@ -2090,11 +2092,12 @@ function previewForkRegistry(): ForkRegistryPreview {
         hosts: [],
         meta: null,
         installable: false,
-        note: "Needs inline bridge code to run.",
+        generated: false,
+        note: "Needs review: missing hosts. No hosts were invented.",
       },
     ],
     dropped: 1,
-    warnings: ["dropped fork source app.marquee.fork-embed: Needs inline bridge code to run."],
+    warnings: ["dropped fork source app.marquee.fork-embed: Needs review: missing hosts."],
   };
 }
 

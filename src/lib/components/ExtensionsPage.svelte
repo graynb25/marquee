@@ -1254,7 +1254,7 @@
           {/if}
           {#if desktop}
             <p class="panel-note desktop-note">
-              Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. A providers API repo falls back to its npm bundle including lib/index.js. Paid and DRM hosts are rejected.
+              Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. Maker blocks without code get generated bridge code when hosts exist. Missing hosts stay not installable. Paid, DRM, private and torrent hosts are rejected.
             </p>
           {/if}
         </form>
@@ -1293,7 +1293,13 @@
                     {#each aetherMarks(entry.meta) as mark (mark)}
                       <span class="chip">{mark}</span>
                     {/each}
-                    {#if !entry.installable && entry.note}
+                    {#if entry.installable && entry.generated}
+                      <span class="chip">Generated bridge</span>
+                    {/if}
+                    {#if !entry.installable}
+                      <span class="chip legal">Needs review</span>
+                    {/if}
+                    {#if entry.note}
                       <span class="chip legal">{entry.note}</span>
                     {/if}
                   </div>
@@ -1315,7 +1321,7 @@
               type="checkbox"
               bind:checked={forkConsent}
             />
-            I understand these are third party sources. Install them disabled.
+            I understand these are third party sources with generated bridge code. Install disabled only. I will review hosts before enabling.
           </label>
           <button
             class="button-paper"

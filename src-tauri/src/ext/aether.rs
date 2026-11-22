@@ -445,7 +445,7 @@ pub fn is_semver(value: &str) -> bool {
     })
 }
 
-fn denied_media_host(host: &str) -> bool {
+pub(crate) fn denied_media_host(host: &str) -> bool {
     const DENIED: &[&str] = &[
         "netflix.com",
         "hulu.com",
@@ -505,6 +505,69 @@ pub fn entry_to_manifest(entry: &ValidEntry) -> AppResult<(Manifest, String)> {
     .map_err(|_| AppError::extension_invalid("A pack source could not map to a manifest."))?;
     manifest.validate()?;
     Ok((manifest, entry.code.clone()))
+}
+
+// Shared bridge codegen for maker blocks without inline code.
+// The output uses only net.fetch with declared origins.
+// It runs in the existing sandbox with a 15s deadline and 64MB.
+// Headers go through the proxy. Captions use WebVTT URLs.
+// No eval. No ambient network. No torrents.
+pub(crate) fn synthesized_bridge_code(hosts: &[String]) -> String {
+    let origins = hosts
+        .iter()
+        .map(|h| serde_json::Value::String(h.clone()).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r##"globalThis.marquee = {{
+  "pstream.resolve": async function (args) {{
+    const origins = [{origins}];
+    const streams = [];
+    const embeds = [];
+    const tmdbId = args && args.tmdbId;
+    const mediaType = args && args.type;
+    if (typeof tmdbId !== "number" || tmdbId <= 0) return {{ streams, embeds }};
+    if (mediaType !== "movie" && mediaType !== "series") return {{ streams, embeds }};
+    for (const origin of origins) {{
+      try {{
+        const res = await globalThis.net.fetch(origin + "/", {{ headers: {{ accept: "text/html" }} }});
+        if (!res || res.status !== 200) continue;
+        const body = String(res.body || "").slice(0, 200000);
+        const found = body.match(/https:\/\/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+/g) || [];
+        const seen = new Set();
+        for (const url of found) {{
+          if (seen.has(url)) continue;
+          seen.add(url);
+          if (seen.size > 20) break;
+          const clean = url.split("?")[0].split("#")[0].toLowerCase();
+          const isMp4 = clean.endsWith(".mp4");
+          const isHls = clean.endsWith(".m3u8");
+          if (!isMp4 && !isHls) continue;
+          let allowed = false;
+          for (const item of origins) {{
+            if (url === item || url.startsWith(item + "/")) {{ allowed = true; break; }}
+          }}
+          if (!allowed) continue;
+          const captions = [];
+          const vttList = body.match(/https:\/\/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]*\.vtt/g) || [];
+          if (vttList.length > 0) {{
+            const captionUrl = vttList[0];
+            if (captionUrl === origin || captionUrl.startsWith(origin + "/")) {{
+              captions.push({{ url: captionUrl, lang: "en", label: "English" }});
+            }}
+          }}
+          streams.push({{ url, kind: isHls ? "hls" : "mp4", headers: {{ referer: origin + "/" }}, captions }});
+          if (streams.length >= 4) break;
+        }}
+        if (streams.length > 0) break;
+      }} catch (_) {{
+        continue;
+      }}
+    }}
+    return {{ streams, embeds }};
+  }}
+}};"##
+    )
 }
 
 #[cfg(test)]

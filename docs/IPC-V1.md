@@ -980,6 +980,7 @@ type ForkRegistryEntryPreview = {
   hosts: string[];
   meta: AetherMeta | null;
   installable: boolean;
+  generated: boolean;
   note: string | null;
 };
 
@@ -1173,11 +1174,19 @@ for 4K, dual audio, subs and ads when present.
 and returns the parsed sources and embeds without writing. Rust fetches the
 all.ts registry file with a 10 second timeout, a 5 MB cap and three redirect
 rechecks, reads entries as text without running them, and marks each entry
-installable or skipped with a note. `fork_registry_import` writes each
+installable or skipped with a note and a generated flag. Maker blocks with id
+plus name but no inline code get minimal bridge code when hosts exist. The
+bridge uses net.fetch with declared origins, runs in the sandbox with a 15s
+deadline and 64MB, uses the proxy for headers and WebVTT captions, and has no
+eval and no ambient network. Missing hosts stay not installable with a needs
+review note and no invented hosts. Embed URL patterns map to media origins
+after HTTPS public host checks. `fork_registry_import` writes each
 usable entry as a disabled community pstream package through the same path
-as a pack import. Paid and DRM hosts are rejected. A registry with no
-Marquee source list returns `FORK_NO_SOURCE_LIST`. The panel shows a third
-party explicit warning and needs explicit consent before import.
+as a pack import. Paid, DRM, private and torrent hosts are rejected. A registry with no
+Marquee source list returns `FORK_NO_SOURCE_LIST`. The panel shows generated
+versus needs review states, shows a third
+party explicit warning and needs explicit consent before import. Install writes
+disabled entries only.
 A providers-api style repo is a deployable Cloudflare Worker, not a source
 list. It has no src/all.ts. Its package.json on master depends on the npm
 bundle @movie-web/providers. The importer falls back to that npm bundle

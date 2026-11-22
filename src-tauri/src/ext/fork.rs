@@ -46,6 +46,7 @@ pub struct ForkRegistryEntryPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<crate::ext::manifest::AetherMeta>,
     pub installable: bool,
+    pub generated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -73,6 +74,7 @@ pub(crate) struct RegistryEntry {
     meta: Option<crate::ext::manifest::AetherMeta>,
     manifest_url: Option<String>,
     code_hash: Option<String>,
+    raw: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1384,6 +1386,7 @@ fn parse_entry_block(
         meta,
         manifest_url,
         code_hash,
+        raw: block.to_string(),
     })
 }
 
@@ -1718,6 +1721,284 @@ fn get_meta(block: &str) -> Option<crate::ext::manifest::AetherMeta> {
     }
 }
 
+fn is_valid_fork_id(id: &str) -> bool {
+    if id.len() < 3 || id.len() > 128 {
+        return false;
+    }
+    if !id.contains('.') {
+        return false;
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    if id.starts_with(|c: char| !c.is_ascii_lowercase()) {
+        return false;
+    }
+    if id.contains("..") {
+        return false;
+    }
+    true
+}
+
+fn normalize_maker_id(raw: &str) -> Option<String> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.is_empty() || lowered.len() > 128 {
+        return None;
+    }
+    let mut clean = String::with_capacity(lowered.len());
+    for c in lowered.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_' {
+            clean.push(c);
+        } else {
+            clean.push('-');
+        }
+    }
+    while clean.contains("..") {
+        clean = clean.replace("..", "-");
+    }
+    let clean = clean
+        .trim_matches(|c| c == '-' || c == '_' || c == '.')
+        .to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    let with_dot = if clean.contains('.') {
+        clean
+    } else {
+        format!("app.marquee.fork-{clean}")
+    };
+    if with_dot.len() < 3 || with_dot.len() > 128 {
+        return None;
+    }
+    if is_valid_fork_id(&with_dot) {
+        Some(with_dot)
+    } else {
+        None
+    }
+}
+
+fn origin_from_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cut = trimmed
+        .split(['{', '}', '*', ' ', '\t', '\n', '\r', '"', '\''])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cut.is_empty() || !cut.starts_with("https://") {
+        return None;
+    }
+    let url = crate::ext::net::public_https_url(cut)?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.is_empty() || crate::ext::net::is_private_host(&host) {
+        return None;
+    }
+    if crate::ext::aether::denied_media_host(&host) {
+        return None;
+    }
+    crate::ext::net::HostRule::parse(&format!("https://{host}"))?;
+    Some(format!("https://{host}"))
+}
+
+fn find_https_candidates(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index + 8 < bytes.len() {
+        if text[index..].starts_with("https://") {
+            let mut end = index + 8;
+            while end < text.len() {
+                let c = text.as_bytes()[end] as char;
+                if c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '.' | '-'
+                            | '_'
+                            | '/'
+                            | '?'
+                            | '#'
+                            | ':'
+                            | '@'
+                            | '!'
+                            | '$'
+                            | '&'
+                            | '\''
+                            | '('
+                            | ')'
+                            | '*'
+                            | '+'
+                            | ','
+                            | ';'
+                            | '='
+                            | '%'
+                            | '~'
+                    )
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > index + 8 {
+                out.push(text[index..end].to_string());
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn maker_block_reject_reason(block: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    if lower.contains("torrent") {
+        return Some("Torrents are not supported.".to_string());
+    }
+    for key in [
+        "paid",
+        "paidservice",
+        "ispaid",
+        "drm",
+        "hasdrm",
+        "widevine",
+        "playready",
+        "fairplay",
+    ] {
+        if get_bool(block, &[key]).unwrap_or(false) {
+            return Some("Paid and DRM sources are rejected.".to_string());
+        }
+    }
+    None
+}
+
+fn validate_declared_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Host is not a usable HTTPS origin.".to_string());
+    }
+    let parsed = crate::ext::net::HostRule::parse(&trimmed);
+    let Some(rule) = parsed else {
+        if crate::ext::net::public_https_url(&trimmed).is_none() {
+            return Err("Private hosts are rejected.".to_string());
+        }
+        return Err("Host is not a usable HTTPS origin.".to_string());
+    };
+    if crate::ext::aether::denied_media_host(rule.host()) {
+        return Err("Paid and DRM hosts are rejected.".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn maker_media_origins(block: &str, declared: &[String]) -> Result<Vec<String>, String> {
+    if let Some(reason) = maker_block_reject_reason(block) {
+        return Err(reason);
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    for raw in declared {
+        let kept = validate_declared_host(raw)?;
+        if !hosts.contains(&kept) {
+            hosts.push(kept);
+        }
+    }
+    if !hosts.is_empty() {
+        hosts.truncate(16);
+        return Ok(hosts);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for key in [
+        "embedUrl",
+        "embedURL",
+        "baseUrl",
+        "baseURL",
+        "base",
+        "url",
+        "origin",
+        "domain",
+        "pattern",
+        "endpoint",
+        "apiUrl",
+        "scrapeUrl",
+        "sourceUrl",
+    ] {
+        if let Some(value) = get_string_field(block, &[key]) {
+            candidates.push(value);
+        }
+    }
+    for key in [
+        "urls",
+        "origins",
+        "domains",
+        "embeds",
+        "patterns",
+        "bases",
+        "embedUrls",
+        "baseUrls",
+    ] {
+        if let Some(list) = get_string_array(block, &[key]) {
+            candidates.extend(list);
+        }
+    }
+    let mut inferred: Vec<String> = Vec::new();
+    for candidate in candidates {
+        if let Some(origin) = origin_from_pattern(&candidate) {
+            if !inferred.contains(&origin) {
+                inferred.push(origin);
+            }
+            continue;
+        }
+        for found in find_https_candidates(&candidate) {
+            if let Some(origin) = origin_from_pattern(&found) {
+                if !inferred.contains(&origin) {
+                    inferred.push(origin);
+                }
+            } else if found.to_ascii_lowercase().contains("torrent") {
+                return Err("Torrents are not supported.".to_string());
+            }
+        }
+        if inferred.len() >= 16 {
+            break;
+        }
+    }
+    inferred.truncate(16);
+    Ok(inferred)
+}
+
+fn synthesize_maker_entry(entry: &RegistryEntry) -> Result<(RegistryEntry, bool), String> {
+    if entry
+        .code
+        .as_deref()
+        .is_some_and(|code| code.contains("pstream.resolve"))
+    {
+        return Ok((entry.clone(), false));
+    }
+    if entry.id.trim().is_empty() || entry.name.trim().is_empty() {
+        return Err("Missing id or name.".to_string());
+    }
+    let hosts = maker_media_origins(&entry.raw, &entry.hosts)?;
+    if hosts.is_empty() {
+        return Err("Needs review: missing hosts. No hosts were invented.".to_string());
+    }
+    let id = normalize_maker_id(&entry.id)
+        .ok_or_else(|| "Id is not usable after cleanup.".to_string())?;
+    let code = crate::ext::aether::synthesized_bridge_code(&hosts);
+    if !code.contains("pstream.resolve") {
+        return Err("Bridge code did not validate.".to_string());
+    }
+    let mut made = entry.clone();
+    made.id = id;
+    made.hosts = hosts;
+    made.code = Some(code);
+    made.manifest_url = None;
+    made.code_hash = None;
+    Ok((made, true))
+}
+
 fn entry_to_pack_json(entry: &RegistryEntry, description: &str) -> serde_json::Value {
     let mut item = serde_json::json!({
         "id": entry.id,
@@ -1785,72 +2066,59 @@ fn build_preview(resolved: &ResolvedRegistry) -> AppResult<(ForkRegistryPreview,
     let mut previews = Vec::new();
     let mut valid_entries = Vec::new();
     for entry in &listed {
-        if !seen.insert(entry.id.clone()) {
+        let preview_id = normalize_maker_id(&entry.id).unwrap_or_else(|| entry.id.clone());
+        if !seen.insert(preview_id.clone()) {
             dropped += 1;
             warnings.push(format!("dropped duplicate fork source {}", entry.id));
             previews.push(ForkRegistryEntryPreview {
-                id: entry.id.clone(),
+                id: preview_id,
                 name: entry.name.clone(),
                 version: entry.version.clone(),
                 kind: entry.kind.clone(),
                 hosts: entry.hosts.clone(),
                 meta: entry.meta.clone(),
                 installable: false,
+                generated: false,
                 note: Some("Duplicate id. The first entry wins.".to_string()),
             });
             continue;
         }
-        if entry
-            .code
-            .as_deref()
-            .is_none_or(|code| !code.contains("pstream.resolve"))
-        {
-            dropped += 1;
-            let note = if entry.hosts.is_empty() {
-                "Needs inline bridge code and one HTTPS media origin.".to_string()
-            } else {
-                "Needs inline bridge code to run.".to_string()
-            };
-            warnings.push(format!("dropped fork source {}: {note}", entry.id));
-            previews.push(ForkRegistryEntryPreview {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                kind: entry.kind.clone(),
-                hosts: entry.hosts.clone(),
-                meta: entry.meta.clone(),
-                installable: false,
-                note: Some(note),
-            });
-            continue;
-        }
-        if entry.hosts.is_empty() {
-            dropped += 1;
-            let note = "Needs one HTTPS media origin.".to_string();
-            warnings.push(format!("dropped fork source {}: {note}", entry.id));
-            previews.push(ForkRegistryEntryPreview {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                kind: entry.kind.clone(),
-                hosts: entry.hosts.clone(),
-                meta: entry.meta.clone(),
-                installable: false,
-                note: Some(note),
-            });
-            continue;
-        }
-        match validate_candidate(entry, &resolved.label) {
-            Ok(valid) => {
+        let (candidate, generated) = match synthesize_maker_entry(entry) {
+            Ok((made, was_made)) => (made, was_made),
+            Err(note) => {
+                dropped += 1;
+                warnings.push(format!("dropped fork source {}: {note}", entry.id));
                 previews.push(ForkRegistryEntryPreview {
-                    id: entry.id.clone(),
+                    id: preview_id,
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    kind: entry.kind.clone(),
+                    hosts: entry.hosts.clone(),
+                    meta: entry.meta.clone(),
+                    installable: false,
+                    generated: false,
+                    note: Some(note),
+                });
+                continue;
+            }
+        };
+        match validate_candidate(&candidate, &resolved.label) {
+            Ok(valid) => {
+                let note = if generated {
+                    Some("Generated bridge code. Review hosts before enabling.".to_string())
+                } else {
+                    None
+                };
+                previews.push(ForkRegistryEntryPreview {
+                    id: valid.id.clone(),
                     name: entry.name.clone(),
                     version: entry.version.clone(),
                     kind: entry.kind.clone(),
                     hosts: valid.hosts.clone(),
                     meta: valid.meta.clone(),
                     installable: true,
-                    note: None,
+                    generated,
+                    note,
                 });
                 valid_entries.push(valid);
             }
@@ -1858,13 +2126,14 @@ fn build_preview(resolved: &ResolvedRegistry) -> AppResult<(ForkRegistryPreview,
                 dropped += 1;
                 warnings.push(format!("dropped fork source {}: {reason}", entry.id));
                 previews.push(ForkRegistryEntryPreview {
-                    id: entry.id.clone(),
+                    id: preview_id,
                     name: entry.name.clone(),
                     version: entry.version.clone(),
                     kind: entry.kind.clone(),
-                    hosts: entry.hosts.clone(),
+                    hosts: candidate.hosts.clone(),
                     meta: entry.meta.clone(),
                     installable: false,
+                    generated: false,
                     note: Some(reason),
                 });
             }
@@ -2353,5 +2622,141 @@ mod tests {
         assert!(guidance.iter().any(|w| w.contains("2.4.13")));
         assert!(guidance.iter().any(|w| w.contains("/scrape")));
         assert!(guidance.iter().any(|w| w.contains("Preview never calls")));
+    }
+
+    fn maker_without_code(id: &str, maker: &str, fields: &str) -> String {
+        format!("{maker}({{ id: \"{id}\", name: \"Example\", rank: 10, {fields} }})")
+    }
+
+    #[test]
+    fn maker_without_code_builds_bridge_when_hosts_exist() {
+        let text = maker_without_code(
+            "app.marquee.fork-bridge",
+            "makeSourcerer",
+            "hosts: [\"https://media.example.com\"]",
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(preview.sources.len(), 1);
+        assert!(preview.sources[0].installable);
+        assert!(preview.sources[0].generated);
+        assert!(preview.sources[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Generated"));
+        assert!(valid[0].code.contains("pstream.resolve"));
+        assert!(valid[0].code.contains("net.fetch"));
+        assert!(!valid[0].code.contains("eval"));
+        assert_eq!(
+            valid[0].hosts,
+            vec!["https://media.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn maker_without_hosts_stays_not_installable() {
+        let text = maker_without_code("app.marquee.fork-missing", "makeEmbed", "rank: 10");
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert!(valid.is_empty());
+        assert_eq!(preview.sources.len(), 1);
+        assert!(!preview.sources[0].installable);
+        assert!(!preview.sources[0].generated);
+        assert!(preview.sources[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing hosts"));
+    }
+
+    #[test]
+    fn maker_paid_host_is_rejected() {
+        let text = maker_without_code(
+            "app.marquee.fork-paid",
+            "makeSourcerer",
+            "hosts: [\"https://netflix.com\"]",
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert!(valid.is_empty());
+        assert!(!preview.sources[0].installable);
+        assert!(preview.sources[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Paid"));
+    }
+
+    #[test]
+    fn maker_private_host_is_rejected() {
+        let text = maker_without_code(
+            "app.marquee.fork-private",
+            "makeEmbed",
+            "hosts: [\"https://192.168.1.20\"]",
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert!(valid.is_empty());
+        assert!(!preview.sources[0].installable);
+        assert!(preview.sources[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Private"));
+    }
+
+    #[test]
+    fn maker_embed_pattern_maps_to_origin() {
+        let text = maker_without_code(
+            "app.marquee.fork-pattern",
+            "makeEmbed",
+            "embedUrl: \"https://media.example.com/embed/{id}\"",
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(valid.len(), 1);
+        assert!(preview.sources[0].installable);
+        assert!(preview.sources[0].generated);
+        assert_eq!(
+            valid[0].hosts,
+            vec!["https://media.example.com".to_string()]
+        );
     }
 }
