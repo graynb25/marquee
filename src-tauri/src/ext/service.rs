@@ -200,16 +200,72 @@ impl ExtensionService {
         } else {
             crate::ext::aether::read_pack_file(&trimmed)?
         };
-        let (entries, mut dropped, mut warnings) = crate::ext::aether::parse_pack(&text)?;
+        let (entries, dropped, warnings) = crate::ext::aether::parse_pack(&text)?;
+        self.install_valid_entries(
+            entries,
+            dropped,
+            warnings,
+            "pack source",
+            "Aether pack entry installed disabled by default.",
+            "That pack has no usable sources.",
+        )
+        .await
+    }
+
+    /// Preview a providers fork registry without writing. The registry file
+    /// is fetched in Rust and read as text. No registry JS runs.
+    pub async fn fork_registry_preview(
+        &self,
+        source: String,
+        app_version: String,
+    ) -> AppResult<crate::ext::fork::ForkRegistryPreview> {
+        let (preview, _) = crate::ext::fork::load_registry(&source, &app_version).await?;
+        Ok(preview)
+    }
+
+    /// Import a providers fork registry. Each usable entry maps to one
+    /// community pstream package and is stored disabled by default.
+    pub async fn fork_registry_import(
+        &self,
+        source: String,
+        app_version: String,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        let (preview, entries) = crate::ext::fork::load_registry(&source, &app_version).await?;
+        if entries.is_empty() {
+            return Err(AppError::extension_invalid(
+                "That registry has no usable sources.",
+            ));
+        }
+        self.install_valid_entries(
+            entries,
+            preview.dropped,
+            preview.warnings,
+            "fork source",
+            "Fork registry entry installed disabled by default.",
+            "That registry has no usable sources.",
+        )
+        .await
+    }
+
+    async fn install_valid_entries(
+        &self,
+        entries: Vec<crate::ext::aether::ValidEntry>,
+        mut dropped: usize,
+        mut warnings: Vec<String>,
+        origin_label: &str,
+        log_line: &str,
+        empty_message: &str,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
         let mut installed_ids = Vec::new();
         for entry in entries {
+            let entry_id = entry.id.clone();
             let (manifest, code) = match crate::ext::aether::entry_to_manifest(&entry) {
                 Ok(mapped) => mapped,
                 Err(error) => {
                     dropped += 1;
                     warnings.push(format!(
-                        "dropped pack source {}: {}",
-                        entry.id, error.message
+                        "dropped {origin_label} {entry_id}: {}",
+                        error.message
                     ));
                     continue;
                 }
@@ -221,6 +277,7 @@ impl ExtensionService {
             let manifest_clone = manifest.clone();
             let code_clone = code.clone();
             let code_sha_clone = code_sha.clone();
+            let log_line = log_line.to_string();
             self.db
                 .run(move |conn| {
                     let existing = db::extensions::get(conn, &manifest_clone.id)?;
@@ -233,21 +290,14 @@ impl ExtensionService {
                     if existing.is_none() {
                         db::extensions::set_enabled(conn, &row.id, false)?;
                     }
-                    db::extensions::insert_log(
-                        conn,
-                        &row.id,
-                        "info",
-                        "Aether pack entry installed disabled by default.",
-                    )?;
+                    db::extensions::insert_log(conn, &row.id, "info", &log_line)?;
                     Ok::<_, AppError>(())
                 })
                 .await?;
             installed_ids.push(manifest.id.clone());
         }
         if installed_ids.is_empty() {
-            return Err(AppError::extension_invalid(
-                "That pack has no usable sources.",
-            ));
+            return Err(AppError::extension_invalid(empty_message));
         }
         warnings.sort();
         warnings.dedup();

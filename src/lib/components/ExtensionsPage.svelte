@@ -8,10 +8,11 @@
     extensionInspect,
     extensionInstall,
     extensionList,
-    extensionLogs,
-    extensionRemove,
+    extensionLogs,    extensionRemove,
     extensionRun,
     extensionToggle,
+    forkRegistryImport,
+    forkRegistryPreview,
     previewCommunityInspection,
     stremioAddonAdd,
     stremioAddonHealth,
@@ -24,12 +25,14 @@
     type ExtensionInspect,
     type ExtensionLogEntry,
     type ExtensionRunResult,
+    type ForkRegistryPreview,
     type StremioAddonHealth,
     type StremioAddonInfo,
   } from "../api";
   import { formatHistoryWhen, formatRuntime } from "../format";
   import { isTauri } from "../ipc";
   import { aetherMarks, isAetherExtension, validateAetherPackSource } from "../aether";
+  import { validateForkRegistrySource } from "../fork";
   import { stremioHostOf, validateStremioManifestUrl } from "../stremio";
   import Artwork from "./Artwork.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -80,6 +83,13 @@
   let aetherBusy = $state(false);
   let aetherMessage = $state("");
   let aetherTone = $state<"info" | "success" | "error">("info");
+  let forkSource = $state("");
+  let forkError = $state("");
+  let forkBusy = $state(false);
+  let forkPreview = $state<ForkRegistryPreview | null>(null);
+  let forkConsent = $state(false);
+  let forkMessage = $state("");
+  let forkTone = $state<"info" | "success" | "error">("info");
   const desktop = $derived(isTauri());
   const logTarget = $derived(
     extensions.find((extension) => extension.id === logTargetId) ?? extensions[0] ?? null,
@@ -322,6 +332,60 @@
       }
     } catch (error) {
       aetherError = describeApiError(error);
+    }
+  }
+
+  async function previewForkRegistry(): Promise<void> {
+    forkError = "";
+    forkMessage = "";
+    forkPreview = null;
+    const localError = validateForkRegistrySource(forkSource);
+    if (localError) {
+      forkError = localError;
+      return;
+    }
+    forkBusy = true;
+    try {
+      forkPreview = await forkRegistryPreview(forkSource.trim());
+      forkConsent = false;
+      if (forkPreview.sources.length === 0) {
+        forkMessage = "That registry published no entries. Try a pack JSON or .mqx file instead.";
+        forkTone = "info";
+      }
+    } catch (error) {
+      forkError = describeApiError(error);
+    } finally {
+      forkBusy = false;
+    }
+  }
+
+  async function importForkRegistry(): Promise<void> {
+    forkError = "";
+    forkMessage = "";
+    if (!desktop) {
+      forkError =
+        "Fork registry import runs in the desktop app. This preview shows sample entries and writes nothing.";
+      return;
+    }
+    if (!forkPreview || !forkConsent) return;
+    forkBusy = true;
+    try {
+      const result = await forkRegistryImport(forkSource.trim());
+      extensions = await extensionList();
+      const usable = forkPreview.sources.filter((entry) => entry.installable).length;
+      forkMessage =
+        `Installed ${result.installed.length} of ${usable} usable fork ${usable === 1 ? "entry" : "entries"} disabled by default. Dropped ${result.dropped} bad ${result.dropped === 1 ? "entry" : "entries"}. Enable one in the list above to query it.`;
+      forkTone = "success";
+      forkPreview = null;
+      forkConsent = false;
+      forkSource = "";
+      if (result.warnings.length > 0) {
+        forkMessage += ` ${result.warnings.slice(0, 2).join(" ")}`;
+      }
+    } catch (error) {
+      forkError = describeApiError(error);
+    } finally {
+      forkBusy = false;
     }
   }
 
@@ -1134,6 +1198,149 @@
             role="status"
           >
             {aetherMessage}
+          </p>
+        {/if}
+      </section>
+
+      <section class="panel" aria-labelledby="fork-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="fork-title">Fork registries</h2>
+            <p>A providers fork repo or npm package. Each usable entry becomes a disabled P-Stream package.</p>
+          </div>
+        </div>
+
+        {#if !desktop}
+          <div class="page-notice">
+            <DataNotice
+              tone="info"
+              title="Preview data"
+              body="Fork registry import runs in the desktop app. This preview shows sample entries and writes nothing."
+            />
+          </div>
+        {/if}
+
+        <form
+          class="stremio-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void previewForkRegistry();
+          }}
+        >
+          <label class="stremio-label" for="fork-source">
+            Registry URL
+            <span class="stremio-hint">Paste a github.com repo or npm package link. Code is read as text and never run.</span>
+          </label>
+          <div class="stremio-row">
+            <input
+              id="fork-source"
+              class="stremio-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="https://github.com/example/providers-fork"
+              bind:value={forkSource}
+              aria-invalid={forkError.length > 0}
+              aria-describedby={forkError ? "fork-source-error" : undefined}
+            />
+            <button class="button-paper" type="submit" disabled={forkBusy}>
+              <Icon name="search" size={15} />
+              {forkBusy ? "Reading..." : "Preview registry"}
+            </button>
+          </div>
+          {#if forkError}
+            <p class="key-message error" id="fork-source-error" role="alert">{forkError}</p>
+          {/if}
+          {#if desktop}
+            <p class="panel-note desktop-note">
+              Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. Paid and DRM hosts are rejected.
+            </p>
+          {/if}
+        </form>
+
+        {#if forkPreview}
+          <div class="page-notice">
+            <DataNotice
+              tone="warning"
+              title="Third party explicit"
+              body={`This registry lists ${forkPreview.sources.length} ${forkPreview.sources.length === 1 ? "entry" : "entries"}. Entries install disabled and stay inert until you enable one. Enable only hosts you trust.`}
+            />
+          </div>
+          <p class="panel-note num">
+            {forkPreview.registry} at v{forkPreview.version}. Dropped {forkPreview.dropped} bad {forkPreview.dropped === 1 ? "entry" : "entries"}.
+          </p>
+          {#each forkPreview.sources as entry (entry.id)}
+            <article class="extension-card" aria-labelledby={`fork-${entry.id}`}>
+              <div class="extension-top">
+                <span class="extension-icon" aria-hidden="true">
+                  <Icon name="layers" size={24} />
+                </span>
+                <div class="extension-copy">
+                  <div class="extension-title-row">
+                    <h3 id={`fork-${entry.id}`}>{entry.name}</h3>
+                    <span class="chip">{entry.kind === "embed" ? "Embed" : "Source"}</span>
+                    <span class="enabled-badge" class:on={entry.installable}>
+                      {entry.installable ? "Installs disabled" : "Skipped"}
+                    </span>
+                  </div>
+                  <p class="extension-id">
+                    <span class="mono">{entry.id}</span>
+                    <span class="dot" aria-hidden="true">·</span>
+                    <span class="num">v{entry.version}</span>
+                  </p>
+                  <div class="chip-row">
+                    {#each aetherMarks(entry.meta) as mark (mark)}
+                      <span class="chip">{mark}</span>
+                    {/each}
+                    {#if !entry.installable && entry.note}
+                      <span class="chip legal">{entry.note}</span>
+                    {/if}
+                  </div>
+                  {#if entry.hosts.length > 0}
+                    <p class="panel-note num">Hosts: {entry.hosts.join(", ")}</p>
+                  {/if}
+                </div>
+              </div>
+            </article>
+          {/each}
+          {#if forkPreview.warnings.length > 0}
+            <p class="panel-note warning-note">
+              {forkPreview.warnings.slice(0, 2).join(" ")}
+            </p>
+          {/if}
+          <label class="stremio-label" for="fork-consent">
+            <input
+              id="fork-consent"
+              type="checkbox"
+              bind:checked={forkConsent}
+            />
+            I understand these are third party sources. Install them disabled.
+          </label>
+          <button
+            class="button-paper"
+            type="button"
+            onclick={() => void importForkRegistry()}
+            disabled={!desktop || forkBusy || !forkConsent || !forkPreview.sources.some((entry) => entry.installable)}
+          >
+            <Icon name="plus" size={15} />
+            {forkBusy ? "Importing..." : "Import disabled"}
+          </button>
+          {#if !desktop}
+            <p class="panel-note desktop-note">
+              Import writes to the SQLite store, so it stays disabled in this preview.
+            </p>
+          {/if}
+        {/if}
+
+        {#if forkMessage}
+          <p
+            class="key-message"
+            class:error={forkTone === "error"}
+            class:success={forkTone === "success"}
+            role="status"
+          >
+            {forkMessage}
           </p>
         {/if}
       </section>

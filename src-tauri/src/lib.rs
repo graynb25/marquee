@@ -97,6 +97,8 @@ pub fn run() {
             commands::extensions::extension_plan,
             commands::extensions::extension_progress,
             commands::extensions::aether_pack_import,
+            commands::extensions::fork_registry_preview,
+            commands::extensions::fork_registry_import,
             commands::media::media_server_add,
             commands::media::plex_pin_start,
             commands::media::plex_pin_complete,

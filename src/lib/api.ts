@@ -74,6 +74,7 @@ export type ApiErrorCode =
   | "EXT_ALREADY_BUILTIN"
   | "EXT_PACKAGE_INVALID"
   | "EXT_CONSENT_REQUIRED"
+  | "FORK_NO_SOURCE_LIST"
   | "VALIDATION"
   | "INTERNAL";
 
@@ -733,6 +734,26 @@ export interface ExtensionInfo {
 
 export interface AetherImportResult {
   installed: string[];
+  dropped: number;
+  warnings: string[];
+}
+
+export interface ForkRegistryEntryPreview {
+  id: string;
+  name: string;
+  version: string;
+  kind: "source" | "embed";
+  hosts: string[];
+  meta: AetherMeta | null;
+  installable: boolean;
+  note: string | null;
+}
+
+export interface ForkRegistryPreview {
+  registry: string;
+  sourceUrl: string;
+  version: string;
+  sources: ForkRegistryEntryPreview[];
   dropped: number;
   warnings: string[];
 }
@@ -2008,6 +2029,73 @@ export async function aetherPackImport(source: string): Promise<AetherImportResu
     });
   }
   return call<AetherImportResult>("aether_pack_import", { source: trimmed });
+}
+
+export async function forkRegistryPreview(source: string): Promise<ForkRegistryPreview> {
+  const trimmed = source.trim();
+  if (!isTauri()) {
+    return previewForkRegistry();
+  }
+  if (trimmed.length === 0) {
+    throw new ApiCallError({
+      code: "VALIDATION",
+      message: "Enter a fork registry URL.",
+      diagnosticsId: "fork-registry",
+    });
+  }
+  return call<ForkRegistryPreview>("fork_registry_preview", { source: trimmed });
+}
+
+export async function forkRegistryImport(source: string): Promise<AetherImportResult> {
+  const trimmed = source.trim();
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "Fork registry import runs in the desktop app. This preview does not fetch registries or write the SQLite store.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  if (trimmed.length === 0) {
+    throw new ApiCallError({
+      code: "VALIDATION",
+      message: "Enter a fork registry URL.",
+      diagnosticsId: "fork-registry",
+    });
+  }
+  return call<AetherImportResult>("fork_registry_import", { source: trimmed });
+}
+
+function previewForkRegistry(): ForkRegistryPreview {
+  return {
+    registry: "github.com/example/providers-fork@main",
+    sourceUrl: "https://raw.githubusercontent.com/example/providers-fork/main/src/all.ts",
+    version: "1.0.0",
+    sources: [
+      {
+        id: "app.marquee.fork-example",
+        name: "Example Source",
+        version: "1.0.0",
+        kind: "source",
+        hosts: ["https://media.example.com"],
+        meta: { fourK: true, dualAudio: false, subtitles: true, ads: false },
+        installable: true,
+        note: null,
+      },
+      {
+        id: "app.marquee.fork-embed",
+        name: "Example Embed",
+        version: "1.0.0",
+        kind: "embed",
+        hosts: [],
+        meta: null,
+        installable: false,
+        note: "Needs inline bridge code to run.",
+      },
+    ],
+    dropped: 1,
+    warnings: ["dropped fork source app.marquee.fork-embed: Needs inline bridge code to run."],
+  };
 }
 
 export async function extensionPlan(input: ExtensionPlanInput): Promise<PlaybackPlan> {

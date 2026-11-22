@@ -74,6 +74,8 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `extension_plan` | `{ input: PstreamPlanInput }` | `PlaybackPlan` |
 | `extension_progress` | `{ input: PstreamProgressInput }` | `ProgressSummary` |
 | `aether_pack_import` | `{ source: string }` | `AetherImportResult` |
+| `fork_registry_preview` | `{ source: string }` | `ForkRegistryPreview` |
+| `fork_registry_import` | `{ source: string }` | `AetherImportResult` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
 | `plex_pin_start` | none | `PlexPinStart` |
@@ -970,6 +972,26 @@ type AetherImportResult = {
   warnings: string[];
 };
 
+type ForkRegistryEntryPreview = {
+  id: string;
+  name: string;
+  version: string;
+  kind: "source" | "embed";
+  hosts: string[];
+  meta: AetherMeta | null;
+  installable: boolean;
+  note: string | null;
+};
+
+type ForkRegistryPreview = {
+  registry: string;
+  sourceUrl: string;
+  version: string;
+  sources: ForkRegistryEntryPreview[];
+  dropped: number;
+  warnings: string[];
+};
+
 type ExtensionUpdateDiff = {
   previousVersion: string;
   nextVersion: string;
@@ -1146,6 +1168,16 @@ default. Paid and DRM hosts are rejected. Bad entries are dropped with a
 warning. A pack with no usable entries returns `EXT_INVALID`. The picker groups
 Stremio, P-Stream and Aether rows by source label and shows Aether `meta` marks
 for 4K, dual audio, subs and ads when present.
+
+`fork_registry_preview` takes a github.com repo URL or an npm package URL
+and returns the parsed sources and embeds without writing. Rust fetches the
+all.ts registry file with a 10 second timeout, a 5 MB cap and three redirect
+rechecks, reads entries as text without running them, and marks each entry
+installable or skipped with a note. `fork_registry_import` writes each
+usable entry as a disabled community pstream package through the same path
+as a pack import. Paid and DRM hosts are rejected. A registry with no
+Marquee source list returns `FORK_NO_SOURCE_LIST`. The panel shows a third
+party explicit warning and needs explicit consent before import.
 
 ### 6.6 Player quality selection
 

@@ -117,3 +117,24 @@ pub async fn aether_pack_import(
     let version = state.version.to_string();
     state.extensions.aether_import(source, version).await
 }
+
+#[tauri::command]
+pub async fn fork_registry_preview(
+    source: String,
+    state: State<'_, AppState>,
+) -> AppResult<crate::ext::fork::ForkRegistryPreview> {
+    let version = state.version.to_string();
+    state
+        .extensions
+        .fork_registry_preview(source, version)
+        .await
+}
+
+#[tauri::command]
+pub async fn fork_registry_import(
+    source: String,
+    state: State<'_, AppState>,
+) -> AppResult<AetherImportResult> {
+    let version = state.version.to_string();
+    state.extensions.fork_registry_import(source, version).await
+}

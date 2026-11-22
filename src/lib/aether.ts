@@ -53,7 +53,7 @@ export function aetherMarks(meta: AetherMeta | null | undefined): string[] {
   return marks;
 }
 
-function isPrivatePackHost(rawHost: string): boolean {
+export function isPrivatePackHost(rawHost: string): boolean {
   const host = rawHost.trim().toLowerCase();
   if (
     host === "localhost" ||

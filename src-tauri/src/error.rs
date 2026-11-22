@@ -61,6 +61,8 @@ pub enum ErrorCode {
     ExtensionPackageInvalid,
     #[serde(rename = "EXT_CONSENT_REQUIRED")]
     ExtensionConsentRequired,
+    #[serde(rename = "FORK_NO_SOURCE_LIST")]
+    ForkNoSourceList,
     Validation,
     Internal,
 }
@@ -104,6 +106,7 @@ impl ErrorCode {
             Self::ExtensionAlreadyBuiltin => "EXT_ALREADY_BUILTIN",
             Self::ExtensionPackageInvalid => "EXT_PACKAGE_INVALID",
             Self::ExtensionConsentRequired => "EXT_CONSENT_REQUIRED",
+            Self::ForkNoSourceList => "FORK_NO_SOURCE_LIST",
             Self::Validation => "VALIDATION",
             Self::Internal => "INTERNAL",
         }
@@ -286,6 +289,13 @@ impl AppError {
         Self::new(
             ErrorCode::ExtensionConsentRequired,
             "Install needs explicit consent on the permission sheet.",
+        )
+    }
+
+    pub fn fork_no_source_list() -> Self {
+        Self::new(
+            ErrorCode::ForkNoSourceList,
+            "That registry did not publish a Marquee source list. Import a pack JSON or .mqx instead.",
         )
     }
 
