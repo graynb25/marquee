@@ -45,6 +45,8 @@ pub struct ExtensionInfo {
     pub code_sha256: String,
     pub last_error: Option<String>,
     pub last_health: Option<ExtensionHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aether: Option<crate::ext::manifest::AetherMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +177,85 @@ impl ExtensionService {
         self.db
             .run(move |conn| db::extensions::remove_community(conn, &extension_id))
             .await
+    }
+
+    /// Import an Aether pack from a user pasted URL or a local JSON file path.
+    /// The pack is fetched in Rust with a 10 second timeout, a 5 MB cap and
+    /// three redirect rechecks. Each entry maps to one community pstream
+    /// package and is stored disabled by default. No new trust level exists.
+    pub async fn aether_import(
+        &self,
+        source: String,
+        app_version: String,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        let trimmed = source.trim().to_string();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return Err(AppError::validation(
+                "Enter an Aether pack URL or file path.",
+            ));
+        }
+        let text = if trimmed.to_ascii_lowercase().starts_with("https://") {
+            let url = crate::ext::aether::validate_pack_url(&trimmed)?;
+            crate::ext::aether::fetch_pack(&url, &app_version).await?
+        } else {
+            crate::ext::aether::read_pack_file(&trimmed)?
+        };
+        let (entries, mut dropped, mut warnings) = crate::ext::aether::parse_pack(&text)?;
+        let mut installed_ids = Vec::new();
+        for entry in entries {
+            let (manifest, code) = match crate::ext::aether::entry_to_manifest(&entry) {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    dropped += 1;
+                    warnings.push(format!(
+                        "dropped pack source {}: {}",
+                        entry.id, error.message
+                    ));
+                    continue;
+                }
+            };
+            let code_sha = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(code.as_bytes()))
+            };
+            let manifest_clone = manifest.clone();
+            let code_clone = code.clone();
+            let code_sha_clone = code_sha.clone();
+            self.db
+                .run(move |conn| {
+                    let existing = db::extensions::get(conn, &manifest_clone.id)?;
+                    let row = db::extensions::install_community(
+                        conn,
+                        &manifest_clone,
+                        &code_clone,
+                        &code_sha_clone,
+                    )?;
+                    if existing.is_none() {
+                        db::extensions::set_enabled(conn, &row.id, false)?;
+                    }
+                    db::extensions::insert_log(
+                        conn,
+                        &row.id,
+                        "info",
+                        "Aether pack entry installed disabled by default.",
+                    )?;
+                    Ok::<_, AppError>(())
+                })
+                .await?;
+            installed_ids.push(manifest.id.clone());
+        }
+        if installed_ids.is_empty() {
+            return Err(AppError::extension_invalid(
+                "That pack has no usable sources.",
+            ));
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok(crate::ext::aether::AetherImportResult {
+            installed: installed_ids,
+            dropped,
+            warnings,
+        })
     }
 
     pub async fn toggle(&self, extension_id: String, enabled: bool) -> AppResult<ExtensionInfo> {
@@ -729,6 +810,9 @@ fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
                 .clone()
                 .unwrap_or_else(|| "No health result was recorded.".to_string()),
         }),
+        aether: manifest
+            .as_ref()
+            .and_then(|manifest| manifest.aether.clone()),
     }
 }
 
@@ -1640,5 +1724,94 @@ globalThis.marquee = {
             .await
             .expect_err("private");
         assert_eq!(error.code.as_str(), "EXT_DENIED");
+    }
+
+    #[tokio::test]
+    async fn aether_pack_import_installs_disabled_and_drops_bad_entries() {
+        let service = service();
+        let dir = std::env::temp_dir().join("marquee-aether-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("pack.json");
+        let pack = serde_json::json!({
+            "version": "1.0.0",
+            "sources": [
+                {
+                    "id": "app.marquee.aether-example",
+                    "name": "Example Scraper",
+                    "version": "1.0.0",
+                    "hosts": ["https://media.example.com"],
+                    "code": "globalThis.marquee = { \"pstream.resolve\"() { return { streams: [{ url: \"https://media.example.com/video.mp4\", kind: \"mp4\" }] }; } };",
+                    "meta": { "fourK": true, "dualAudio": true, "subtitles": true, "ads": false }
+                },
+                {
+                    "id": "app.marquee.aether-paid",
+                    "name": "Paid Scraper",
+                    "version": "1.0.0",
+                    "hosts": ["https://netflix.com"],
+                    "code": "globalThis.marquee = { \"pstream.resolve\"() { return { streams: [] }; } };"
+                }
+            ]
+        });
+        std::fs::write(&path, pack.to_string()).expect("write pack");
+        let result = service
+            .aether_import(path.to_string_lossy().into_owned(), "test".to_string())
+            .await
+            .expect("import");
+        assert_eq!(
+            result.installed,
+            vec!["app.marquee.aether-example".to_string()]
+        );
+        assert_eq!(result.dropped, 1);
+        assert_eq!(result.warnings.len(), 1);
+        let list = service.list().await.expect("list");
+        let row = list
+            .iter()
+            .find(|entry| entry.id == "app.marquee.aether-example")
+            .expect("installed row");
+        assert_eq!(row.trust, "community");
+        assert!(!row.enabled);
+        assert_eq!(row.api_version, "1.1");
+        assert!(row.capabilities.contains(&"pstream".to_string()));
+        let meta = row.aether.as_ref().expect("meta");
+        assert!(meta.four_k);
+        assert!(meta.subtitles);
+        let run = service
+            .run(
+                "app.marquee.aether-example".to_string(),
+                "pstream.resolve".to_string(),
+                Some(serde_json::json!({ "tmdbId": 550, "type": "movie" })),
+            )
+            .await
+            .expect_err("disabled");
+        assert_eq!(run.code.as_str(), "EXT_DISABLED");
+        service
+            .toggle("app.marquee.aether-example".to_string(), true)
+            .await
+            .expect("enable");
+        let run = service
+            .run(
+                "app.marquee.aether-example".to_string(),
+                "pstream.resolve".to_string(),
+                Some(serde_json::json!({ "tmdbId": 550, "type": "movie" })),
+            )
+            .await
+            .expect("enabled run");
+        assert_eq!(run.pstreams.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn aether_pack_malformed_is_invalid() {
+        let service = service();
+        let dir = std::env::temp_dir().join("marquee-aether-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("bad-pack.json");
+        std::fs::write(&path, r#"{"sources": "nope"}"#).expect("write pack");
+        let error = service
+            .aether_import(path.to_string_lossy().into_owned(), "test".to_string())
+            .await
+            .expect_err("malformed");
+        assert_eq!(error.code.as_str(), "EXT_INVALID");
+        let _ = std::fs::remove_file(&path);
     }
 }

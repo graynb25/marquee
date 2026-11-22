@@ -1,3 +1,4 @@
+pub mod aether;
 pub mod builtin;
 pub mod host;
 pub mod install;

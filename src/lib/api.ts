@@ -703,6 +703,13 @@ export interface ExtensionHealth {
   message: string;
 }
 
+export interface AetherMeta {
+  fourK: boolean;
+  dualAudio: boolean;
+  subtitles: boolean;
+  ads: boolean;
+}
+
 export interface ExtensionInfo {
   id: string;
   name: string;
@@ -721,6 +728,13 @@ export interface ExtensionInfo {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+  aether?: AetherMeta | null;
+}
+
+export interface AetherImportResult {
+  installed: string[];
+  dropped: number;
+  warnings: string[];
 }
 
 export interface ExtensionUpdateDiff {
@@ -1198,6 +1212,7 @@ function previewExtensionInfo(extensionId: string): ExtensionInfo {
       codeSha256: "9f3c5ad1b7e24c0a8d6f1e3b5c7a9d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c",
       lastError: null,
       lastHealth: previewExtensionHealth[PREVIEW_COMMUNITY_ID] ?? null,
+      aether: null,
     };
   }
   return {
@@ -1219,6 +1234,7 @@ function previewExtensionInfo(extensionId: string): ExtensionInfo {
     codeSha256: "preview-built-in",
     lastError: null,
     lastHealth: previewExtensionHealth[PREVIEW_EXTENSION_ID] ?? null,
+    aether: null,
   };
 }
 
@@ -1968,6 +1984,26 @@ export async function extensionRunPstream(
     args.imdbId = input.imdbId.trim();
   }
   return extensionRun(extensionId, "pstream.resolve", args);
+}
+
+export async function aetherPackImport(source: string): Promise<AetherImportResult> {
+  const trimmed = source.trim();
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "Aether pack import runs in the desktop app. This preview does not fetch pack URLs or write the SQLite store.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  if (trimmed.length === 0) {
+    throw new ApiCallError({
+      code: "VALIDATION",
+      message: "Enter an Aether pack URL or choose a pack JSON file.",
+      diagnosticsId: "aether-import",
+    });
+  }
+  return call<AetherImportResult>("aether_pack_import", { source: trimmed });
 }
 
 export async function extensionPlan(input: ExtensionPlanInput): Promise<PlaybackPlan> {

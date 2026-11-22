@@ -139,6 +139,19 @@ pub fn ops_for_capability(capability: Capability) -> &'static [&'static str] {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AetherMeta {
+    #[serde(default)]
+    pub four_k: bool,
+    #[serde(default)]
+    pub dual_audio: bool,
+    #[serde(default)]
+    pub subtitles: bool,
+    #[serde(default)]
+    pub ads: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -154,6 +167,8 @@ pub struct Manifest {
     pub stream: StreamSpec,
     pub legal: LegalSpec,
     pub permissions: Permissions,
+    #[serde(default)]
+    pub aether: Option<AetherMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

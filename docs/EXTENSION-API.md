@@ -345,6 +345,11 @@ The interrupt handler stops a loop at the deadline. A memory failure maps to
 | `extension_logs` | `{ extensionId, limit? }` | `ExtensionLogEntry[]` |
 | `extension_plan` | `{ input: PstreamPlanInput }` | `PlaybackPlan` |
 | `extension_progress` | `{ input: PstreamProgressInput }` | `ProgressSummary` |
+| `aether_pack_import` | `{ source }` | `AetherImportResult` |
+
+`ExtensionInfo` adds `source`, either `builtin` or `sideload`, alongside trust,
+enabled, version, capabilities, legal kind, the last health result and an
+optional `aether` block with `fourK`, `dualAudio`, `subtitles` and `ads` marks.
 
 `ExtensionInfo` adds `source`, either `builtin` or `sideload`, alongside trust,
 enabled, version, capabilities, legal kind and the last health result.
@@ -430,6 +435,49 @@ rewritten to proxy segment URLs with the same headers. Resume reads
 `player` and history with `source_id` set to the extension id. Films complete
 at 90 percent and episodes at 80 percent. The newest write wins. No torrents.
 No DRM bypass. No bundled sources. No hardcoded hosts.
+
+## 10.1 Aether packs
+
+Aether is a P-Stream family fork. Marquee treats it as user installed config,
+never as bundled code. No Aether host is hardcoded in code, docs or tests.
+Fixtures use `example.com` only.
+
+A pack is a small JSON source list. The user pastes a public HTTPS pack URL or
+chooses a local `.json` file. Rust fetches the URL with a 10 second timeout, a
+5 MB cap and three redirect rechecks. A file path is read with the same 5 MB
+cap. Private hosts, userinfo and non default ports are rejected.
+
+Each entry needs `id`, `name`, `version` and a manifest URL or inline code or
+code hash. Each entry needs 1 to 16 `hosts` or `mediaOrigins` rules. Paid and
+DRM hosts are rejected. Bad entries are dropped with a log line. A pack with no
+usable entries returns `EXT_INVALID`. A malformed pack returns `EXT_INVALID`.
+
+Each valid entry maps to one `.mqx` pstream package manifest with
+`apiVersion 1.1`, capability `pstream`, legal kind `third-party-explicit` and
+the entry hosts as `mediaOrigins`. The entry code must contain
+`pstream.resolve`. Entries without inline code are dropped in this slice.
+Imported rows use trust `community` and stay disabled until the user enables
+one. No new trust level exists.
+
+Playback reuses `extension_plan`, `extension_progress` and the pstream proxy.
+Title flow uses TMDB id with season and episode. The picker groups Stremio,
+P-Stream and Aether rows by source label. Aether rows show 4K, dual audio,
+subs and ad marks from pack `meta` when present. Handoff uses `extension_open`
+through the Rust opener. The WebView never opens a desktop link with
+`window.open`.
+
+Example pack entry:
+
+```json
+{
+  "id": "app.marquee.aether-example",
+  "name": "Example Scraper",
+  "version": "1.0.0",
+  "hosts": ["https://media.example.com"],
+  "code": "globalThis.marquee = { \"pstream.resolve\"() { return { streams: [] }; } };",
+  "meta": { "fourK": true, "dualAudio": false, "subtitles": true, "ads": false }
+}
+```
 
 ## 11. Next slice
 

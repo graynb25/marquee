@@ -9,6 +9,7 @@
     type PstreamPickerGroup,
     type PstreamPickerStream,
   } from "../api";
+  import { aetherMarks, aetherSourceLabel } from "../aether";
   import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -35,6 +36,7 @@
 
   let status = $state<"loading" | "ready" | "error">("loading");
   let groups = $state<PstreamPickerGroup[]>([]);
+  let extensionMeta = $state<Record<string, ExtensionInfo>>({});
   let error = $state("");
   let offline = $state(false);
   let openingId = $state<string | null>(null);
@@ -45,6 +47,18 @@
   const embeds = $derived(groups.flatMap((group) => group.embeds.map((url) => ({ url, extensionId: group.extensionId, extensionName: group.extensionName }))));
   const proxyCount = $derived(streams.filter((item) => item.needsProxy).length);
   const subtitleCount = $derived(streams.filter((item) => item.hasCaptions).length);
+
+  function groupSourceLabel(extensionId: string): string {
+    const info = extensionMeta[extensionId];
+    if (!info) return "P-Stream";
+    return aetherSourceLabel(info);
+  }
+
+  function groupMarks(extensionId: string): string[] {
+    const info = extensionMeta[extensionId];
+    if (!info) return [];
+    return aetherMarks(info.aether ?? null);
+  }
 
   $effect(() => {
     void load(tmdbId, mediaType, season, episode, imdbId);
@@ -78,6 +92,10 @@
           entry.apiVersion === "1.1" &&
           entry.capabilities.includes("pstream"),
       );
+      if (current !== seq) return;
+      const meta: Record<string, ExtensionInfo> = {};
+      for (const entry of installed) meta[entry.id] = entry;
+      extensionMeta = meta;
       if (pstreamExtensions.length === 0) {
         if (current !== seq) return;
         groups = [];
@@ -176,9 +194,9 @@
 
 <div class="pstream-block">
   {#if !desktop}
-    <p class="pstream-note">P-Stream runs in the desktop app. This preview keeps a desktop only note.</p>
+    <p class="pstream-note">P-Stream and Aether run in the desktop app. This preview keeps a desktop only note.</p>
   {:else if status === "loading"}
-    <p class="pstream-note" role="status">Reading enabled P-Stream extensions.</p>
+    <p class="pstream-note" role="status">Reading enabled P-Stream and Aether extensions.</p>
     <div class="pstream-loading" aria-hidden="true">
       <span></span><span></span>
     </div>
@@ -194,7 +212,7 @@
       <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
       <div>
         <h4>No P-Stream match for this title</h4>
-        <p>This title has no TMDB id yet, so no P-Stream package can be queried.</p>
+        <p>This title has no TMDB id yet, so no P-Stream or Aether package can be queried.</p>
       </div>
     </div>
   {:else if streams.length === 0 && embeds.length === 0}
@@ -202,7 +220,7 @@
       <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
       <div>
         <h4>No P-Stream results for this title</h4>
-        <p>Enabled API 1.1 pstream packages returned no playable file or source link. Add a P-Stream extension in Sources, or use an official handoff below.</p>
+        <p>Enabled API 1.1 pstream packages returned no playable file or source link. Add a P-Stream extension or an Aether pack in Sources, or use an official handoff below.</p>
       </div>
     </div>
   {:else}
@@ -215,7 +233,7 @@
           <li class="pstream-row">
             <div class="pstream-main">
               <span class="pstream-quality">{pstreamQualityLabel(item)}</span>
-              <span class="pstream-addon">{item.sourceLabel}</span>
+              <span class="pstream-addon">{item.sourceLabel} · {groupSourceLabel(item.extensionId)}</span>
               <span class="pstream-tags">
                 <span class="tag kind">{item.kind.toUpperCase()}</span>
                 {#if item.needsProxy}
@@ -226,6 +244,9 @@
                 {#if item.hasCaptions}
                   <span class="tag subs">Subtitles ({item.captions.length})</span>
                 {/if}
+                {#each groupMarks(item.extensionId) as mark (mark)}
+                  <span class="tag subs">{mark}</span>
+                {/each}
                 <span class="tag handoff-note">Plays in Marquee</span>
               </span>
             </div>
@@ -251,7 +272,7 @@
           <li class="pstream-row">
             <div class="pstream-main">
               <span class="pstream-quality">Source link</span>
-              <span class="pstream-addon">{embed.extensionName}</span>
+              <span class="pstream-addon">{embed.extensionName} · {groupSourceLabel(embed.extensionId)}</span>
               <span class="pstream-tags">
                 <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
                 <span class="tag handoff-note">Opens in browser</span>

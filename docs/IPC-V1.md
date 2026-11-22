@@ -73,6 +73,7 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `extension_logs` | `{ extensionId: string; limit?: number }` | `ExtensionLogEntry[]` |
 | `extension_plan` | `{ input: PstreamPlanInput }` | `PlaybackPlan` |
 | `extension_progress` | `{ input: PstreamProgressInput }` | `ProgressSummary` |
+| `aether_pack_import` | `{ source: string }` | `AetherImportResult` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
 | `plex_pin_start` | none | `PlexPinStart` |
@@ -935,6 +936,13 @@ type ExtensionHealth = {
   message: string;
 };
 
+type AetherMeta = {
+  fourK: boolean;
+  dualAudio: boolean;
+  subtitles: boolean;
+  ads: boolean;
+};
+
 type ExtensionInfo = {
   id: string;
   name: string;
@@ -953,6 +961,13 @@ type ExtensionInfo = {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+  aether?: AetherMeta | null;
+};
+
+type AetherImportResult = {
+  installed: string[];
+  dropped: number;
+  warnings: string[];
 };
 
 type ExtensionUpdateDiff = {
@@ -1122,6 +1137,15 @@ never sends custom headers. Captions return proxied WebVTT URLs. Resume reads
 `playback_state`. `extension_progress` writes `playback_state` with origin
 `player` and a history row with `source_id` set to the extension id. Films
 complete at 90 percent and episodes at 80 percent. The newest write wins.
+
+`aether_pack_import` takes a user pasted pack URL or a local pack file path.
+Rust fetches a URL with a 10 second timeout, a 5 MB cap and three redirect
+rechecks, validates each entry, maps each valid entry to one community pstream
+package with the entry hosts as `mediaOrigins`, and stores it disabled by
+default. Paid and DRM hosts are rejected. Bad entries are dropped with a
+warning. A pack with no usable entries returns `EXT_INVALID`. The picker groups
+Stremio, P-Stream and Aether rows by source label and shows Aether `meta` marks
+for 4K, dual audio, subs and ads when present.
 
 ### 6.6 Player quality selection
 

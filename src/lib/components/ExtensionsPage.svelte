@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import {
     apiErrorCode,
+    aetherPackImport,
     describeApiError,
     extensionHealth,
     extensionInspect,
@@ -28,6 +29,7 @@
   } from "../api";
   import { formatHistoryWhen, formatRuntime } from "../format";
   import { isTauri } from "../ipc";
+  import { aetherMarks, isAetherExtension, validateAetherPackSource } from "../aether";
   import { stremioHostOf, validateStremioManifestUrl } from "../stremio";
   import Artwork from "./Artwork.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -73,6 +75,11 @@
   let stremioPendingRemove = $state<string | null>(null);
   let stremioHealth = $state<Record<string, StremioAddonHealth | null>>({});
   let stremioLogOpen = $state<string | null>(null);
+  let aetherSource = $state("");
+  let aetherError = $state("");
+  let aetherBusy = $state(false);
+  let aetherMessage = $state("");
+  let aetherTone = $state<"info" | "success" | "error">("info");
   const desktop = $derived(isTauri());
   const logTarget = $derived(
     extensions.find((extension) => extension.id === logTargetId) ?? extensions[0] ?? null,
@@ -249,6 +256,69 @@
     return health.ok
       ? `Passed in ${health.durationMs} ms - ${when}. ${health.message}`
       : `Failed - ${when}. ${health.message}`;
+  }
+
+  async function importAetherPack(): Promise<void> {
+    aetherError = "";
+    aetherMessage = "";
+    if (!desktop) {
+      aetherError =
+        "Aether pack import runs in the desktop app. This preview does not fetch pack URLs or write the SQLite store.";
+      return;
+    }
+    const localError = validateAetherPackSource(aetherSource);
+    if (localError) {
+      aetherError = localError;
+      return;
+    }
+    aetherBusy = true;
+    try {
+      const result = await aetherPackImport(aetherSource.trim());
+      extensions = await extensionList();
+      const installedNames = result.installed.join(", ");
+      aetherMessage =
+        result.dropped > 0
+          ? `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default (${installedNames}). Dropped ${result.dropped} bad entr${result.dropped === 1 ? "y" : "ies"}. See the log.`
+          : `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default (${installedNames}). Enable one in the list above to query it.`;
+      aetherTone = "success";
+      aetherSource = "";
+      if (result.warnings.length > 0) {
+        aetherMessage += ` ${result.warnings.slice(0, 2).join(" ")}`;
+      }
+    } catch (error) {
+      aetherError = describeApiError(error);
+    } finally {
+      aetherBusy = false;
+    }
+  }
+
+  async function chooseAetherFile(): Promise<void> {
+    if (!desktop || aetherBusy) return;
+    aetherError = "";
+    aetherMessage = "";
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        title: "Choose an Aether pack JSON file",
+        filters: [{ name: "Aether pack", extensions: ["json"] }],
+      });
+      if (typeof selected !== "string" || selected.length === 0) return;
+      aetherBusy = true;
+      try {
+        const result = await aetherPackImport(selected);
+        extensions = await extensionList();
+        aetherMessage = `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default. Enable one in the list above to query it.`;
+        aetherTone = "success";
+      } catch (error) {
+        aetherError = describeApiError(error);
+      } finally {
+        aetherBusy = false;
+      }
+    } catch (error) {
+      aetherError = describeApiError(error);
+    }
   }
 
   async function choosePackage(): Promise<void> {
@@ -480,6 +550,16 @@
     return capability.charAt(0).toUpperCase() + capability.slice(1);
   }
 
+  function pickerSourceLabel(extension: ExtensionInfo): string {
+    if (isAetherExtension(extension)) return "Aether";
+    if (extension.capabilities.includes("pstream")) return "P-Stream";
+    return "Extension";
+  }
+
+  function pickerMarks(extension: ExtensionInfo): string[] {
+    return aetherMarks(extension.aether ?? null);
+  }
+
   function hasCatalog(extension: ExtensionInfo): boolean {
     return extension.capabilities.includes("catalog");
   }
@@ -615,10 +695,14 @@
                   </p>
                   <p class="extension-description">{extension.description}</p>
                   <div class="chip-row">
+                    <span class="chip">{pickerSourceLabel(extension)}</span>
                     {#each extension.capabilities as capability (capability)}
                       <span class="chip">{capabilityLabel(capability)}</span>
                     {/each}
                     <span class="chip legal">{legalLabel(extension.legalKind)}</span>
+                    {#each pickerMarks(extension) as mark (mark)}
+                      <span class="chip">{mark}</span>
+                    {/each}
                   </div>
                   {#if extension.capabilities.includes("pstream")}
                     <p class="panel-note pstream-note num">
@@ -956,6 +1040,84 @@
             role="status"
           >
             {stremioMessage}
+          </p>
+        {/if}
+      </section>
+
+      <section class="panel" aria-labelledby="aether-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="aether-title">Aether packs</h2>
+            <p>A small JSON source list by pack URL or file. Each entry becomes a disabled P-Stream package.</p>
+          </div>
+        </div>
+
+        {#if !desktop}
+          <div class="page-notice">
+            <DataNotice
+              tone="info"
+              title="Preview data"
+              body="Aether pack import runs in the desktop app. This preview does not fetch pack URLs or write the SQLite store."
+            />
+          </div>
+        {/if}
+
+        <form
+          class="stremio-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void importAetherPack();
+          }}
+        >
+          <label class="stremio-label" for="aether-source">
+            Pack URL
+            <span class="stremio-hint">Paste the full https pack link. No bundled hosts.</span>
+          </label>
+          <div class="stremio-row">
+            <input
+              id="aether-source"
+              class="stremio-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="https://packs.example.com/list.json"
+              bind:value={aetherSource}
+              aria-invalid={aetherError.length > 0}
+              aria-describedby={aetherError ? "aether-source-error" : undefined}
+            />
+            <button class="button-paper" type="submit" disabled={aetherBusy}>
+              <Icon name="plus" size={15} />
+              {aetherBusy ? "Importing..." : "Import pack"}
+            </button>
+          </div>
+          {#if aetherError}
+            <p class="key-message error" id="aether-source-error" role="alert">{aetherError}</p>
+          {/if}
+          {#if desktop}
+            <p class="panel-note desktop-note">
+              Rust fetches the pack with a 10 second timeout and a 5 MB cap, rechecks redirects, validates each entry and stores community packages disabled by default. Paid and DRM hosts are rejected.
+            </p>
+            <button
+              class="button-line preview-sheet-button"
+              type="button"
+              onclick={() => void chooseAetherFile()}
+              disabled={aetherBusy}
+            >
+              <Icon name="plus" size={15} />
+              Choose a pack JSON file
+            </button>
+          {/if}
+        </form>
+
+        {#if aetherMessage}
+          <p
+            class="key-message"
+            class:error={aetherTone === "error"}
+            class:success={aetherTone === "success"}
+            role="status"
+          >
+            {aetherMessage}
           </p>
         {/if}
       </section>

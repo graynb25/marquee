@@ -4,6 +4,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::domain::ProgressSummary;
 use crate::error::{AppError, AppResult};
+use crate::ext::aether::AetherImportResult;
 use crate::ext::install::ExtensionInspect;
 use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
 use crate::ext::service::{
@@ -106,4 +107,13 @@ pub async fn extension_progress(
     state: State<'_, AppState>,
 ) -> AppResult<ProgressSummary> {
     state.extensions.progress(input).await
+}
+
+#[tauri::command]
+pub async fn aether_pack_import(
+    source: String,
+    state: State<'_, AppState>,
+) -> AppResult<AetherImportResult> {
+    let version = state.version.to_string();
+    state.extensions.aether_import(source, version).await
 }

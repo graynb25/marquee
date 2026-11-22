@@ -791,7 +791,7 @@
                   </p>
                 {/if}
                 <StremioStreams titleId={detail.id} season={stremioSeason} episode={stremioEpisode} />
-                <h4 class="watch-subgroup-title">P-Stream</h4>
+                <h4 class="watch-subgroup-title">P-Stream and Aether</h4>
                 <PstreamStreams
                   titleId={detail.id}
                   tmdbId={pstreamTmdbId}
