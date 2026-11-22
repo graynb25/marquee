@@ -76,6 +76,8 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `aether_pack_import` | `{ source: string }` | `AetherImportResult` |
 | `fork_registry_preview` | `{ source: string }` | `ForkRegistryPreview` |
 | `fork_registry_import` | `{ source: string }` | `AetherImportResult` |
+| `cloudstream_preview` | `{ source: string }` | `CloudstreamPreview` |
+| `cloudstream_import` | `{ source: string; consent: boolean }` | `AetherImportResult` |
 | `media_server_list` | none | `MediaServerSummary[]` |
 | `media_server_add` | `{ input: MediaServerAddInput }` | `MediaServerSummary` |
 | `plex_pin_start` | none | `PlexPinStart` |
@@ -993,6 +995,27 @@ type ForkRegistryPreview = {
   warnings: string[];
 };
 
+type CloudstreamEntryPreview = {
+  id: string;
+  name: string;
+  version: string;
+  kind: "source" | "installer" | "unsupported";
+  hosts: string[];
+  legalKind: string;
+  installable: boolean;
+  generated: boolean;
+  note: string | null;
+};
+
+type CloudstreamPreview = {
+  registry: string;
+  sourceUrl: string;
+  version: string;
+  entries: CloudstreamEntryPreview[];
+  dropped: number;
+  warnings: string[];
+};
+
 type ExtensionUpdateDiff = {
   previousVersion: string;
   nextVersion: string;
@@ -1200,6 +1223,22 @@ An npm package URL uses the same bundle path including lib/index.js.
 Preview guidance names the wrapped npm bundle in both the repo fallback
 and the direct npm path and explains how to deploy the Worker or paste a
 deployed /scrape base URL. Preview never calls a deployed endpoint.
+
+`cloudstream_preview` takes a plugins.json URL and lists each CloudStream CS3
+row as Source, Installer or Unsupported without writing. A .cs3 or .jar file
+is never fetched and JVM code never runs. Rust fetches the list with a 10
+second timeout, a 5 MB cap and three redirect rechecks, then validates name,
+a .cs3 url, version and status 1 on each row. Internet Archive maps to a
+public-domain package with archive.org origins. Youtube, Twitch and
+Dailymotion map to official-free handoff packages that open official pages
+through extension_open with no DRM playback. Invidious has no fixed host and
+installer rows add repo lists, so both map to guidance only and never become
+packages. `cloudstream_import` needs explicit consent and stores each usable
+row as a disabled community pstream package through the pack install path.
+Paid, DRM and private rows are rejected and no host is invented. A list with
+no usable rows returns `EXT_INVALID`. The panel shows Source, Installer and
+Unsupported marks with hosts and notes, needs explicit consent before import,
+and keeps Import disabled in the browser preview.
 
 ### 6.6 Player quality selection
 

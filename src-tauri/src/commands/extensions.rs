@@ -119,6 +119,28 @@ pub async fn aether_pack_import(
 }
 
 #[tauri::command]
+pub async fn cloudstream_preview(
+    source: String,
+    state: State<'_, AppState>,
+) -> AppResult<crate::ext::cloudstream::CloudstreamPreview> {
+    let version = state.version.to_string();
+    state.extensions.cloudstream_preview(source, version).await
+}
+
+#[tauri::command]
+pub async fn cloudstream_import(
+    source: String,
+    consent: bool,
+    state: State<'_, AppState>,
+) -> AppResult<AetherImportResult> {
+    let version = state.version.to_string();
+    state
+        .extensions
+        .cloudstream_import(source, version, consent)
+        .await
+}
+
+#[tauri::command]
 pub async fn fork_registry_preview(
     source: String,
     state: State<'_, AppState>,

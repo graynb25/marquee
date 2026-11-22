@@ -759,6 +759,29 @@ export interface ForkRegistryPreview {
   warnings: string[];
 }
 
+export type CloudstreamEntryKind = "source" | "installer" | "unsupported";
+
+export interface CloudstreamEntryPreview {
+  id: string;
+  name: string;
+  version: string;
+  kind: CloudstreamEntryKind;
+  hosts: string[];
+  legalKind: ExtensionLegalKind;
+  installable: boolean;
+  generated: boolean;
+  note: string | null;
+}
+
+export interface CloudstreamPreview {
+  registry: string;
+  sourceUrl: string;
+  version: string;
+  entries: CloudstreamEntryPreview[];
+  dropped: number;
+  warnings: string[];
+}
+
 export interface ExtensionUpdateDiff {
   previousVersion: string;
   nextVersion: string;
@@ -2065,6 +2088,118 @@ export async function forkRegistryImport(source: string): Promise<AetherImportRe
     });
   }
   return call<AetherImportResult>("fork_registry_import", { source: trimmed });
+}
+
+export async function cloudstreamPreview(source: string): Promise<CloudstreamPreview> {
+  const trimmed = source.trim();
+  if (!isTauri()) {
+    return previewCloudstream();
+  }
+  if (trimmed.length === 0) {
+    throw new ApiCallError({
+      code: "VALIDATION",
+      message: "Enter a plugins list URL.",
+      diagnosticsId: "cloudstream",
+    });
+  }
+  return call<CloudstreamPreview>("cloudstream_preview", { source: trimmed });
+}
+
+export async function cloudstreamImport(
+  source: string,
+  consent: boolean,
+): Promise<AetherImportResult> {
+  const trimmed = source.trim();
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "CloudStream import runs in the desktop app. This preview lists sample rows and writes nothing.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  if (trimmed.length === 0) {
+    throw new ApiCallError({
+      code: "VALIDATION",
+      message: "Enter a plugins list URL.",
+      diagnosticsId: "cloudstream",
+    });
+  }
+  if (!consent) {
+    throw new ApiCallError({
+      code: "EXT_CONSENT_REQUIRED",
+      message: "Import needs explicit consent. Review the preview and check the consent box.",
+      diagnosticsId: "cloudstream",
+    });
+  }
+  return call<AetherImportResult>("cloudstream_import", { source: trimmed, consent });
+}
+
+function previewCloudstream(): CloudstreamPreview {
+  return {
+    registry: "raw.githubusercontent.com/recloudstream/extensions",
+    sourceUrl: "https://raw.githubusercontent.com/recloudstream/extensions/builds/plugins.json",
+    version: "1.0.0",
+    entries: [
+      {
+        id: "app.marquee.cloudstream-dailymotion",
+        name: "DailymotionProvider",
+        version: "4.0.0",
+        kind: "source",
+        hosts: ["https://www.dailymotion.com"],
+        legalKind: "official-free",
+        installable: true,
+        generated: true,
+        note: "Official free. Opens official pages. No DRM playback.",
+      },
+      {
+        id: "app.marquee.cloudstream-internetarchive",
+        name: "InternetArchiveProvider",
+        version: "1.0.0",
+        kind: "source",
+        hosts: ["https://archive.org"],
+        legalKind: "public-domain",
+        installable: true,
+        generated: true,
+        note: "Public domain. Streams resolve inside archive.org origins.",
+      },
+      {
+        id: "app.marquee.cloudstream-invidious",
+        name: "InvidiousProvider",
+        version: "9.0.0",
+        kind: "unsupported",
+        hosts: [],
+        legalKind: "unknown",
+        installable: false,
+        generated: false,
+        note: "No fixed official host. Instances vary, so nothing was invented.",
+      },
+      {
+        id: "app.marquee.cloudstream-twitch",
+        name: "TwitchProvider",
+        version: "2.0.0",
+        kind: "source",
+        hosts: ["https://www.twitch.tv"],
+        legalKind: "official-free",
+        installable: true,
+        generated: true,
+        note: "Official free. Opens official pages. No DRM playback.",
+      },
+      {
+        id: "app.marquee.cloudstream-youtube",
+        name: "YoutubeProvider",
+        version: "1.0.0",
+        kind: "source",
+        hosts: ["https://www.youtube.com"],
+        legalKind: "official-free",
+        installable: true,
+        generated: true,
+        note: "Official free. Opens official pages. No DRM playback.",
+      },
+    ],
+    dropped: 1,
+    warnings: ["dropped plugin row 3: No fixed official host. Instances vary, so nothing was invented."],
+  };
 }
 
 function previewForkRegistry(): ForkRegistryPreview {

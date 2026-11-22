@@ -1,5 +1,6 @@
 pub mod aether;
 pub mod builtin;
+pub mod cloudstream;
 pub mod fork;
 pub mod host;
 pub mod install;

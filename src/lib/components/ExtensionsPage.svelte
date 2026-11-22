@@ -3,6 +3,8 @@
   import {
     apiErrorCode,
     aetherPackImport,
+    cloudstreamImport,
+    cloudstreamPreview,
     describeApiError,
     extensionHealth,
     extensionInspect,
@@ -25,6 +27,8 @@
     type ExtensionInspect,
     type ExtensionLogEntry,
     type ExtensionRunResult,
+    type CloudstreamEntryPreview,
+    type CloudstreamPreview,
     type ForkRegistryPreview,
     type StremioAddonHealth,
     type StremioAddonInfo,
@@ -32,6 +36,7 @@
   import { formatHistoryWhen, formatRuntime } from "../format";
   import { isTauri } from "../ipc";
   import { aetherMarks, isAetherExtension, validateAetherPackSource } from "../aether";
+  import { isCloudstreamExtension, validateCloudstreamSource } from "../cloudstream";
   import { validateForkRegistrySource } from "../fork";
   import { stremioHostOf, validateStremioManifestUrl } from "../stremio";
   import Artwork from "./Artwork.svelte";
@@ -90,6 +95,13 @@
   let forkConsent = $state(false);
   let forkMessage = $state("");
   let forkTone = $state<"info" | "success" | "error">("info");
+  let cloudSource = $state("");
+  let cloudError = $state("");
+  let cloudBusy = $state(false);
+  let cloudPreview = $state<CloudstreamPreview | null>(null);
+  let cloudConsent = $state(false);
+  let cloudMessage = $state("");
+  let cloudTone = $state<"info" | "success" | "error">("info");
   const desktop = $derived(isTauri());
   const logTarget = $derived(
     extensions.find((extension) => extension.id === logTargetId) ?? extensions[0] ?? null,
@@ -389,6 +401,60 @@
     }
   }
 
+  async function previewCloudstreamList(): Promise<void> {
+    cloudError = "";
+    cloudMessage = "";
+    cloudPreview = null;
+    const localError = validateCloudstreamSource(cloudSource);
+    if (localError) {
+      cloudError = localError;
+      return;
+    }
+    cloudBusy = true;
+    try {
+      cloudPreview = await cloudstreamPreview(cloudSource.trim());
+      cloudConsent = false;
+      if (cloudPreview.entries.length === 0) {
+        cloudMessage = "That list published no rows. Try a pack JSON or .mqx file instead.";
+        cloudTone = "info";
+      }
+    } catch (error) {
+      cloudError = describeApiError(error);
+    } finally {
+      cloudBusy = false;
+    }
+  }
+
+  async function importCloudstreamList(): Promise<void> {
+    cloudError = "";
+    cloudMessage = "";
+    if (!desktop) {
+      cloudError =
+        "CloudStream import runs in the desktop app. This preview lists sample rows and writes nothing.";
+      return;
+    }
+    if (!cloudPreview || !cloudConsent) return;
+    cloudBusy = true;
+    try {
+      const result = await cloudstreamImport(cloudSource.trim(), true);
+      extensions = await extensionList();
+      const usable = cloudPreview.entries.filter((entry) => entry.installable).length;
+      cloudMessage =
+        `Installed ${result.installed.length} of ${usable} usable CloudStream ${usable === 1 ? "entry" : "entries"} disabled by default. Dropped ${result.dropped} bad ${result.dropped === 1 ? "entry" : "entries"}. Enable one in the list above to query it.`;
+      cloudTone = "success";
+      cloudPreview = null;
+      cloudConsent = false;
+      cloudSource = "";
+      if (result.warnings.length > 0) {
+        cloudMessage += ` ${result.warnings.slice(0, 2).join(" ")}`;
+      }
+    } catch (error) {
+      cloudError = describeApiError(error);
+    } finally {
+      cloudBusy = false;
+    }
+  }
+
   async function choosePackage(): Promise<void> {
     if (!desktop || inspectBusy) return;
     installError = "";
@@ -618,7 +684,14 @@
     return capability.charAt(0).toUpperCase() + capability.slice(1);
   }
 
+  function cloudstreamKindLabel(kind: CloudstreamEntryPreview["kind"]): string {
+    if (kind === "installer") return "Installer";
+    if (kind === "unsupported") return "Unsupported";
+    return "Source";
+  }
+
   function pickerSourceLabel(extension: ExtensionInfo): string {
+    if (isCloudstreamExtension(extension)) return "CloudStream";
     if (isAetherExtension(extension)) return "Aether";
     if (extension.capabilities.includes("pstream")) return "P-Stream";
     return "Extension";
@@ -1347,6 +1420,153 @@
             role="status"
           >
             {forkMessage}
+          </p>
+        {/if}
+      </section>
+
+      <section class="panel" aria-labelledby="cloudstream-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="cloudstream-title">CloudStream lists</h2>
+            <p>A plugins.json list of CloudStream CS3 plugins. Jars never run. Each legal row becomes a disabled package.</p>
+          </div>
+        </div>
+
+        {#if !desktop}
+          <div class="page-notice">
+            <DataNotice
+              tone="info"
+              title="Preview data"
+              body="CloudStream import runs in the desktop app. This preview lists sample rows and writes nothing."
+            />
+          </div>
+        {/if}
+
+        <form
+          class="stremio-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void previewCloudstreamList();
+          }}
+        >
+          <label class="stremio-label" for="cloudstream-source">
+            Plugins list URL
+            <span class="stremio-hint">Paste the full https plugins.json link. No .cs3 or .jar file is fetched or run.</span>
+          </label>
+          <div class="stremio-row">
+            <input
+              id="cloudstream-source"
+              class="stremio-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="https://.../plugins.json"
+              bind:value={cloudSource}
+              aria-invalid={cloudError.length > 0}
+              aria-describedby={cloudError ? "cloudstream-source-error" : undefined}
+            />
+            <button class="button-paper" type="submit" disabled={cloudBusy}>
+              <Icon name="search" size={15} />
+              {cloudBusy ? "Reading..." : "Preview list"}
+            </button>
+          </div>
+          {#if cloudError}
+            <p class="key-message error" id="cloudstream-source-error" role="alert">{cloudError}</p>
+          {/if}
+          {#if desktop}
+            <p class="panel-note desktop-note">
+              Rust fetches the list with a 10 second timeout and a 5 MB cap, rechecks redirects, validates name, a .cs3 url, version and status 1, and maps legal rows to disabled packages. Installer rows map to guidance only. Paid, DRM and private rows are rejected.
+            </p>
+          {/if}
+        </form>
+
+        {#if cloudPreview}
+          <div class="page-notice">
+            <DataNotice
+              tone="warning"
+              title="Third party explicit"
+              body={`This list holds ${cloudPreview.entries.length} ${cloudPreview.entries.length === 1 ? "row" : "rows"}. Rows install disabled and stay inert until you enable one. Enable only hosts you trust. CS3 jars never run.`}
+            />
+          </div>
+          <p class="panel-note num">
+            {cloudPreview.registry} at v{cloudPreview.version}. Dropped {cloudPreview.dropped} bad {cloudPreview.dropped === 1 ? "row" : "rows"}.
+          </p>
+          {#each cloudPreview.entries as entry (entry.id)}
+            <article class="extension-card" aria-labelledby={`cloudstream-${entry.id}`}>
+              <div class="extension-top">
+                <span class="extension-icon" aria-hidden="true">
+                  <Icon name="layers" size={24} />
+                </span>
+                <div class="extension-copy">
+                  <div class="extension-title-row">
+                    <h3 id={`cloudstream-${entry.id}`}>{entry.name}</h3>
+                    <span class="chip">{cloudstreamKindLabel(entry.kind)}</span>
+                    <span class="enabled-badge" class:on={entry.installable}>
+                      {entry.installable ? "Installs disabled" : "Skipped"}
+                    </span>
+                  </div>
+                  <p class="extension-id">
+                    <span class="mono">{entry.id}</span>
+                    <span class="dot" aria-hidden="true">·</span>
+                    <span class="num">v{entry.version}</span>
+                  </p>
+                  <div class="chip-row">
+                    <span class="chip legal">{legalLabel(entry.legalKind)}</span>
+                    {#if entry.installable && entry.generated}
+                      <span class="chip">Generated bridge</span>
+                    {/if}
+                    {#if !entry.installable}
+                      <span class="chip legal">Guidance only</span>
+                    {/if}
+                    {#if entry.note}
+                      <span class="chip legal">{entry.note}</span>
+                    {/if}
+                  </div>
+                  {#if entry.hosts.length > 0}
+                    <p class="panel-note num">Hosts: {entry.hosts.join(", ")}</p>
+                  {/if}
+                </div>
+              </div>
+            </article>
+          {/each}
+          {#if cloudPreview.warnings.length > 0}
+            <p class="panel-note warning-note">
+              {cloudPreview.warnings.slice(0, 2).join(" ")}
+            </p>
+          {/if}
+          <label class="stremio-label" for="cloudstream-consent">
+            <input
+              id="cloudstream-consent"
+              type="checkbox"
+              bind:checked={cloudConsent}
+            />
+            I understand these map to third party bridge code and CS3 jars never run. Import installs disabled packages only. I will review hosts before enabling.
+          </label>
+          <button
+            class="button-paper"
+            type="button"
+            onclick={() => void importCloudstreamList()}
+            disabled={!desktop || cloudBusy || !cloudConsent || !cloudPreview.entries.some((entry) => entry.installable)}
+          >
+            <Icon name="plus" size={15} />
+            {cloudBusy ? "Importing..." : "Import disabled"}
+          </button>
+          {#if !desktop}
+            <p class="panel-note desktop-note">
+              Import writes to the SQLite store, so it stays disabled in this preview.
+            </p>
+          {/if}
+        {/if}
+
+        {#if cloudMessage}
+          <p
+            class="key-message"
+            class:error={cloudTone === "error"}
+            class:success={cloudTone === "success"}
+            role="status"
+          >
+            {cloudMessage}
           </p>
         {/if}
       </section>

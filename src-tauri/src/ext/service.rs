@@ -308,6 +308,101 @@ impl ExtensionService {
         })
     }
 
+    /// Preview a CloudStream plugins.json list without writing. Each row is
+    /// marked as Source, Installer or Unsupported. jars never run.
+    pub async fn cloudstream_preview(
+        &self,
+        source: String,
+        app_version: String,
+    ) -> AppResult<crate::ext::cloudstream::CloudstreamPreview> {
+        let (preview, _) = crate::ext::cloudstream::load_plugins(&source, &app_version).await?;
+        Ok(preview)
+    }
+
+    /// Import a CloudStream plugins.json list. Each usable row maps to one
+    /// disabled community package. Installer rows map to guidance only.
+    /// Consent is explicit and stored entries stay disabled by default.
+    pub async fn cloudstream_import(
+        &self,
+        source: String,
+        app_version: String,
+        consent: bool,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        if !consent {
+            return Err(AppError::extension_consent_required());
+        }
+        let (preview, entries) =
+            crate::ext::cloudstream::load_plugins(&source, &app_version).await?;
+        if entries.is_empty() {
+            return Err(AppError::extension_invalid(
+                "That list has no usable sources. Installer rows map to guidance only.",
+            ));
+        }
+        self.install_cloudstream_entries(entries, preview.dropped, preview.warnings)
+            .await
+    }
+
+    async fn install_cloudstream_entries(
+        &self,
+        entries: Vec<crate::ext::cloudstream::CloudstreamPackage>,
+        mut dropped: usize,
+        mut warnings: Vec<String>,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        let mut installed_ids = Vec::new();
+        for entry in entries {
+            let entry_id = entry.id.clone();
+            let (manifest, code) = match crate::ext::cloudstream::package_to_manifest(&entry) {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    dropped += 1;
+                    warnings.push(format!("dropped plugin row {entry_id}: {}", error.message));
+                    continue;
+                }
+            };
+            let code_sha = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(code.as_bytes()))
+            };
+            let manifest_clone = manifest.clone();
+            let code_clone = code.clone();
+            let code_sha_clone = code_sha.clone();
+            self.db
+                .run(move |conn| {
+                    let existing = db::extensions::get(conn, &manifest_clone.id)?;
+                    let row = db::extensions::install_community(
+                        conn,
+                        &manifest_clone,
+                        &code_clone,
+                        &code_sha_clone,
+                    )?;
+                    if existing.is_none() {
+                        db::extensions::set_enabled(conn, &row.id, false)?;
+                    }
+                    db::extensions::insert_log(
+                        conn,
+                        &row.id,
+                        "info",
+                        "CloudStream row installed disabled by default.",
+                    )?;
+                    Ok::<_, AppError>(())
+                })
+                .await?;
+            installed_ids.push(manifest.id.clone());
+        }
+        if installed_ids.is_empty() {
+            return Err(AppError::extension_invalid(
+                "That list has no usable sources. Installer rows map to guidance only.",
+            ));
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok(crate::ext::aether::AetherImportResult {
+            installed: installed_ids,
+            dropped,
+            warnings,
+        })
+    }
+
     pub async fn toggle(&self, extension_id: String, enabled: bool) -> AppResult<ExtensionInfo> {
         self.db
             .run(move |conn| {
