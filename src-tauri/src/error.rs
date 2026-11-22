@@ -35,6 +35,8 @@ pub enum ErrorCode {
     JellyfinTranscodeRequired,
     #[serde(rename = "PLEX_TRANSCODE_REQUIRED")]
     PlexTranscodeRequired,
+    #[serde(rename = "PLEX_TRANSCODE_FAILED")]
+    PlexTranscodeFailed,
     MediaServerUnreachable,
     MediaServerAuth,
     MediaServerInvalid,
@@ -87,6 +89,7 @@ impl ErrorCode {
             Self::MediaPlaybackProxy => "MEDIA_PLAYBACK_PROXY",
             Self::JellyfinTranscodeRequired => "JELLYFIN_TRANSCODE_REQUIRED",
             Self::PlexTranscodeRequired => "PLEX_TRANSCODE_REQUIRED",
+            Self::PlexTranscodeFailed => "PLEX_TRANSCODE_FAILED",
             Self::MediaServerUnreachable => "MEDIA_SERVER_UNREACHABLE",
             Self::MediaServerAuth => "MEDIA_SERVER_AUTH",
             Self::MediaServerInvalid => "MEDIA_SERVER_INVALID",
@@ -200,6 +203,13 @@ impl AppError {
         external_url: impl Into<String>,
     ) -> Self {
         Self::new(ErrorCode::PlexTranscodeRequired, message).with_external_url(external_url)
+    }
+
+    pub fn plex_transcode_failed(
+        message: impl Into<String>,
+        external_url: impl Into<String>,
+    ) -> Self {
+        Self::new(ErrorCode::PlexTranscodeFailed, message).with_external_url(external_url)
     }
 
     pub fn media_server_unreachable(message: impl Into<String>) -> Self {

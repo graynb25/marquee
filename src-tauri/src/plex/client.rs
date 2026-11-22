@@ -319,6 +319,121 @@ impl PlexClient {
             .ok_or_else(|| AppError::media_server_invalid("The Plex item could not be read."))
     }
 
+    /// Ask Plex to start the universal HLS transcoder for one item. The
+    /// returned playlist is discarded here; the loopback proxy fetches it again
+    /// for the player. A failed start becomes a typed transcode failure at the
+    /// service boundary, never a fake play.
+    pub async fn transcode_start_check(
+        &self,
+        token: &str,
+        query: &[(&str, String)],
+    ) -> AppResult<()> {
+        let mut url = self.endpoint("video/:/transcode/universal/start.m3u8")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        let request_url = url.clone();
+        let request = self
+            .http
+            .request(Method::GET, url)
+            .header(ACCEPT, "*/*")
+            .header("X-Plex-Client-Identifier", CLIENT_ID)
+            .header("X-Plex-Product", "Marquee")
+            .header("X-Plex-Version", &self.version)
+            .header("X-Plex-Platform", "Windows")
+            .header(TOKEN_HEADER, token);
+        let response = request.send().await.map_err(network_error)?;
+        if response.status().is_redirection() {
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+                return Err(AppError::media_playback_failed(
+                    "Plex redirected the transcode without a target.",
+                ));
+            };
+            let Ok(location) = location.to_str() else {
+                return Err(AppError::media_playback_failed(
+                    "Plex redirected the transcode to an invalid target.",
+                ));
+            };
+            let Ok(next) = request_url.join(location) else {
+                return Err(AppError::media_playback_failed(
+                    "Plex redirected the transcode to an invalid target.",
+                ));
+            };
+            let prefix = self.base_url.path().trim_end_matches('/');
+            let session_path = format!("{prefix}/video/:/transcode/universal/session/");
+            if next.scheme() != self.base_url.scheme()
+                || next.host_str() != self.base_url.host_str()
+                || next.port_or_known_default() != self.base_url.port_or_known_default()
+                || !next.path().starts_with(&session_path)
+            {
+                return Err(AppError::media_playback_failed(
+                    "Plex redirected the transcode outside its session.",
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(error) = status_error(response.status()) {
+            return Err(error);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+        {
+            return Err(AppError::media_playback_failed(
+                "The Plex transcode playlist is too large.",
+            ));
+        }
+        let bytes = response.bytes().await.map_err(network_error)?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(AppError::media_playback_failed(
+                "The Plex transcode playlist is too large.",
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if !text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("#EXTM3U")
+        {
+            return Err(AppError::media_playback_failed(
+                "Plex did not return an HLS playlist for this file.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stop one universal transcode session. Plex returns 404 when the session
+    /// has already ended, which is a successful stop from the app's view.
+    pub async fn stop_transcode(&self, token: &str, session_id: &str) -> AppResult<()> {
+        if !safe_transcode_session(session_id) {
+            return Err(AppError::media_playback_rejected(
+                "The Plex transcode session id is not valid.",
+            ));
+        }
+        let mut url = self.endpoint("video/:/transcode/universal/stop")?;
+        url.query_pairs_mut().append_pair("session", session_id);
+        let request = self
+            .http
+            .request(Method::GET, url)
+            .header(ACCEPT, "*/*")
+            .header("X-Plex-Client-Identifier", CLIENT_ID)
+            .header("X-Plex-Product", "Marquee")
+            .header("X-Plex-Version", &self.version)
+            .header("X-Plex-Platform", "Windows")
+            .header(TOKEN_HEADER, token);
+        let response = request.send().await.map_err(network_error)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if let Some(error) = status_error(response.status()) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Report playback state to the Plex timeline. Time values are
     /// milliseconds. The token travels only in the header.
     pub async fn report_timeline(
@@ -661,6 +776,45 @@ pub fn safe_rating_key(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+/// Transcode session ids are generated by Marquee as 32 hex characters. The
+/// proxy and the stop command accept only this shape.
+pub fn safe_transcode_session(value: &str) -> bool {
+    (16..=64).contains(&value.len())
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+/// The Plex universal transcoder query. `path` is the item metadata path, not a
+/// file path. The token is never part of this query; it travels in the header.
+pub fn transcode_query(
+    rating_key: &str,
+    session_id: &str,
+    offset_sec: i64,
+) -> AppResult<Vec<(&'static str, String)>> {
+    let key = safe_key(rating_key, "item")?;
+    if !safe_transcode_session(session_id) {
+        return Err(AppError::media_playback_rejected(
+            "The Plex transcode session id is not valid.",
+        ));
+    }
+    let mut query = vec![
+        ("path", format!("/library/metadata/{key}")),
+        ("mediaIndex", "0".to_string()),
+        ("partIndex", "0".to_string()),
+        ("protocol", "hls".to_string()),
+        ("directPlay", "0".to_string()),
+        ("directStream", "1".to_string()),
+        ("fastSeek", "1".to_string()),
+        ("copyts", "1".to_string()),
+        ("session", session_id.to_string()),
+    ];
+    if offset_sec > 0 {
+        query.push(("offset", offset_sec.clamp(0, 100 * 60 * 60).to_string()));
+    }
+    Ok(query)
 }
 
 fn safe_key<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
@@ -1506,6 +1660,158 @@ mod tests {
             .expect_err("state");
         assert_eq!(error.code, crate::error::ErrorCode::MediaPlaybackRejected);
         assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn transcode_query_is_narrow_and_token_free() {
+        let session = "abcdef0123456789abcdef0123456789";
+        let query = transcode_query("1001", session, 60).expect("query");
+        let values: BTreeMap<&str, &str> = query
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        assert_eq!(values.get("path"), Some(&"/library/metadata/1001"));
+        assert_eq!(values.get("mediaIndex"), Some(&"0"));
+        assert_eq!(values.get("partIndex"), Some(&"0"));
+        assert_eq!(values.get("protocol"), Some(&"hls"));
+        assert_eq!(values.get("directPlay"), Some(&"0"));
+        assert_eq!(values.get("directStream"), Some(&"1"));
+        assert_eq!(values.get("fastSeek"), Some(&"1"));
+        assert_eq!(values.get("copyts"), Some(&"1"));
+        assert_eq!(values.get("session"), Some(&session));
+        assert_eq!(values.get("offset"), Some(&"60"));
+        assert!(query.iter().all(|(_, value)| !value.contains("token")));
+        assert!(transcode_query("../1001", session, 0).is_err());
+        assert!(transcode_query("1001", "../session", 0).is_err());
+        assert!(!safe_transcode_session("short"));
+        assert!(!safe_transcode_session("../abcdef0123456789"));
+        assert!(safe_transcode_session(session));
+    }
+
+    #[tokio::test]
+    async fn transcode_start_and_stop_keep_the_token_in_the_header() {
+        let session = "abcdef0123456789abcdef0123456789";
+        let server = MockJellyfin::start(|request| {
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/start.m3u8?")
+            {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
+                )
+            } else if request
+                .path
+                .starts_with("/video/:/transcode/universal/stop?")
+            {
+                Reply::status(200)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let client = client(&server);
+        let query = transcode_query("1001", session, 0).expect("query");
+        client
+            .transcode_start_check("plex-secret-123", &query)
+            .await
+            .expect("start");
+        let start = server.requests().pop().expect("start request");
+        assert!(start
+            .path
+            .starts_with("/video/:/transcode/universal/start.m3u8?"));
+        assert!(start.path.contains("path=%2Flibrary%2Fmetadata%2F1001"));
+        assert!(start.path.contains(&format!("session={session}")));
+        assert_eq!(
+            start.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert_eq!(
+            start
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(CLIENT_ID)
+        );
+        assert!(!start.path.contains("plex-secret-123"));
+
+        client
+            .stop_transcode("plex-secret-123", session)
+            .await
+            .expect("stop");
+        let stop = server.requests().pop().expect("stop request");
+        assert_eq!(
+            stop.path,
+            format!("/video/:/transcode/universal/stop?session={session}")
+        );
+        assert_eq!(
+            stop.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert!(!stop.path.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_transcode_session_is_an_idempotent_stop() {
+        let server = MockJellyfin::start(|_| Reply::status(404));
+        client(&server)
+            .stop_transcode("plex-secret-123", "abcdef0123456789abcdef0123456789")
+            .await
+            .expect("already stopped");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_transcode_start_redirect_is_checked_for_the_session_path() {
+        let session = "abcdef0123456789abcdef0123456789";
+        let server = MockJellyfin::start(move |_| {
+            Reply::bytes_with_headers(
+                302,
+                "text/plain",
+                Vec::new(),
+                vec![(
+                    "Location".to_string(),
+                    format!("/video/:/transcode/universal/session/{session}/base/index.m3u8"),
+                )],
+            )
+        });
+        let plex_client = client(&server);
+        let query = transcode_query("1001", session, 0).expect("query");
+        plex_client
+            .transcode_start_check("plex-secret-123", &query)
+            .await
+            .expect("same origin redirect");
+
+        let foreign = MockJellyfin::start(|_| {
+            Reply::bytes_with_headers(
+                302,
+                "text/plain",
+                Vec::new(),
+                vec![(
+                    "Location".to_string(),
+                    "http://evil.example/video/:/transcode/universal/session/x/base/index.m3u8"
+                        .to_string(),
+                )],
+            )
+        });
+        let error = client(&foreign)
+            .transcode_start_check("plex-secret-123", &query)
+            .await
+            .expect_err("foreign redirect");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaPlaybackFailed);
+        assert!(!error.message.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn a_non_playlist_transcode_start_is_rejected() {
+        let server = MockJellyfin::start(|_| Reply::json(200, r#"{"error":"not hls"}"#));
+        let query = transcode_query("1001", "abcdef0123456789abcdef0123456789", 0).expect("query");
+        let error = client(&server)
+            .transcode_start_check("plex-secret-123", &query)
+            .await
+            .expect_err("not hls");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaPlaybackFailed);
+        assert!(!error.message.contains("plex-secret-123"));
     }
 
     #[test]

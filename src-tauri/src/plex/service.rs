@@ -212,15 +212,25 @@ impl PlexService {
         let item = client.playback_metadata(token, &item_id).await?;
         let web_url = plex_web_url(&server.base_url, &server.user_id, &item.rating_key)?;
 
-        let direct = select_direct_part(&item);
-        let Some((media, part, container)) = direct else {
-            return Err(AppError::plex_transcode_required(
-                format!(
-                    "{} needs transcoding before the built-in player can play it. Open it in Plex instead.",
-                    item.title
-                ),
-                web_url,
-            ));
+        let poster = build_image_url(&base_url, &item.rating_key, item.thumb.as_deref(), 300)
+            .and_then(|direct| proxy_media_url(proxy_base, &base_url, &direct))
+            .unwrap_or_default();
+
+        // Direct play stays the first choice. Only a file outside the
+        // browser-compatible matrix starts a Plex universal HLS transcode.
+        let Some((media, part, container)) = select_direct_part(&item) else {
+            return self
+                .transcode_plan(
+                    &item,
+                    proxy_base,
+                    local_playback,
+                    &poster,
+                    web_url,
+                    server,
+                    &client,
+                    token,
+                )
+                .await;
         };
 
         let part_id = if part.id.is_empty() {
@@ -241,9 +251,6 @@ impl PlexService {
         }
         let url = format!("{proxy_base}/{key}");
         let duration_sec = duration_sec(&item, media, part);
-        let poster = build_image_url(&base_url, &item.rating_key, item.thumb.as_deref(), 300)
-            .and_then(|direct| proxy_media_url(proxy_base, &base_url, &direct))
-            .unwrap_or_default();
         let kind = if container == "webm" {
             PlaybackKind::Webm
         } else {
@@ -302,6 +309,109 @@ impl PlexService {
             server_id: Some(server.id.clone()),
             resume_position_sec,
         })
+    }
+
+    /// Build a Plex universal transcode plan for a file that cannot direct play.
+    /// The URL points at the loopback proxy and carries a random session id, not
+    /// the Plex token. A failed playlist start becomes `PLEX_TRANSCODE_FAILED`
+    /// with the token-free web item page.
+    #[allow(clippy::too_many_arguments)]
+    async fn transcode_plan(
+        &self,
+        item: &PlexPlaybackItem,
+        proxy_base: &str,
+        local_playback: Option<&MediaPlaybackRecord>,
+        poster: &str,
+        web_url: String,
+        server: &MediaServerRecord,
+        client: &PlexClient,
+        token: &str,
+    ) -> AppResult<PlaybackPlan> {
+        if item.media.is_empty() {
+            return Err(AppError::plex_transcode_required(
+                format!(
+                    "Plex did not return a playable media file for {}. Open it in Plex instead.",
+                    item.title
+                ),
+                web_url,
+            ));
+        }
+        let duration_sec = transcode_duration_sec(item);
+        let resume_position_sec = choose_resume(local_playback, item, duration_sec);
+        let session_id = crate::proxy::random_hex(16);
+        let query = crate::plex::client::transcode_query(
+            &item.rating_key,
+            &session_id,
+            resume_position_sec.unwrap_or(0),
+        )?;
+        if let Err(error) = client.transcode_start_check(token, &query).await {
+            tracing::warn!(
+                code = error.code.as_str(),
+                "Plex transcode start failed; keeping the web fallback"
+            );
+            return Err(AppError::plex_transcode_failed(
+                format!(
+                    "Plex could not start a transcode for {}. Open it in Plex instead.",
+                    item.title
+                ),
+                web_url,
+            ));
+        }
+        let url = transcode_proxy_url(proxy_base, &query)?;
+        let variant = PlaybackVariant {
+            id: "transcoded".to_string(),
+            label: "Transcoded".to_string(),
+            url: url.clone(),
+            kind: PlaybackKind::Hls,
+            height: None,
+            bitrate: None,
+        };
+        let episode_label = if item.kind == "episode" {
+            item.grandparent_title.as_ref().map(|show| {
+                let code = match (item.season, item.episode) {
+                    (Some(season), Some(episode)) => format!(" · S{season} E{episode}"),
+                    _ => String::new(),
+                };
+                format!("{show}{code} · Plex transcode · {}", server.name)
+            })
+        } else {
+            None
+        };
+
+        Ok(PlaybackPlan {
+            title_id: crate::domain::media_item_boundary_id("plex", &server.id, &item.rating_key),
+            title: item.title.clone(),
+            year: item.year.unwrap_or(0),
+            url,
+            kind: PlaybackKind::Hls,
+            variants: vec![variant],
+            default_variant_id: "transcoded".to_string(),
+            duration_sec,
+            poster: poster.to_string(),
+            subtitles: Vec::new(),
+            headers: Vec::new(),
+            license_label: episode_label
+                .unwrap_or_else(|| format!("{} · Plex transcode", server.name)),
+            license_url: String::new(),
+            source_page: web_url,
+            source_name: "Plex".to_string(),
+            play_session_id: Some(session_id),
+            item_id: Some(item.rating_key.clone()),
+            server_id: Some(server.id.clone()),
+            resume_position_sec,
+        })
+    }
+
+    pub async fn stop_transcode(
+        &self,
+        server: &MediaServerRecord,
+        token: &str,
+        session_id: &str,
+        version: &str,
+    ) -> AppResult<()> {
+        client_for(server, version)?
+            .stop_transcode(token, session_id)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +591,38 @@ fn duration_sec(
         .find(|value| *value > 0)
         .map(|millis| millis / 1000)
         .unwrap_or(0)
+}
+
+/// A transcoded stream spans the whole item, so the item duration wins over a
+/// single part duration.
+fn transcode_duration_sec(item: &PlexPlaybackItem) -> i64 {
+    [
+        item.duration_ms,
+        item.media
+            .first()
+            .map(|media| media.duration_ms)
+            .unwrap_or(0),
+    ]
+    .into_iter()
+    .find(|value| *value > 0)
+    .map(|millis| millis / 1000)
+    .unwrap_or(0)
+}
+
+fn transcode_proxy_url(proxy_base: &str, query: &[(&str, String)]) -> AppResult<String> {
+    let mut url = Url::parse(proxy_base).map_err(|_| {
+        AppError::media_playback_proxy("The local stream proxy address is invalid.")
+    })?;
+    let prefix = url.path().trim_end_matches('/');
+    url.set_path(&format!("{prefix}/video/:/transcode/universal/start.m3u8"));
+    url.set_query(None);
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (name, value) in query {
+            pairs.append_pair(name, value);
+        }
+    }
+    Ok(url.to_string())
 }
 
 /// Prefer the newer of the local `media_playback` row and the Plex
@@ -1003,32 +1145,145 @@ mod tests {
         assert!(!plan.source_page.contains("token"));
         for request in mock.requests() {
             assert!(!request.path.contains("plex-secret-123"));
+            assert!(!request.path.contains("transcode"));
         }
     }
 
+    fn transcode_metadata_fixture() -> String {
+        r#"{"MediaContainer":{"size":1,"Video":[{
+            "ratingKey":"1001","type":"movie","title":"A Film","year":2024,
+            "duration":7200000,"viewOffset":60000,"lastViewedAt":100,
+            "viewCount":0,"thumb":"/library/metadata/1001/thumb",
+            "librarySectionID":"1",
+            "Media":[{
+              "id":11,"container":"mkv","duration":7200000,"height":2160,
+              "videoCodec":"hevc","audioCodec":"ac3",
+              "Part":[{"id":21,"key":"/library/parts/21/1700000000/film.mkv",
+                       "container":"mkv","duration":7200000,
+                       "Stream":[
+                         {"streamType":1,"codec":"hevc","height":2160},
+                         {"streamType":2,"codec":"ac3"}
+                       ]}]
+            }]
+        }]}}"#
+            .to_string()
+    }
+
+    fn query_value(path: &str, name: &str) -> Option<String> {
+        let query = path.split_once('?')?.1;
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
     #[tokio::test]
-    async fn playback_plan_rejects_an_incompatible_file_with_a_token_free_link() {
+    async fn playback_plan_uses_hls_for_an_incompatible_file_without_a_token() {
         let mock = MockJellyfin::start(|request| {
             if request.path == "/library/metadata/1001" {
-                Reply::json(
+                Reply::json(200, transcode_metadata_fixture())
+            } else if request
+                .path
+                .starts_with("/video/:/transcode/universal/start.m3u8?")
+            {
+                let session = query_value(&request.path, "session").expect("session");
+                Reply::bytes(
                     200,
-                    r#"{"MediaContainer":{"Video":[{
-                        "ratingKey":"1001","type":"movie","title":"A Film","year":2024,
-                        "duration":7200000,"viewOffset":0,
-                        "Media":[{
-                          "id":11,"container":"mkv","duration":7200000,
-                          "videoCodec":"hevc","audioCodec":"ac3",
-                          "Part":[{"id":21,"key":"/library/parts/21/film.mkv",
-                                   "container":"mkv","duration":7200000,
-                                   "Stream":[
-                                     {"streamType":1,"codec":"hevc"},
-                                     {"streamType":2,"codec":"ac3"}
-                                   ]}]
-                        }]
-                    }]}}"#,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/video/:/transcode/universal/session/{session}/base/index.m3u8\n"
+                    )
+                    .into_bytes(),
                 )
             } else {
                 Reply::status(404)
+            }
+        });
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let plan = service
+            .playback_plan(
+                &row,
+                "plex-secret-123",
+                "1001",
+                "http://127.0.0.1:9/abc",
+                None,
+                "auto",
+                "0.84.0",
+            )
+            .await
+            .expect("transcode plan");
+        assert_eq!(plan.kind, PlaybackKind::Hls);
+        assert_eq!(plan.title, "A Film");
+        assert_eq!(plan.year, 2024);
+        assert_eq!(plan.duration_sec, 7200);
+        assert_eq!(plan.variants.len(), 1);
+        assert_eq!(plan.variants[0].label, "Transcoded");
+        assert_eq!(plan.default_variant_id, "transcoded");
+        assert_eq!(plan.variants[0].kind, PlaybackKind::Hls);
+        assert_eq!(plan.variants[0].url, plan.url);
+        assert_eq!(plan.resume_position_sec, Some(60));
+        let session = plan.play_session_id.clone().expect("session");
+        assert_eq!(session.len(), 32);
+        assert!(plan
+            .poster
+            .starts_with("http://127.0.0.1:9/abc/library/metadata/1001/thumb"));
+        assert!(plan
+            .source_page
+            .contains("/web/index.html#!/server/machine-1/"));
+        assert!(!plan.url.contains("plex-secret-123"));
+        assert!(!plan.source_page.contains("token"));
+        assert!(!plan.license_label.contains("plex-secret-123"));
+
+        let url = Url::parse(&plan.url).expect("plan url");
+        assert_eq!(url.path(), "/abc/video/:/transcode/universal/start.m3u8");
+        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("path").map(String::as_str),
+            Some("/library/metadata/1001")
+        );
+        assert_eq!(params.get("mediaIndex").map(String::as_str), Some("0"));
+        assert_eq!(params.get("partIndex").map(String::as_str), Some("0"));
+        assert_eq!(params.get("protocol").map(String::as_str), Some("hls"));
+        assert_eq!(params.get("directPlay").map(String::as_str), Some("0"));
+        assert_eq!(params.get("directStream").map(String::as_str), Some("1"));
+        assert_eq!(params.get("fastSeek").map(String::as_str), Some("1"));
+        assert_eq!(params.get("copyts").map(String::as_str), Some("1"));
+        assert_eq!(
+            params.get("session").map(String::as_str),
+            Some(session.as_str())
+        );
+        assert_eq!(params.get("offset").map(String::as_str), Some("60"));
+
+        let start = mock
+            .requests()
+            .into_iter()
+            .find(|request| {
+                request
+                    .path
+                    .starts_with("/video/:/transcode/universal/start.m3u8?")
+            })
+            .expect("start request");
+        assert_eq!(
+            start.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert_eq!(
+            start
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(crate::plex::client::CLIENT_ID)
+        );
+        assert!(!start.path.contains("plex-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_transcode_start_keeps_the_token_free_web_link() {
+        let mock = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/1001" {
+                Reply::json(200, transcode_metadata_fixture())
+            } else {
+                Reply::status(500)
             }
         });
         let service = PlexService::new();
@@ -1041,16 +1296,19 @@ mod tests {
                 "http://127.0.0.1:9/abc",
                 None,
                 "auto",
-                "0.72.0",
+                "0.84.0",
             )
             .await
-            .expect_err("transcode");
-        assert_eq!(error.code, crate::error::ErrorCode::PlexTranscodeRequired);
+            .expect_err("failed transcode");
+        assert_eq!(error.code, crate::error::ErrorCode::PlexTranscodeFailed);
         let external = error.external_url.expect("external url");
         assert!(external.contains("/web/index.html#!/server/machine-1/"));
         assert!(external.contains("key=%2Flibrary%2Fmetadata%2F1001"));
         assert!(!external.contains("plex-secret-123"));
         assert!(!error.message.contains("plex-secret-123"));
+        for request in mock.requests() {
+            assert!(!request.path.contains("plex-secret-123"));
+        }
     }
 
     #[tokio::test]

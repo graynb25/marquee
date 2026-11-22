@@ -4,7 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::header::{ACCEPT_ENCODING, HOST, IF_RANGE, RANGE};
+use axum::http::header::{
+    ACCEPT, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_RANGE, RANGE,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -17,14 +21,21 @@ use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
 use crate::plex::client::{
-    plex_image_path_allowed, plex_media_path_allowed, TOKEN_HEADER as PLEX_TOKEN_HEADER,
+    plex_image_path_allowed, plex_media_path_allowed, safe_rating_key, safe_transcode_session,
+    TOKEN_HEADER as PLEX_TOKEN_HEADER,
 };
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PLAYLIST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const TOKEN_BYTES: usize = 32;
+
+const PLEX_TRANSCODE_START: &str = "video/:/transcode/universal/start.m3u8";
+const PLEX_TRANSCODE_START_SHORT: &str = "video/:/transcode/universal/start";
+const PLEX_TRANSCODE_STOP: &str = "video/:/transcode/universal/stop";
+const PLEX_TRANSCODE_SESSION: &str = "video/:/transcode/universal/session/";
 
 const FORWARDED_HEADERS: &[&str] = &[
     "content-type",
@@ -39,6 +50,13 @@ const FORWARDED_HEADERS: &[&str] = &[
 ];
 
 const JELLYFIN_PREFIXES: &[&str] = &["Items/", "Videos/", "Audio/"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlexTranscodeKind {
+    Start,
+    Child,
+    Stop,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyAuth {
@@ -80,6 +98,23 @@ struct ProxyState {
     port: u16,
     client: reqwest::Client,
     permits: Arc<Semaphore>,
+    transcode: Mutex<Option<String>>,
+}
+
+impl ProxyState {
+    fn public_base(&self) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, self.path_token)
+    }
+
+    fn transcode_session(&self) -> Option<String> {
+        self.transcode.lock().ok().and_then(|value| value.clone())
+    }
+
+    fn set_transcode_session(&self, session: Option<String>) {
+        if let Ok(mut value) = self.transcode.lock() {
+            *value = session;
+        }
+    }
 }
 
 impl std::fmt::Debug for ProxyState {
@@ -98,6 +133,7 @@ struct ProxySession {
     auth: ProxyAuth,
     base_url: Url,
     public_base: String,
+    state: Arc<ProxyState>,
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -137,6 +173,7 @@ impl ProxySession {
             port: address.port(),
             client,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            transcode: Mutex::new(None),
         });
         let app = Router::new()
             .fallback(any(handle_proxy))
@@ -154,8 +191,9 @@ impl ProxySession {
             server_id: String::new(),
             token: String::new(),
             auth,
-            public_base: format!("http://127.0.0.1:{}/{path_token}", address.port()),
+            public_base: state.public_base(),
             base_url,
+            state,
             shutdown: Some(shutdown),
             task,
         })
@@ -163,6 +201,10 @@ impl ProxySession {
 
     fn public_base(&self) -> &str {
         &self.public_base
+    }
+
+    fn set_transcode(&self, session: Option<String>) {
+        self.state.set_transcode_session(session);
     }
 
     fn shutdown(&mut self) {
@@ -253,6 +295,38 @@ impl ProxyManager {
         Ok(public_base)
     }
 
+    /// Scope the Plex transcode paths on this server's proxy to one session.
+    /// Registering a new session replaces the old one.
+    pub fn register_plex_transcode(&self, server_id: &str, session_id: &str) -> AppResult<()> {
+        if !safe_transcode_session(session_id) {
+            return Err(AppError::media_playback_proxy(
+                "The Plex transcode session id is not valid.",
+            ));
+        }
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
+        let session = sessions.get(server_id).ok_or_else(|| {
+            AppError::media_playback_proxy("The Plex transcode proxy is not ready.")
+        })?;
+        if session.auth != ProxyAuth::Plex {
+            return Err(AppError::media_playback_proxy(
+                "Only a Plex server has a transcode proxy.",
+            ));
+        }
+        session.set_transcode(Some(session_id.to_string()));
+        Ok(())
+    }
+
+    pub fn clear_plex_transcode(&self, server_id: &str) {
+        if let Ok(sessions) = self.sessions.lock() {
+            if let Some(session) = sessions.get(server_id) {
+                session.set_transcode(None);
+            }
+        }
+    }
+
     pub fn shutdown(&self, server_id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             if let Some(mut session) = sessions.remove(server_id) {
@@ -272,6 +346,9 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     if !host_allowed(request.headers(), state.port) {
         return plain(StatusCode::FORBIDDEN, "Invalid proxy host.");
     }
+    if request.method() == Method::OPTIONS {
+        return cors_preflight();
+    }
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return plain(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -281,10 +358,27 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     let Some(rest) = request_path(request.uri().path(), &state) else {
         return plain(StatusCode::NOT_FOUND, "No proxy session matches this path.");
     };
-    if !state.auth.path_allowed(rest) {
+    let query = request.uri().query();
+    if query_has_token(query) {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "The proxy does not accept a token query.",
+        );
+    }
+    let active = if state.auth == ProxyAuth::Plex {
+        state.transcode_session()
+    } else {
+        None
+    };
+    let transcode_kind = if state.auth == ProxyAuth::Plex {
+        plex_transcode_kind(rest, query, active.as_deref())
+    } else {
+        None
+    };
+    if !state.auth.path_allowed(rest) && transcode_kind.is_none() {
         return plain(StatusCode::BAD_REQUEST, "That path is not a media path.");
     }
-    let Some(mut upstream) = build_upstream(&state.base, rest, request.uri().query()) else {
+    let Some(mut upstream) = build_upstream(&state.base, rest, query) else {
         return plain(
             StatusCode::BAD_REQUEST,
             "That path leaves the media server origin.",
@@ -298,10 +392,11 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
     let head = request.method() == Method::HEAD;
     for _ in 0..=MAX_REDIRECTS {
-        let response = match send_upstream(&state, &upstream, request.headers(), head).await {
-            Ok(response) => response,
-            Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
-        };
+        let response =
+            match send_upstream(&state, &upstream, request.headers(), head, transcode_kind).await {
+                Ok(response) => response,
+                Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
+            };
 
         if response.status().is_redirection() {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
@@ -323,7 +418,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
                 );
             };
             if !same_origin(&state.base, &next)
-                || !relative_path_allowed(&state.base, &next, state.auth)
+                || !relative_path_allowed(&state.base, &next, state.auth, active.as_deref())
             {
                 return plain(
                     StatusCode::BAD_GATEWAY,
@@ -334,6 +429,21 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             continue;
         }
 
+        if transcode_kind == Some(PlexTranscodeKind::Stop) && response.status().is_success() {
+            state.set_transcode_session(None);
+        }
+
+        let playlist = transcode_kind.is_some() && response_is_playlist(&response, rest);
+        if playlist && response.status().is_success() {
+            return forward_playlist(
+                response,
+                head,
+                permit,
+                &state,
+                active.as_deref().unwrap_or_default(),
+            )
+            .await;
+        }
         return forward_response(response, head, permit).await;
     }
 
@@ -344,7 +454,27 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 }
 
 fn plain(status: StatusCode, message: &'static str) -> Response {
-    (status, message).into_response()
+    let mut response = (status, message).into_response();
+    response
+        .headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    response
+}
+
+fn cors_preflight() -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD"),
+    );
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Range, If-Range"),
+    );
+    headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    response
 }
 
 fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
@@ -395,11 +525,149 @@ fn jellyfin_path_allowed(path: &str) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn query_has_token(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(name, _)| name.eq_ignore_ascii_case("X-Plex-Token"))
+}
+
+fn transcode_start_query_allowed(query: Option<&str>) -> bool {
+    let Some(path) = query_param(query, "path") else {
+        return false;
+    };
+    let Some(key) = path.strip_prefix("/library/metadata/") else {
+        return false;
+    };
+    if !safe_rating_key(key) {
+        return false;
+    }
+    for (name, expected) in [
+        ("mediaIndex", "0"),
+        ("partIndex", "0"),
+        ("protocol", "hls"),
+        ("directPlay", "0"),
+        ("directStream", "1"),
+    ] {
+        if query_param(query, name).is_some_and(|value| value != expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn safe_transcode_tail(tail: &str) -> bool {
+    if tail.is_empty()
+        || tail.len() > 512
+        || tail.contains('\\')
+        || tail.contains('?')
+        || tail.contains('#')
+    {
+        return false;
+    }
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return false;
+    }
+    let segments: Vec<&str> = tail.split('/').collect();
+    if segments.len() > 8 {
+        return false;
+    }
+    for segment in &segments {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.len() > 128
+            || !segment.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '~')
+            })
+        {
+            return false;
+        }
+    }
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    let Some((_, extension)) = last.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "m3u8" | "ts" | "m4s" | "mp4" | "vtt"
+    )
+}
+
+fn plex_transcode_kind(
+    path: &str,
+    query: Option<&str>,
+    active: Option<&str>,
+) -> Option<PlexTranscodeKind> {
+    let active = active?;
+    let path = path.trim_start_matches('/');
+    if path == PLEX_TRANSCODE_START || path == PLEX_TRANSCODE_START_SHORT {
+        if query_param(query, "session").as_deref() != Some(active) {
+            return None;
+        }
+        if !transcode_start_query_allowed(query) {
+            return None;
+        }
+        return Some(PlexTranscodeKind::Start);
+    }
+    if path == PLEX_TRANSCODE_STOP {
+        if query_param(query, "session").as_deref() != Some(active) {
+            return None;
+        }
+        return Some(PlexTranscodeKind::Stop);
+    }
+    let tail = path.strip_prefix(PLEX_TRANSCODE_SESSION)?;
+    let (session, rest) = tail.split_once('/')?;
+    if session != active || !safe_transcode_tail(rest) {
+        return None;
+    }
+    if query_param(query, "session").is_some_and(|requested| requested != session) {
+        return None;
+    }
+    Some(PlexTranscodeKind::Child)
+}
+
 fn build_upstream(base: &Url, rest: &str, query: Option<&str>) -> Option<Url> {
+    if rest.is_empty()
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('\\')
+        || rest.chars().any(|character| character.is_control())
+    {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return None;
+    }
+    if rest
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return None;
+    }
     let prefix = base.path().trim_end_matches('/');
-    let mut root = base.clone();
-    root.set_path(&format!("{prefix}/"));
-    let mut url = root.join(rest.trim_start_matches('/')).ok()?;
+    let mut url = base.clone();
+    url.set_path(&format!("{prefix}/{}", rest.trim_start_matches('/')));
     url.set_query(query);
     url.set_fragment(None);
     if !same_origin(base, &url) {
@@ -417,18 +685,26 @@ fn same_origin(base: &Url, candidate: &Url) -> bool {
         && base.port_or_known_default() == candidate.port_or_known_default()
 }
 
-fn relative_path_allowed(base: &Url, url: &Url, auth: ProxyAuth) -> bool {
+fn relative_path<'a>(base: &Url, url: &'a Url) -> Option<&'a str> {
     let prefix = base.path().trim_end_matches('/');
     let path = url.path();
-    let relative = if prefix.is_empty() {
-        path.trim_start_matches('/')
+    if prefix.is_empty() {
+        Some(path.trim_start_matches('/'))
     } else {
-        match path.strip_prefix(prefix) {
-            Some(value) => value.trim_start_matches('/'),
-            None => return false,
+        let rest = path.strip_prefix(prefix)?;
+        if !rest.starts_with('/') {
+            return None;
         }
+        Some(rest.trim_start_matches('/'))
+    }
+}
+
+fn relative_path_allowed(base: &Url, url: &Url, auth: ProxyAuth, active: Option<&str>) -> bool {
+    let Some(relative) = relative_path(base, url) else {
+        return false;
     };
     auth.path_allowed(relative)
+        || (auth == ProxyAuth::Plex && plex_transcode_kind(relative, url.query(), active).is_some())
 }
 
 async fn send_upstream(
@@ -436,6 +712,7 @@ async fn send_upstream(
     url: &Url,
     headers: &HeaderMap,
     head: bool,
+    transcode: Option<PlexTranscodeKind>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let method = if head { Method::HEAD } else { Method::GET };
     let mut request = state
@@ -445,26 +722,32 @@ async fn send_upstream(
         .header(ACCEPT_ENCODING, "identity");
     if state.auth == ProxyAuth::Plex {
         request = request
+            .header(
+                ACCEPT,
+                "application/vnd.apple.mpegurl, application/x-mpegurl, */*",
+            )
             .header("X-Plex-Client-Identifier", PLEX_CLIENT_ID)
             .header("X-Plex-Product", "Marquee")
-            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"));
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Platform", "Windows");
     }
-    if let Some(value) = headers.get(RANGE) {
-        request = request.header(RANGE, value);
-    }
-    if let Some(value) = headers.get(IF_RANGE) {
-        request = request.header(IF_RANGE, value);
+    // A transcode playlist is small text. A Range header on it would make Plex
+    // return a fragment that cannot be rewritten safely. Segments keep Range.
+    let playlist = matches!(transcode, Some(PlexTranscodeKind::Start))
+        || (matches!(transcode, Some(PlexTranscodeKind::Child))
+            && url.path().to_ascii_lowercase().ends_with(".m3u8"));
+    if !playlist {
+        if let Some(value) = headers.get(RANGE) {
+            request = request.header(RANGE, value);
+        }
+        if let Some(value) = headers.get(IF_RANGE) {
+            request = request.header(IF_RANGE, value);
+        }
     }
     request.send().await
 }
 
-async fn forward_response(
-    response: reqwest::Response,
-    head: bool,
-    permit: OwnedSemaphorePermit,
-) -> Response {
-    let status =
-        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+fn forwarded_headers(response: &reqwest::Response) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in FORWARDED_HEADERS.iter().copied() {
         if let Some(value) = response.headers().get(name) {
@@ -475,6 +758,237 @@ async fn forward_response(
             }
         }
     }
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges"),
+    );
+    headers
+}
+
+fn response_is_playlist(response: &reqwest::Response, path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".m3u8")
+        || response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("mpegurl"))
+}
+
+async fn forward_playlist(
+    response: reqwest::Response,
+    head: bool,
+    permit: OwnedSemaphorePermit,
+    state: &ProxyState,
+    active: &str,
+) -> Response {
+    let _permit = permit;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = forwarded_headers(&response);
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PLAYLIST_BYTES)
+    {
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "The Plex transcode playlist is too large.",
+        );
+    }
+    if head {
+        return build_response(status, headers, Body::empty());
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
+    };
+    if bytes.len() as u64 > MAX_PLAYLIST_BYTES {
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "The Plex transcode playlist is too large.",
+        );
+    }
+    let text = match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => text,
+        Err(_) => {
+            return plain(
+                StatusCode::BAD_GATEWAY,
+                "The Plex transcode playlist is not text.",
+            )
+        }
+    };
+    let rewritten = match rewrite_playlist(&text, &state.public_base(), &state.base, active) {
+        Ok(rewritten) => rewritten,
+        Err(()) => {
+            return plain(
+                StatusCode::BAD_GATEWAY,
+                "The Plex playlist pointed outside the transcode session.",
+            )
+        }
+    };
+    if let Ok(length) = HeaderValue::from_str(&rewritten.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, length);
+    }
+    if !headers.contains_key(CONTENT_TYPE) {
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+    }
+    build_response(status, headers, Body::from(rewritten))
+}
+
+fn rewrite_playlist(
+    body: &str,
+    proxy_base: &str,
+    server_base: &Url,
+    active: &str,
+) -> Result<String, ()> {
+    let mut output = String::with_capacity(body.len() + 128);
+    let mut wrote = false;
+    for line in body.lines() {
+        if wrote {
+            output.push('\n');
+        }
+        output.push_str(&rewrite_playlist_line(
+            line,
+            proxy_base,
+            server_base,
+            active,
+        )?);
+        wrote = true;
+    }
+    if body.ends_with('\n') && wrote {
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn rewrite_playlist_line(
+    line: &str,
+    proxy_base: &str,
+    server_base: &Url,
+    active: &str,
+) -> Result<String, ()> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(line.to_string());
+    }
+    if trimmed.starts_with('#') {
+        if !line.contains("URI=\"") {
+            return Ok(line.to_string());
+        }
+        let mut output = String::with_capacity(line.len() + 64);
+        let mut cursor = 0;
+        while let Some(relative) = line[cursor..].find("URI=\"") {
+            let start = cursor + relative + 5;
+            let Some(end_relative) = line[start..].find('"') else {
+                return Err(());
+            };
+            let end = start + end_relative;
+            output.push_str(&line[cursor..start]);
+            let rewritten =
+                rewrite_playlist_url(&line[start..end], proxy_base, server_base, active)?;
+            output.push_str(&rewritten);
+            cursor = end;
+        }
+        output.push_str(&line[cursor..]);
+        return Ok(output);
+    }
+    rewrite_playlist_url(trimmed, proxy_base, server_base, active)
+}
+
+fn rewrite_playlist_url(
+    raw: &str,
+    proxy_base: &str,
+    server_base: &Url,
+    active: &str,
+) -> Result<String, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(raw.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('/') || lower.starts_with("http://") || lower.starts_with("https://") {
+        let url = if trimmed.starts_with('/') {
+            server_base.join(trimmed).map_err(|_| ())?
+        } else {
+            Url::parse(trimmed).map_err(|_| ())?
+        };
+        if !same_origin(server_base, &url) {
+            return Err(());
+        }
+        let relative = relative_path(server_base, &url).ok_or(())?;
+        if plex_transcode_kind(relative, url.query(), Some(active))
+            != Some(PlexTranscodeKind::Child)
+        {
+            return Err(());
+        }
+        let mut output = format!("{proxy_base}/{relative}");
+        if let Some(query) = url.query() {
+            let cleaned = clean_transcode_query(query);
+            if !cleaned.is_empty() {
+                output.push('?');
+                output.push_str(&cleaned);
+            }
+        }
+        return Ok(output);
+    }
+    if trimmed.contains("://")
+        || lower.starts_with("data:")
+        || lower.starts_with("skd:")
+        || trimmed
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err(());
+    }
+    if let Some((scheme, _)) = trimmed.split_once(':') {
+        if !scheme.is_empty()
+            && scheme.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+            })
+        {
+            return Err(());
+        }
+    }
+    if trimmed.contains('#') {
+        return Err(());
+    }
+    let (path, query) = match trimmed.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (trimmed, None),
+    };
+    let mut output = path.to_string();
+    if let Some(query) = query {
+        let cleaned = clean_transcode_query(query);
+        if !cleaned.is_empty() {
+            output.push('?');
+            output.push_str(&cleaned);
+        }
+    }
+    Ok(output)
+}
+
+fn clean_transcode_query(query: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if name.eq_ignore_ascii_case("X-Plex-Token") {
+            continue;
+        }
+        serializer.append_pair(&name, &value);
+    }
+    serializer.finish()
+}
+
+async fn forward_response(
+    response: reqwest::Response,
+    head: bool,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers = forwarded_headers(&response);
     let is_image = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -491,10 +1005,6 @@ async fn forward_response(
             "The media server response is too large.",
         );
     }
-    headers.insert(
-        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
 
     if head {
         return build_response(status, headers, Body::empty());
@@ -958,6 +1468,357 @@ mod tests {
             response.bytes().await.expect("range body").as_ref(),
             b"RIFF"
         );
+    }
+
+    const PLEX_SESSION: &str = "abcdef0123456789abcdef0123456789";
+
+    async fn plex_transcode_session(base: &Url) -> ProxySession {
+        let proxy = plex_session(base).await;
+        proxy.set_transcode(Some(PLEX_SESSION.to_string()));
+        proxy
+    }
+
+    fn transcode_start_query() -> String {
+        format!(
+            "path=%2Flibrary%2Fmetadata%2F1001&mediaIndex=0&partIndex=0&protocol=hls&directPlay=0&directStream=1&fastSeek=1&copyts=1&session={PLEX_SESSION}"
+        )
+    }
+
+    #[tokio::test]
+    async fn plex_transcode_playlists_are_rewritten_through_the_proxy() {
+        let server = MockJellyfin::start(|request| {
+            let index =
+                format!("/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8");
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/start.m3u8?")
+            {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8\n"
+                    )
+                    .into_bytes(),
+                )
+            } else if request.path.starts_with(&index) {
+                let host = request.headers.get("host").expect("host");
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhttp://{host}/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts?X-Plex-Token=plex-secret-456\n"
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let proxy = plex_transcode_session(server.base_url()).await;
+        let http = client();
+
+        let start = http
+            .get(format!(
+                "{}/video/:/transcode/universal/start.m3u8?{}",
+                proxy.public_base(),
+                transcode_start_query()
+            ))
+            .send()
+            .await
+            .expect("start playlist");
+        assert_eq!(start.status(), 200);
+        let start_body = start.text().await.expect("start body");
+        assert!(start_body.contains(&format!(
+            "{}/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8",
+            proxy.public_base()
+        )));
+        let mock_origin = server.base_url().as_str().trim_end_matches('/');
+        assert!(!start_body.contains(mock_origin));
+        assert!(!start_body.contains("plex-secret-456"));
+
+        let child = http
+            .get(format!(
+                "{}/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("child playlist");
+        assert_eq!(child.status(), 200);
+        let child_body = child.text().await.expect("child body");
+        assert!(child_body.contains(&format!(
+            "{}/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts",
+            proxy.public_base()
+        )));
+        assert!(!child_body.contains("X-Plex-Token"));
+        assert!(!child_body.contains("plex-secret-456"));
+
+        let requests = server.requests();
+        assert!(requests.iter().any(|request| request
+            .path
+            .starts_with("/video/:/transcode/universal/start.m3u8?")));
+        assert!(requests.iter().any(|request| request
+            .path
+            .starts_with("/video/:/transcode/universal/session/")));
+        for request in requests {
+            assert_eq!(
+                request.headers.get("x-plex-token").map(String::as_str),
+                Some("plex-secret-456")
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-plex-client-identifier")
+                    .map(String::as_str),
+                Some(PLEX_CLIENT_ID)
+            );
+            assert!(!request.path.contains("plex-secret-456"));
+        }
+    }
+
+    #[tokio::test]
+    async fn plex_transcode_segments_forward_range_and_content_headers() {
+        let segment = format!("/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts");
+        let server = MockJellyfin::start(move |request| {
+            if request.path == segment
+                && request.headers.get("range").map(String::as_str) == Some("bytes=0-3")
+            {
+                Reply::bytes_with_headers(
+                    206,
+                    "video/mp2t",
+                    b"TS!!".to_vec(),
+                    vec![
+                        ("Content-Range".to_string(), "bytes 0-3/16".to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                )
+            } else {
+                Reply::status(416)
+            }
+        });
+        let proxy = plex_transcode_session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts",
+                proxy.public_base()
+            ))
+            .header(RANGE, "bytes=0-3")
+            .send()
+            .await
+            .expect("segment");
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("video/mp2t")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        assert_eq!(
+            response.bytes().await.expect("segment body").as_ref(),
+            b"TS!!"
+        );
+        let request = server.requests().pop().expect("segment request");
+        assert_eq!(
+            request.headers.get("range").map(String::as_str),
+            Some("bytes=0-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn plex_transcode_stop_clears_the_session_and_keeps_the_token_in_the_header() {
+        let server = MockJellyfin::start(|request| {
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/stop?")
+            {
+                Reply::status(200)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let proxy = plex_transcode_session(server.base_url()).await;
+        let http = client();
+        let stop = http
+            .get(format!(
+                "{}/video/:/transcode/universal/stop?session={PLEX_SESSION}",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("stop");
+        assert_eq!(stop.status(), 200);
+        let request = server.requests().pop().expect("stop request");
+        assert_eq!(
+            request.path,
+            format!("/video/:/transcode/universal/stop?session={PLEX_SESSION}")
+        );
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-456")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-plex-client-identifier")
+                .map(String::as_str),
+            Some(PLEX_CLIENT_ID)
+        );
+        assert!(!request.path.contains("plex-secret-456"));
+
+        let after_stop = server.requests().len();
+        let child = http
+            .get(format!(
+                "{}/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("stopped child");
+        assert_eq!(child.status(), 400);
+        assert_eq!(server.requests().len(), after_stop);
+    }
+
+    #[tokio::test]
+    async fn plex_transcode_paths_reject_other_sessions_and_unsupported_methods() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = plex_transcode_session(server.base_url()).await;
+        let http = client();
+        let other = "ffffffffffffffffffffffffffffffff";
+        let bad_paths = [
+            format!(
+                "video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1001&session={other}"
+            ),
+            format!("video/:/transcode/universal/session/{other}/base/index.m3u8"),
+            format!("video/:/transcode/universal/session/{PLEX_SESSION}/../secret.ts"),
+            "video/:/transcode/universal/start.m3u8?session=abcdef0123456789abcdef0123456789"
+                .to_string(),
+            "video/:/transcode/universal/session/abcdef0123456789abcdef0123456789/secret.exe"
+                .to_string(),
+            format!(
+                "video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts?X-Plex-Token=secret"
+            ),
+        ];
+        for path in bad_paths {
+            let response = http
+                .get(format!("{}/{}", proxy.public_base(), path))
+                .send()
+                .await
+                .expect("bad transcode path");
+            assert_eq!(response.status(), 400, "{path}");
+        }
+
+        let post = http
+            .post(format!(
+                "{}/video/:/transcode/universal/start.m3u8?{}",
+                proxy.public_base(),
+                transcode_start_query()
+            ))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(post.status(), 405);
+
+        let host = http
+            .get(format!(
+                "{}/video/:/transcode/universal/start.m3u8?{}",
+                proxy.public_base(),
+                transcode_start_query()
+            ))
+            .header(HOST, "evil.example")
+            .send()
+            .await
+            .expect("host");
+        assert_eq!(host.status(), 403);
+
+        let preflight = http
+            .request(
+                reqwest::Method::OPTIONS,
+                format!(
+                    "{}/video/:/transcode/universal/start.m3u8",
+                    proxy.public_base()
+                ),
+            )
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .expect("preflight");
+        assert_eq!(preflight.status(), 204);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_without_a_transcode_session_rejects_transcode_paths() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = plex_session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/video/:/transcode/universal/start.m3u8?{}",
+                proxy.public_base(),
+                transcode_start_query()
+            ))
+            .send()
+            .await
+            .expect("unscoped transcode");
+        assert_eq!(response.status(), 400);
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn playlist_rewrite_keeps_only_the_active_transcode_session() {
+        let base = Url::parse("http://192.168.1.20:32400/plex").expect("base");
+        let body = format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhttp://192.168.1.20:32400/plex/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8?X-Plex-Token=secret&session={PLEX_SESSION}\n#EXT-X-MAP:URI=\"/plex/video/:/transcode/universal/session/{PLEX_SESSION}/base/init.mp4\"\n00000.ts?X-Plex-Token=secret&session={PLEX_SESSION}\n"
+        );
+        let rewritten = rewrite_playlist(&body, "http://127.0.0.1:9/abc", &base, PLEX_SESSION)
+            .expect("rewrite");
+        assert!(rewritten.contains(&format!(
+            "http://127.0.0.1:9/abc/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8?session={PLEX_SESSION}"
+        )));
+        assert!(!rewritten.contains("X-Plex-Token"));
+        assert!(!rewritten.contains("secret"));
+        assert!(rewritten.contains(&format!(
+            "#EXT-X-MAP:URI=\"http://127.0.0.1:9/abc/video/:/transcode/universal/session/{PLEX_SESSION}/base/init.mp4\""
+        )));
+        assert!(rewritten.contains(&format!("\n00000.ts?session={PLEX_SESSION}\n")));
+        assert!(!rewritten.contains("secret"));
+
+        let foreign = format!(
+            "#EXTM3U\nhttps://evil.example/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts\n"
+        );
+        assert!(rewrite_playlist(&foreign, "http://127.0.0.1:9/abc", &base, PLEX_SESSION).is_err());
+
+        let other = "#EXTM3U\n/video/:/transcode/universal/session/ffffffffffffffffffffffffffffffff/base/00000.ts\n";
+        assert!(rewrite_playlist(other, "http://127.0.0.1:9/abc", &base, PLEX_SESSION).is_err());
+    }
+
+    #[test]
+    fn transcode_upstream_paths_keep_the_colon_and_query() {
+        let base = Url::parse("http://192.168.1.20:32400").expect("base");
+        let upstream = build_upstream(
+            &base,
+            "video/:/transcode/universal/start.m3u8",
+            Some(&transcode_start_query()),
+        )
+        .expect("upstream");
+        assert_eq!(upstream.path(), "/video/:/transcode/universal/start.m3u8");
+        assert_eq!(upstream.query(), Some(transcode_start_query().as_str()));
+        assert!(build_upstream(&base, "../secret", None).is_none());
     }
 
     #[test]

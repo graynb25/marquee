@@ -557,7 +557,7 @@ pub async fn media_playback_plan(
                 .await
         }
         "plex" => {
-            state
+            let plan = state
                 .plex
                 .playback_plan(
                     &row,
@@ -568,12 +568,62 @@ pub async fn media_playback_plan(
                     &default_quality,
                     state.version,
                 )
-                .await
+                .await?;
+            if plan.kind == crate::player::PlaybackKind::Hls {
+                let session_id = plan.play_session_id.as_deref().ok_or_else(|| {
+                    AppError::plex_transcode_failed(
+                        "The Plex transcode plan has no session id. Open the item in Plex instead.",
+                        plan.source_page.clone(),
+                    )
+                })?;
+                if let Err(error) = state.proxy.register_plex_transcode(&row.id, session_id) {
+                    tracing::warn!(
+                        code = error.code.as_str(),
+                        "Plex transcode proxy session was not registered"
+                    );
+                    let _ = state
+                        .plex
+                        .stop_transcode(&row, &token, session_id, state.version)
+                        .await;
+                    return Err(AppError::plex_transcode_failed(
+                        "The local Plex transcode proxy could not start. Open the item in Plex instead.",
+                        plan.source_page,
+                    ));
+                }
+            }
+            Ok(plan)
         }
         _ => Err(AppError::media_playback_rejected(
             "Only a Jellyfin or Plex library can play in this player.",
         )),
     }
+}
+
+#[tauri::command]
+pub async fn media_transcode_stop(
+    server_id: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let row = connected_server(&state, &server_id).await?;
+    if row.kind != "plex" {
+        return Err(AppError::media_playback_rejected(
+            "Only a Plex transcode can be stopped.",
+        ));
+    }
+    let session_id = session_id.trim();
+    if !crate::plex::client::safe_transcode_session(session_id) {
+        return Err(AppError::media_playback_rejected(
+            "The Plex transcode session id is not valid.",
+        ));
+    }
+    let token = read_token(&row.kind, &row.id).await?;
+    let result = state
+        .plex
+        .stop_transcode(&row, &token, session_id, state.version)
+        .await;
+    state.proxy.clear_plex_transcode(&row.id);
+    result
 }
 
 #[tauri::command]

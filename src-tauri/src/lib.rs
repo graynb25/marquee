@@ -98,6 +98,7 @@ pub fn run() {
             commands::media::media_server_list,
             commands::media::media_server_browse,
             commands::media::media_playback_plan,
+            commands::media::media_transcode_stop,
             commands::media::media_progress_set,
             commands::media::media_playback_open,
         ])
