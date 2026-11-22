@@ -111,6 +111,9 @@ pub fn run() {
             commands::stremio::stremio_addon_toggle,
             commands::stremio::stremio_addon_streams,
             commands::stremio::stremio_addon_health,
+            commands::stremio::stremio_addon_open,
+            commands::stremio::stremio_addon_plan,
+            commands::stremio::stremio_addon_progress_set,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Marquee");

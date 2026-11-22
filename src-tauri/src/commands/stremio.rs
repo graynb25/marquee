@@ -1,9 +1,13 @@
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 
-use crate::error::AppResult;
+use crate::domain::ProgressSummary;
+use crate::error::{AppError, AppResult};
+use crate::player::PlaybackPlan;
 use crate::state::AppState;
 use crate::stremio::service::{
-    StremioAddonHealth, StremioAddonInfo, StremioStreamsInput, StremioStreamsResult,
+    StremioAddonHealth, StremioAddonInfo, StremioOpenResult, StremioPlanInput,
+    StremioProgressInput, StremioStreamsInput, StremioStreamsResult,
 };
 
 /// Add a user supplied Stremio addon. The manifest URL is validated and the
@@ -51,4 +55,40 @@ pub async fn stremio_addon_health(
     state: State<'_, AppState>,
 ) -> AppResult<StremioAddonHealth> {
     state.stremio.health(addon_id).await
+}
+
+/// Open one addon handoff link in the browser. The URL is validated in Rust.
+/// The WebView never opens a link directly.
+#[tauri::command]
+pub async fn stremio_addon_open(
+    addon_id: String,
+    external_url: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<StremioOpenResult> {
+    let resolved = state.stremio.open_handoff(addon_id, external_url).await?;
+    app.opener()
+        .open_url(resolved.url.clone(), None::<&str>)
+        .map_err(|_| AppError::opener_error("Your default browser could not be opened."))?;
+    Ok(resolved)
+}
+
+/// Build a playback plan from an addon id and a stream index. The streams are
+/// reloaded in Rust and the URL is validated again.
+#[tauri::command]
+pub async fn stremio_addon_plan(
+    input: StremioPlanInput,
+    state: State<'_, AppState>,
+) -> AppResult<PlaybackPlan> {
+    state.stremio.plan(input).await
+}
+
+/// Save Stremio progress with origin player. Films complete at 90 percent and
+/// episodes at 80 percent. The history row keeps the addon id.
+#[tauri::command]
+pub async fn stremio_addon_progress_set(
+    input: StremioProgressInput,
+    state: State<'_, AppState>,
+) -> AppResult<ProgressSummary> {
+    state.stremio.progress(input).await
 }

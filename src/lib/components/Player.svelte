@@ -8,8 +8,12 @@
     mediaPlaybackOpen,
     mediaProgressSet,
     mediaTranscodeStop,
+    peekPendingStremioSelection,
     playerSource,
     progressSet,
+    stremioAddonPlan,
+    stremioAddonProgressSet,
+    takePendingStremioSelection,
     titleDetail,
     type MediaPlaybackPlanOptions,
     type PlaybackPlan,
@@ -81,6 +85,9 @@
 
   const isMediaServerPlan = $derived(
     Boolean(plan?.serverId && plan?.itemId),
+  );
+  const isStremioPlan = $derived(
+    Boolean(plan && !plan.serverId && plan.itemId && plan.sourceName),
   );
   const isPlexTitle = $derived(parsePlexItemId(id) !== null);
   const mediaServerTitle = $derived(
@@ -317,7 +324,22 @@
       startPositionSec: options.startPositionSec ?? null,
     };
     try {
-      const fetched = await playerSource(id, request);
+      const pending = peekPendingStremioSelection();
+      const stremioForThisTitle = pending !== null && pending.titleId === id;
+      if (stremioForThisTitle) {
+        takePendingStremioSelection();
+      }
+      let fetched: PlaybackPlan;
+      if (stremioForThisTitle && pending !== null) {
+        fetched = await stremioAddonPlan({
+          addonId: pending.addonId,
+          videoId: pending.videoId,
+          streamIndex: pending.streamIndex,
+          startPositionSec: options.startPositionSec ?? null,
+        });
+      } else {
+        fetched = await playerSource(id, request);
+      }
       if (cancelled || token !== planToken) {
         void stopTranscodeFor(fetched);
         return;
@@ -468,7 +490,7 @@
   }
 
   async function applyResume(fetched: PlaybackPlan): Promise<void> {
-    if (fetched.serverId) {
+    if (fetched.serverId || (fetched.itemId && !fetched.serverId && fetched.sourceName)) {
       const positionSec = fetched.resumePositionSec ?? 0;
       const expected = fetched.durationSec;
       if (
@@ -562,6 +584,29 @@
       return;
     }
 
+    if (isStremioPlan && plan.itemId && plan.sourceName) {
+      if (event === "stopped" && serverStopped) return;
+      if (event === "stopped") serverStopped = true;
+      app.recordPlayerProgress(plan.titleId, position, total);
+      lastSaved = position;
+      try {
+        await stremioAddonProgressSet({
+          titleId: plan.titleId,
+          videoId: plan.itemId,
+          addonId: plan.sourceName,
+          event,
+          positionSec: Math.round(position),
+          durationSec: Math.round(total),
+          paused: event === "progress" && !playing,
+        });
+      } catch (error) {
+        if (event === "stopped") {
+          app.announce(`Could not save addon progress. ${describeApiError(error)}`);
+        }
+      }
+      return;
+    }
+
     const local = app.demo || isBuiltinPlayableTitle(plan.titleId);
     if (local) {
       savePlaybackProgress({
@@ -590,26 +635,50 @@
   }
 
   async function reportPlaying(): Promise<void> {
-    if (!plan || !isMediaServerPlan || !plan.serverId || !plan.itemId) return;
-    const total =
-      plan.kind === "hls" && plan.durationSec > 0
-        ? plan.durationSec
-        : Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
-          ? (videoEl?.duration ?? 0)
-          : plan.durationSec;
-    try {
-      await mediaProgressSet({
-        serverId: plan.serverId,
-        itemId: plan.itemId,
-        playSessionId: plan.playSessionId,
-        event: "playing",
-        positionSec: Math.round(videoEl?.currentTime ?? 0),
-        durationSec: Math.round(total),
-        paused: false,
-        mediaSourceId: activeVariantId || null,
-      });
-    } catch {
-      // A missed start report is retried by the 10 second progress cadence.
+    if (!plan) return;
+    if (isMediaServerPlan && plan.serverId && plan.itemId) {
+      const total =
+        plan.kind === "hls" && plan.durationSec > 0
+          ? plan.durationSec
+          : Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
+            ? (videoEl?.duration ?? 0)
+            : plan.durationSec;
+      try {
+        await mediaProgressSet({
+          serverId: plan.serverId,
+          itemId: plan.itemId,
+          playSessionId: plan.playSessionId,
+          event: "playing",
+          positionSec: Math.round(videoEl?.currentTime ?? 0),
+          durationSec: Math.round(total),
+          paused: false,
+          mediaSourceId: activeVariantId || null,
+        });
+      } catch {
+        // A missed start report is retried by the 10 second progress cadence.
+      }
+      return;
+    }
+    if (isStremioPlan && plan.itemId && plan.sourceName) {
+      const total =
+        plan.kind === "hls" && plan.durationSec > 0
+          ? plan.durationSec
+          : Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
+            ? (videoEl?.duration ?? 0)
+            : plan.durationSec;
+      try {
+        await stremioAddonProgressSet({
+          titleId: plan.titleId,
+          videoId: plan.itemId,
+          addonId: plan.sourceName,
+          event: "playing",
+          positionSec: Math.round(videoEl?.currentTime ?? 0),
+          durationSec: Math.round(total),
+          paused: false,
+        });
+      } catch {
+        // A missed start report is retried by the 10 second progress cadence.
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-import { ApiCallError, type StremioStreamItem } from "./api";
+import { ApiCallError, stremioAddonOpen, type StremioStreamItem } from "./api";
 import { isTauri } from "./ipc";
 
 /**
@@ -75,10 +75,13 @@ export function isPublicHttpsUrl(raw: string): boolean {
 
 /**
  * Open a Stremio handoff link in the browser. Playable media URLs from an
- * addon are never passed to the Marquee player here. The desktop path uses
- * the same browser handoff as paid offers. The preview uses window.open.
+ * addon never open here. The desktop path calls the Rust opener command so
+ * the allowlist check stays in Rust. The preview falls back to window.open.
  */
-export async function openStremioExternalUrl(rawUrl: string): Promise<{ url: string; displayHost: string }> {
+export async function openStremioExternalUrl(
+  addonId: string,
+  rawUrl: string,
+): Promise<{ url: string; displayHost: string }> {
   const trimmed = rawUrl.trim();
   if (!isPublicHttpsUrl(trimmed)) {
     throw new ApiCallError({
@@ -87,7 +90,6 @@ export async function openStremioExternalUrl(rawUrl: string): Promise<{ url: str
       diagnosticsId: "stremio-handoff",
     });
   }
-  const displayHost = stremioHostOf(trimmed) ?? "the addon service";
   if (!isTauri()) {
     const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
     if (!opened) {
@@ -102,22 +104,9 @@ export async function openStremioExternalUrl(rawUrl: string): Promise<{ url: str
     } catch {
       // Cross origin windows may refuse the assignment. The tab is open.
     }
-    return { url: trimmed, displayHost };
+    return { url: trimmed, displayHost: stremioHostOf(trimmed) ?? "the addon service" };
   }
-  const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
-  if (!opened) {
-    throw new ApiCallError({
-      code: "OPENER_ERROR",
-      message: "The browser blocked the new tab. Allow pop-ups and try again.",
-      diagnosticsId: "desktop-handoff",
-    });
-  }
-  try {
-    opened.opener = null;
-  } catch {
-    // Cross origin windows may refuse the assignment. The tab is open.
-  }
-  return { url: trimmed, displayHost };
+  return stremioAddonOpen(addonId, trimmed);
 }
 
 function normalizeHost(host: string): string {

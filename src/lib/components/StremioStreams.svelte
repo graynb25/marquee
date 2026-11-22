@@ -2,10 +2,13 @@
   import {
     describeApiError,
     isOfflineError,
+    setPendingStremioSelection,
     stremioAddonStreams,
     type StremioStreamItem,
     type StremioStreamsResult,
   } from "../api";
+  import { watchPath } from "../player/sources";
+  import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import {
     isStremioHandoff,
@@ -78,15 +81,15 @@
   }
 
   async function openStream(item: StremioStreamItem): Promise<void> {
-    const raw = item.playable ? item.url : item.externalUrl;
+    const raw = item.externalUrl;
     if (!raw) return;
     openingId = `${item.addonId}:${item.name}`;
     try {
-      const opened = await openStremioExternalUrl(raw);
+      const opened = await openStremioExternalUrl(item.addonId, raw);
       app.showNotice({
         tone: "info",
-        title: item.playable ? "Addon stream opened" : "Addon link opened",
-        body: `Your browser is opening ${opened.displayHost}. Marquee does not play addon streams.`,
+        title: "Addon link opened",
+        body: `Your browser is opening ${opened.displayHost}.`,
       });
     } catch (caught) {
       app.showNotice({
@@ -97,6 +100,26 @@
     } finally {
       openingId = null;
     }
+  }
+
+  function playableIndex(item: StremioStreamItem, index: number): number {
+    let count = 0;
+    for (let at = 0; at < index; at += 1) {
+      if (streams[at]?.playable) count += 1;
+    }
+    return item.playable ? count : 0;
+  }
+
+  function playStream(item: StremioStreamItem, index: number): void {
+    if (!result || !item.playable) return;
+    const streamIndex = playableIndex(item, index);
+    setPendingStremioSelection({
+      addonId: item.addonId,
+      videoId: result.videoId,
+      streamIndex,
+      titleId,
+    });
+    router.navigate(watchPath(titleId));
   }
 </script>
 
@@ -151,29 +174,43 @@
                   Web link
                 </span>
               {/if}
-              {#if !item.playable}
+              {#if item.playable}
+                <span class="tag handoff-note">Plays in Marquee</span>
+              {:else}
                 <span class="tag handoff-note">Opens in browser</span>
               {/if}
             </span>
           </div>
-          <button
-            class="button-line stremio-open"
-            type="button"
-            onclick={() => void openStream(item)}
-            disabled={openingId !== null}
-            aria-label={`${item.playable ? "Open addon file" : "Open addon web link"} ${stremioQualityLabel(item)} from ${item.addonName} in your browser`}
-            title={item.playable
-              ? "Open the addon file in your browser. It never plays inside Marquee."
-              : "Open the addon web link in your browser. It never plays inside Marquee."}
-          >
-            <Icon name="external" size={14} />
-            <span>{item.playable ? "Open file" : "Open link"}</span>
-          </button>
+          {#if item.playable}
+            <button
+              class="button-line stremio-open"
+              type="button"
+              onclick={() => playStream(item, index)}
+              disabled={openingId !== null}
+              aria-label={`Play ${stremioQualityLabel(item)} from ${item.addonName} in Marquee`}
+              title="Play this addon file in Marquee."
+            >
+              <Icon name="play" size={14} />
+              <span>Play</span>
+            </button>
+          {:else}
+            <button
+              class="button-line stremio-open"
+              type="button"
+              onclick={() => void openStream(item)}
+              disabled={openingId !== null}
+              aria-label={`Open addon web link ${stremioQualityLabel(item)} from ${item.addonName} in your browser`}
+              title="Open the addon web link in your browser. It never plays inside Marquee."
+            >
+              <Icon name="external" size={14} />
+              <span>Open link</span>
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
     <p class="stremio-foot">
-      Addon files and links open in your browser. They never play inside Marquee.
+      Addon files play in Marquee. Web links open in your browser.
     </p>
   {/if}
 </div>

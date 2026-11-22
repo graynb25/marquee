@@ -1,6 +1,9 @@
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::db::now_secs;
+use crate::domain::{
+    completion_threshold, episode_boundary_id, is_complete, percent, ProgressSummary,
+};
 use crate::error::{AppError, AppResult};
 
 pub const MAX_LOG_ROWS: i64 = 500;
@@ -112,6 +115,283 @@ pub fn remove_addon(conn: &Connection, id: &str) -> AppResult<()> {
         return Err(AppError::not_found("That Stremio addon is not installed."));
     }
     Ok(())
+}
+
+/// Find the local title that owns one IMDb id. Stream video ids carry the IMDb
+/// id, so the plan and the progress write resolve through this lookup.
+pub fn title_id_for_imdb(conn: &Connection, imdb: &str) -> AppResult<Option<i64>> {
+    conn.query_row(
+        "SELECT title_id FROM external_ids
+          WHERE source = 'imdb' AND external_id = ?1 LIMIT 1",
+        [imdb],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Build the boundary id for one internal title. A TMDB primary id becomes
+/// `tmdb:movie:123` or `tmdb:tv:123`. Titles without one fall back to
+/// `title:<row>`.
+pub fn boundary_id_for_title(conn: &Connection, title_id: i64) -> AppResult<String> {
+    let tmdb: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, external_id FROM external_ids
+              WHERE title_id = ?1 AND source = 'tmdb' AND is_primary = 1 LIMIT 1",
+            [title_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((kind, id)) = tmdb {
+        if let Ok(numeric) = id.parse::<i64>() {
+            if numeric > 0 {
+                return Ok(crate::domain::title_boundary_id(&kind, numeric));
+            }
+        }
+    }
+    Ok(format!("title:{title_id}"))
+}
+
+/// Title, year, runtime and kind for one plan. Runtime is minutes in the
+/// catalogue and becomes seconds in the plan.
+pub fn title_meta(conn: &Connection, title_id: i64) -> AppResult<(String, i64, i64, String)> {
+    conn.query_row(
+        "SELECT title, year, runtime_min, kind FROM titles WHERE id = ?1",
+        [title_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AppError::not_found("That title is not in the local catalogue yet."))
+}
+
+/// Find one episode row for a series video id. Returns the row id and the
+/// stored runtime in seconds when present.
+pub fn episode_row_for(
+    conn: &Connection,
+    title_id: i64,
+    season: i64,
+    episode: i64,
+) -> AppResult<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT id, runtime_min FROM episodes
+          WHERE title_id = ?1 AND season_number = ?2 AND episode_number = ?3 LIMIT 1",
+        rusqlite::params![title_id, season, episode],
+        |row| {
+            let id: i64 = row.get(0)?;
+            let runtime: Option<i64> = row.get(1)?;
+            Ok((id, runtime.unwrap_or(0) * 60))
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Keep one provider row per addon. The slug is the addon id so offers can
+/// join through the normal provider table. The kind is public and the priority
+/// sits after the curated services.
+pub fn upsert_addon_provider(
+    conn: &Connection,
+    addon_id: &str,
+    addon_name: &str,
+    now: i64,
+) -> AppResult<i64> {
+    let name = addon_name.trim();
+    let name = if name.is_empty() { addon_id } else { name };
+    conn.execute(
+        "INSERT INTO providers
+            (slug, name, tmdb_provider_id, kind, logo_path, homepage,
+             deep_link_template, deep_link_kind, display_priority, updated_at)
+          VALUES (?1, ?2, NULL, 'public', NULL, NULL, NULL, NULL, 200, ?3)
+          ON CONFLICT(slug) DO UPDATE SET
+            name = excluded.name,
+            updated_at = excluded.updated_at",
+        rusqlite::params![addon_id, name, now],
+    )?;
+    conn.query_row(
+        "SELECT id FROM providers WHERE slug = ?1",
+        [addon_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Keep one offer row per title, episode, region and addon. The fingerprint
+/// carries the addon id so two addons never share a row.
+pub fn upsert_addon_offer(
+    conn: &Connection,
+    title_id: i64,
+    episode_id: i64,
+    region: &str,
+    provider_id: i64,
+    addon_id: &str,
+    now: i64,
+) -> AppResult<()> {
+    let region = region.trim().to_ascii_uppercase();
+    let region = if region.len() == 2 {
+        region
+    } else {
+        "US".to_string()
+    };
+    let fingerprint = format!("stremio:{title_id}:{episode_id}:{region}:{provider_id}:addon");
+    conn.execute(
+        "INSERT INTO offers
+            (title_id, episode_id, region, provider_id, monetization, quality,
+             price_cents, currency, deep_link, source, confidence, observed_at,
+             expires_at, fingerprint)
+          VALUES (?1, ?2, ?3, ?4, 'addon', NULL, -1, NULL, NULL, 'extension',
+                  1.0, ?5, NULL, ?6)
+          ON CONFLICT(fingerprint) DO UPDATE SET
+            episode_id = excluded.episode_id,
+            region = excluded.region,
+            provider_id = excluded.provider_id,
+            observed_at = excluded.observed_at",
+        rusqlite::params![
+            title_id,
+            if episode_id > 0 {
+                Some(episode_id)
+            } else {
+                None::<i64>
+            },
+            region,
+            provider_id,
+            now,
+            fingerprint
+        ],
+    )?;
+    let _ = addon_id;
+    Ok(())
+}
+
+/// Save Stremio playback with origin player. The history row keeps the addon
+/// id as source id. Films complete at 90 percent and episodes at 80 percent.
+/// The newest write wins because the row is replaced on conflict.
+pub fn stremio_progress_set(
+    conn: &mut Connection,
+    title_id: i64,
+    episode_id: i64,
+    position_sec: i64,
+    duration_sec: i64,
+    completed_override: Option<bool>,
+    addon_id: &str,
+) -> AppResult<ProgressSummary> {
+    if position_sec < 0 || duration_sec < 0 {
+        return Err(AppError::validation("Progress values cannot be negative."));
+    }
+    let kind: String =
+        conn.query_row("SELECT kind FROM titles WHERE id = ?1", [title_id], |row| {
+            row.get(0)
+        })?;
+    if episode_id > 0 {
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT title_id FROM episodes WHERE id = ?1",
+                [episode_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner != Some(title_id) {
+            return Err(AppError::validation(
+                "That episode does not belong to this title.",
+            ));
+        }
+    }
+    let duration_sec = duration_sec.clamp(0, 100 * 60 * 60);
+    let position_sec = if duration_sec > 0 {
+        position_sec.clamp(0, duration_sec)
+    } else {
+        position_sec.clamp(0, 100 * 60 * 60)
+    };
+    let threshold = completion_threshold(&kind, (episode_id > 0).then_some(episode_id));
+    let completed =
+        completed_override.unwrap_or_else(|| is_complete(position_sec, duration_sec, threshold));
+    let previous: Option<i64> = conn
+        .query_row(
+            "SELECT completed FROM playback_state WHERE title_id = ?1 AND episode_id = ?2",
+            rusqlite::params![title_id, episode_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let now = now_secs();
+    let transaction = conn.transaction()?;
+    transaction.execute(
+        "INSERT INTO playback_state
+            (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+          VALUES (?1, ?2, ?3, ?4, ?5, 'player', ?6)
+          ON CONFLICT(title_id, episode_id) DO UPDATE SET
+            position_sec = excluded.position_sec,
+            duration_sec = excluded.duration_sec,
+            completed = excluded.completed,
+            origin = excluded.origin,
+            updated_at = excluded.updated_at",
+        rusqlite::params![
+            title_id,
+            episode_id,
+            position_sec,
+            duration_sec,
+            i64::from(completed),
+            now
+        ],
+    )?;
+    if completed && previous != Some(1) {
+        transaction.execute(
+            "INSERT INTO history
+                (title_id, episode_id, watched_at, position_sec, duration_sec,
+                 completed, origin, source_id, deleted_at)
+              VALUES (?1, ?2, ?3, ?4, ?5, 1, 'player', ?6, NULL)",
+            rusqlite::params![
+                title_id,
+                episode_id,
+                now,
+                position_sec,
+                duration_sec,
+                addon_id
+            ],
+        )?;
+    } else if !completed && previous == Some(1) {
+        transaction.execute(
+            "UPDATE history SET deleted_at = ?3
+              WHERE id = (
+                SELECT id FROM history
+                WHERE title_id = ?1 AND episode_id = ?2 AND deleted_at IS NULL
+                ORDER BY watched_at DESC LIMIT 1
+              )",
+            rusqlite::params![title_id, episode_id, now],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE library SET last_activity_at = ?2 WHERE title_id = ?1",
+        rusqlite::params![title_id, now],
+    )?;
+    transaction.commit()?;
+    conn.query_row(
+        "SELECT ps.episode_id, e.season_number, e.episode_number, ps.position_sec,
+                ps.duration_sec, ps.updated_at
+          FROM playback_state ps LEFT JOIN episodes e ON e.id = ps.episode_id
+          WHERE ps.title_id = ?1 AND ps.episode_id = ?2",
+        rusqlite::params![title_id, episode_id],
+        |row| {
+            let stored: i64 = row.get(0)?;
+            let position: i64 = row.get(3)?;
+            let duration: i64 = row.get(4)?;
+            Ok(ProgressSummary {
+                episode_id: (stored > 0).then(|| episode_boundary_id(stored)),
+                season: row.get(1)?,
+                episode: row.get(2)?,
+                position_sec: position,
+                duration_sec: duration,
+                percent: percent(position, duration),
+                updated_at: row.get(5)?,
+            })
+        },
+    )
+    .map_err(Into::into)
 }
 
 /// The IMDb id stored for a local title, used to build the Stremio video id.
@@ -261,5 +541,159 @@ mod tests {
             })
             .expect("count logs");
         assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn stremio_progress_writes_player_origin_and_newest_wins() {
+        let db = Db::open_in_memory().expect("db opens");
+        let title_id = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles
+                        (kind, title, sort_title, year, runtime_min, status,
+                         metadata_json, fetched_at, updated_at)
+                      VALUES ('movie', 'Fight Club', 'fight club', 1999, 139,
+                              'Released', '{}', 100, 100)",
+                    [],
+                )?;
+                let id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                        (title_id, source, external_id, kind, is_primary,
+                         confidence, season_offset, episode_offset, updated_at)
+                      VALUES (?1, 'imdb', 'tt0137523', 'movie', 1, 1.0, 0, 0, 100)",
+                    [id],
+                )?;
+                Ok(id)
+            })
+            .expect("seed film");
+        db.with_conn(|conn| {
+            let first =
+                stremio_progress_set(conn, title_id, 0, 90, 100, None, "com.example.addon")?;
+            assert_eq!(first.percent, 90);
+            let origin: String = conn.query_row(
+                "SELECT origin FROM playback_state WHERE title_id = ?1 AND episode_id = 0",
+                [title_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, "player");
+            let history: (String, String) = conn.query_row(
+                "SELECT origin, source_id FROM history
+                  WHERE title_id = ?1 AND deleted_at IS NULL ORDER BY watched_at DESC LIMIT 1",
+                [title_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(history.0, "player");
+            assert_eq!(history.1, "com.example.addon");
+            let second =
+                stremio_progress_set(conn, title_id, 0, 10, 100, None, "com.example.addon")?;
+            assert_eq!(second.percent, 10);
+            assert_eq!(second.position_sec, 10);
+            let history_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM history WHERE title_id = ?1 AND deleted_at IS NULL",
+                [title_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(history_count, 0);
+            Ok(())
+        })
+        .expect("progress merges newest wins");
+    }
+
+    #[test]
+    fn stremio_episode_progress_uses_eighty_percent_rule() {
+        let db = Db::open_in_memory().expect("db opens");
+        let (title_id, episode_id) = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles
+                        (kind, title, sort_title, year, runtime_min, status,
+                         metadata_json, fetched_at, updated_at)
+                      VALUES ('series', 'Test Show', 'test show', 2024, 45,
+                              'Returning series', '{}', 100, 100)",
+                    [],
+                )?;
+                let title_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                        (title_id, source, external_id, kind, is_primary,
+                         confidence, season_offset, episode_offset, updated_at)
+                      VALUES (?1, 'imdb', 'tt0944947', 'series', 1, 1.0, 0, 0, 100)",
+                    [title_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO episodes
+                        (title_id, season_number, episode_number, name, updated_at)
+                      VALUES (?1, 1, 1, 'One', 100)",
+                    [title_id],
+                )?;
+                let episode_id = conn.last_insert_rowid();
+                Ok((title_id, episode_id))
+            })
+            .expect("seed series");
+        db.with_conn(|conn| {
+            let progress = stremio_progress_set(
+                conn,
+                title_id,
+                episode_id,
+                80,
+                100,
+                None,
+                "com.example.series",
+            )?;
+            assert_eq!(progress.percent, 80);
+            let completed: i64 = conn.query_row(
+                "SELECT completed FROM playback_state WHERE title_id = ?1 AND episode_id = ?2",
+                rusqlite::params![title_id, episode_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(completed, 1);
+            let not_done = stremio_progress_set(
+                conn,
+                title_id,
+                episode_id,
+                79,
+                100,
+                None,
+                "com.example.series",
+            )?;
+            assert_eq!(not_done.percent, 79);
+            Ok(())
+        })
+        .expect("episode threshold");
+    }
+
+    #[test]
+    fn stremio_offers_keep_unique_fingerprints_per_addon() {
+        let db = Db::open_in_memory().expect("db opens");
+        let title_id = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles
+                        (kind, title, sort_title, year, runtime_min, status,
+                         metadata_json, fetched_at, updated_at)
+                      VALUES ('movie', 'Fight Club', 'fight club', 1999, 139,
+                              'Released', '{}', 100, 100)",
+                    [],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .expect("seed title");
+        db.with_conn(|conn| {
+            let first = upsert_addon_provider(conn, "com.example.one", "One", 100)?;
+            let second = upsert_addon_provider(conn, "com.example.two", "Two", 100)?;
+            assert_ne!(first, second);
+            upsert_addon_offer(conn, title_id, 0, "US", first, "com.example.one", 100)?;
+            upsert_addon_offer(conn, title_id, 0, "US", second, "com.example.two", 100)?;
+            upsert_addon_offer(conn, title_id, 0, "US", first, "com.example.one", 200)?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM offers WHERE source = 'extension' AND monetization = 'addon'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 2);
+            Ok(())
+        })
+        .expect("offers stay unique");
     }
 }

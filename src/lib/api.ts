@@ -1901,6 +1901,173 @@ export async function stremioAddonHealth(addonId: string): Promise<StremioAddonH
   return call<StremioAddonHealth>("stremio_addon_health", { addonId });
 }
 
+export interface StremioAddonPlanInput {
+  addonId: string;
+  videoId: string;
+  streamIndex?: number | null;
+  startPositionSec?: number | null;
+}
+
+export interface StremioAddonProgressInput {
+  titleId: string;
+  videoId: string;
+  addonId: string;
+  event: "playing" | "progress" | "stopped";
+  positionSec: number;
+  durationSec: number;
+  paused?: boolean;
+}
+
+export interface StremioPendingSelection {
+  addonId: string;
+  videoId: string;
+  streamIndex: number;
+  titleId: string;
+}
+
+let pendingStremioSelection: StremioPendingSelection | null = null;
+
+export function setPendingStremioSelection(selection: StremioPendingSelection): void {
+  pendingStremioSelection = selection;
+}
+
+export function takePendingStremioSelection(): StremioPendingSelection | null {
+  const next = pendingStremioSelection;
+  pendingStremioSelection = null;
+  return next;
+}
+
+export function peekPendingStremioSelection(): StremioPendingSelection | null {
+  return pendingStremioSelection;
+}
+
+export async function stremioAddonOpen(
+  addonId: string,
+  externalUrl: string,
+): Promise<PlayerSourceOpenResult> {
+  const trimmed = externalUrl.trim();
+  if (!isTauri()) {
+    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
+    if (!opened) {
+      throw new ApiCallError({
+        code: "OPENER_ERROR",
+        message: "The browser blocked the new tab. Allow pop-ups and try again.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    try {
+      opened.opener = null;
+    } catch {
+      // Cross origin windows may refuse the assignment. The tab is open.
+    }
+    let displayHost = "the addon service";
+    try {
+      displayHost = new URL(trimmed).hostname;
+    } catch {
+      // Keep the fallback host when the URL cannot parse here. Rust validates.
+    }
+    return { url: trimmed, displayHost };
+  }
+  return call<PlayerSourceOpenResult>("stremio_addon_open", {
+    addonId,
+    externalUrl: trimmed,
+  });
+}
+
+export async function stremioAddonPlan(input: StremioAddonPlanInput): Promise<PlaybackPlan> {
+  if (!isTauri()) {
+    const preview = previewStremioStreams();
+    const playable = preview.streams.filter((item) => item.playable);
+    const index = input.streamIndex ?? 0;
+    const picked = playable[index] ?? playable[0];
+    if (!picked || !picked.url) {
+      throw new ApiCallError({
+        code: "PLAYBACK_REJECTED",
+        message: "The preview addon has no playable file for this title.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    const sample = builtinPlaybackPlan("builtin:sintel-trailer");
+    if (!sample) {
+      throw new ApiCallError({
+        code: "PLAYBACK_REJECTED",
+        message: "The preview playback sample is unavailable.",
+        diagnosticsId: "browser-preview",
+      });
+    }
+    const kind = picked.kind ?? "mp4";
+    const variantId = `stremio-${index}`;
+    return {
+      ...sample,
+      titleId: "tmdb:movie:550",
+      title: "Preview Stremio title",
+      year: 1999,
+      url: picked.url,
+      kind,
+      variants: [
+        {
+          id: variantId,
+          label: picked.name || kind.toUpperCase(),
+          url: picked.url,
+          kind,
+        },
+      ],
+      defaultVariantId: variantId,
+      durationSec: sample.durationSec,
+      subtitles: [],
+      licenseLabel: `${picked.addonName} Preview stream`,
+      licenseUrl: "",
+      sourcePage: "https://addons.example.com/",
+      sourceName: picked.addonId,
+      playSessionId: undefined,
+      itemId: preview.videoId,
+      serverId: undefined,
+      resumePositionSec: undefined,
+      preview: true,
+    };
+  }
+  return call<PlaybackPlan>("stremio_addon_plan", {
+    input: {
+      addonId: input.addonId,
+      videoId: input.videoId,
+      streamIndex: input.streamIndex ?? null,
+      startPositionSec: input.startPositionSec ?? null,
+    },
+  });
+}
+
+export async function stremioAddonProgressSet(
+  input: StremioAddonProgressInput,
+): Promise<ProgressSummary> {
+  if (!isTauri()) {
+    const durationSec = Math.max(0, input.durationSec);
+    const positionSec =
+      durationSec > 0
+        ? Math.min(Math.max(0, input.positionSec), durationSec)
+        : Math.max(0, input.positionSec);
+    return {
+      episodeId: null,
+      season: null,
+      episode: null,
+      positionSec,
+      durationSec,
+      percent: durationSec > 0 ? Math.round((positionSec / durationSec) * 100) : 0,
+      updatedAt: Math.floor(Date.now() / 1000),
+    };
+  }
+  return call<ProgressSummary>("stremio_addon_progress_set", {
+    input: {
+      titleId: input.titleId,
+      videoId: input.videoId,
+      addonId: input.addonId,
+      event: input.event,
+      positionSec: input.positionSec,
+      durationSec: input.durationSec,
+      paused: input.paused ?? false,
+    },
+  });
+}
+
 export function describeApiError(error: unknown): string {
   if (error instanceof ApiCallError) {
     const retry =

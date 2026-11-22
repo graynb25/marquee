@@ -90,6 +90,36 @@ pub fn stream_url_for(base: &str, stremio_type: &str, video_id: &str) -> String 
     format!("{base}/stream/{stremio_type}/{video_id}.json")
 }
 
+/// Split a video id from a prior streams call. Films are a bare IMDb id.
+/// Episodes are `tt...:season:episode`. The WebView never builds this value.
+pub fn parse_video_id(video_id: &str) -> AppResult<(String, Option<i64>, Option<i64>)> {
+    let trimmed = video_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(AppError::validation("That Stremio video id is not valid."));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [imdb] => {
+            check_imdb_id(imdb)?;
+            Ok((imdb.to_string(), None, None))
+        }
+        [imdb, season, episode] => {
+            check_imdb_id(imdb)?;
+            let season = season
+                .parse::<i64>()
+                .map_err(|_| AppError::validation("That Stremio video id is not valid."))?;
+            let episode = episode
+                .parse::<i64>()
+                .map_err(|_| AppError::validation("That Stremio video id is not valid."))?;
+            if !(0..=99).contains(&season) || !(1..=999).contains(&episode) {
+                return Err(AppError::validation("That Stremio video id is not valid."));
+            }
+            Ok((imdb.to_string(), Some(season), Some(episode)))
+        }
+        _ => Err(AppError::validation("That Stremio video id is not valid.")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StremioStreamKind {
@@ -504,5 +534,40 @@ mod tests {
             stream_url_for("https://addons.example.com/", "series", "tt0944947:1:1"),
             "https://addons.example.com/stream/series/tt0944947:1:1.json"
         );
+    }
+
+    #[test]
+    fn handoff_urls_reject_private_userinfo_and_ports() {
+        assert!(validate_handoff_url("https://watch.example.com/item").is_ok());
+        assert!(validate_handoff_url("http://watch.example.com/item").is_err());
+        assert!(validate_handoff_url("https://192.168.1.20/item").is_err());
+        assert!(validate_handoff_url("https://10.0.0.4/item").is_err());
+        assert!(validate_handoff_url("https://user:x@watch.example.com/item").is_err());
+        assert!(validate_handoff_url("https://watch.example.com:8443/item").is_err());
+        assert!(validate_handoff_url("https://localhost/item").is_err());
+    }
+
+    #[test]
+    fn plan_kind_rejects_non_media_files() {
+        assert!(validate_playable_url("https://cdn.example.com/clip.webm").is_ok());
+        assert!(validate_playable_url("https://cdn.example.com/clip.mkv").is_err());
+        assert!(validate_playable_url("https://cdn.example.com/clip.avi").is_err());
+        assert!(validate_playable_url("https://cdn.example.com/clip").is_err());
+    }
+
+    #[test]
+    fn video_id_parsing_round_trips() {
+        assert_eq!(
+            parse_video_id("tt0137523").expect("film"),
+            ("tt0137523".to_string(), None, None)
+        );
+        assert_eq!(
+            parse_video_id("tt0944947:1:2").expect("episode"),
+            ("tt0944947".to_string(), Some(1), Some(2))
+        );
+        assert!(parse_video_id("").is_err());
+        assert!(parse_video_id("0137523").is_err());
+        assert!(parse_video_id("tt0944947:1").is_err());
+        assert!(parse_video_id("tt0944947:100:1").is_err());
     }
 }
