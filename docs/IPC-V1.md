@@ -1178,6 +1178,14 @@ usable entry as a disabled community pstream package through the same path
 as a pack import. Paid and DRM hosts are rejected. A registry with no
 Marquee source list returns `FORK_NO_SOURCE_LIST`. The panel shows a third
 party explicit warning and needs explicit consent before import.
+A providers-api style repo is a deployable Cloudflare Worker, not a source
+list. It has no src/all.ts. Its package.json on master depends on the npm
+bundle @movie-web/providers. The importer falls back to that npm bundle
+through registry.npmjs.org plus unpkg plus jsdelivr and parses bundled
+sources and embeds with the same text markers and validation. An npm package
+URL uses the same bundle path including lib/index.js. Preview guidance names
+the wrapped npm bundle and explains how to deploy the Worker or paste a
+deployed /scrape base URL. Preview never calls a deployed endpoint.
 
 ### 6.6 Player quality selection
 

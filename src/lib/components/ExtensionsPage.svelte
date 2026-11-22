@@ -1254,7 +1254,7 @@
           {/if}
           {#if desktop}
             <p class="panel-note desktop-note">
-              Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. Paid and DRM hosts are rejected.
+              Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. A providers API repo falls back to its npm bundle including lib/index.js. Paid and DRM hosts are rejected.
             </p>
           {/if}
         </form>

@@ -5,6 +5,12 @@
 // pack path. No registry JS runs. No embed proxy. No paid pages scrape.
 // Entries install as community packages and stay disabled until the user
 // enables them.
+// A providers-api style repo is a deployable Cloudflare Worker, not a
+// source list. It has no src/all.ts. Its package.json depends on the npm
+// bundle @movie-web/providers. The importer falls back to that npm bundle
+// through registry.npmjs.org plus unpkg plus jsdelivr and parses the same
+// text markers. Preview guidance names the npm bundle and explains the
+// deployed /scrape base URL. Preview never calls a deployed endpoint.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -17,6 +23,8 @@ use crate::error::{AppError, AppResult};
 use crate::ext::aether::{ValidEntry, MAX_PACK_BYTES, MAX_REDIRECTS};
 
 const MAX_FORK_ENTRIES: usize = 64;
+
+const MOVIE_WEB_PROVIDERS_NPM: &str = "@movie-web/providers";
 
 const FETCH_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
@@ -452,6 +460,7 @@ pub(crate) struct ResolvedRegistry {
     file_url: String,
     text: String,
     version: String,
+    guidance: Vec<String>,
 }
 
 pub(crate) async fn resolve_registry(
@@ -511,13 +520,115 @@ async fn resolve_github(
                         file_url: raw,
                         text,
                         version,
+                        guidance: Vec::new(),
                     });
                 }
                 _ => continue,
             }
         }
     }
+    if let Some(fallback) =
+        resolve_providers_api_fallback(owner, repo, &branches, subdir, label, app_version).await?
+    {
+        return Ok(fallback);
+    }
     Err(AppError::fork_no_source_list())
+}
+
+fn clean_dependency_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let tokens = trimmed.split(|c: char| {
+        c == ' ' || c == ',' || c == '|' || c == '&' || c == '\t' || c == '\n' || c == '\r'
+    });
+    for token in tokens {
+        let candidate = token
+            .trim()
+            .trim_start_matches(['^', '~', 'v', 'V', '>', '<', '=', ' ']);
+        let candidate = candidate.trim();
+        if candidate.is_empty() || candidate.len() > 32 {
+            continue;
+        }
+        if crate::ext::aether::is_semver(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn providers_dependency_version(package_text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(package_text).ok()?;
+    let keys = [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ];
+    for key in keys {
+        let version = value
+            .get(key)
+            .and_then(|deps| deps.get(MOVIE_WEB_PROVIDERS_NPM))
+            .and_then(|v| v.as_str());
+        if let Some(raw) = version {
+            if let Some(cleaned) = clean_dependency_version(raw) {
+                return Some(cleaned);
+            }
+            return Some("latest".to_string());
+        }
+    }
+    None
+}
+
+fn providers_api_guidance(npm_name: &str, npm_version: &str) -> Vec<String> {
+    vec![
+        format!(
+            "That repo is a deployable API, not a source list. It wraps npm {npm_name}@{npm_version}. The entries below come from that npm bundle."
+        ),
+        "To use the API, deploy the Worker with PROXY_URL, a CORS allowlist and Turnstile keys, then paste the deployed /scrape base URL where asked. Preview never calls a deployed endpoint.".to_string(),
+    ]
+}
+
+async fn resolve_providers_api_fallback(
+    owner: &str,
+    repo: &str,
+    branches: &[String],
+    subdir: &str,
+    label: &str,
+    app_version: &str,
+) -> AppResult<Option<ResolvedRegistry>> {
+    let mut package_paths = vec![join_dir(subdir, "package.json")];
+    if !subdir.is_empty() {
+        package_paths.push("package.json".to_string());
+    }
+    for branch in branches {
+        for path in &package_paths {
+            let raw = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}");
+            let Ok(url) = Url::parse(&raw) else {
+                continue;
+            };
+            let Some(text) = try_fetch_text(&url, app_version, "application/json").await? else {
+                continue;
+            };
+            let Some(wanted) = providers_dependency_version(&text) else {
+                continue;
+            };
+            match fetch_npm_bundle(MOVIE_WEB_PROVIDERS_NPM, &wanted, label, app_version).await {
+                Ok(mut resolved) => {
+                    let guidance =
+                        providers_api_guidance(MOVIE_WEB_PROVIDERS_NPM, &resolved.version);
+                    resolved.guidance = guidance;
+                    return Ok(Some(resolved));
+                }
+                Err(error) if error.code == crate::error::ErrorCode::ForkNoSourceList => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn github_package_version(
@@ -553,6 +664,17 @@ async fn resolve_npm(
     app_version: &str,
 ) -> AppResult<ResolvedRegistry> {
     let wanted = version.unwrap_or_else(|| "latest".to_string());
+    fetch_npm_bundle(name, &wanted, label, app_version).await
+}
+
+async fn fetch_npm_bundle(
+    name: &str,
+    wanted: &str,
+    label: &str,
+    app_version: &str,
+) -> AppResult<ResolvedRegistry> {
+    let wanted = wanted.trim();
+    let wanted = if wanted.is_empty() { "latest" } else { wanted };
     let meta_raw = format!("https://registry.npmjs.org/{name}/{wanted}");
     let meta_url = Url::parse(&meta_raw)
         .map_err(|_| AppError::validation("That npm package URL is not valid."))?;
@@ -574,8 +696,10 @@ async fn resolve_npm(
     let candidates = [
         format!("https://unpkg.com/{name}@{resolved}/src/all.ts"),
         format!("https://unpkg.com/{name}@{resolved}/all.ts"),
+        format!("https://unpkg.com/{name}@{resolved}/lib/index.js"),
         format!("https://cdn.jsdelivr.net/npm/{name}@{resolved}/src/all.ts"),
         format!("https://cdn.jsdelivr.net/npm/{name}@{resolved}/all.ts"),
+        format!("https://cdn.jsdelivr.net/npm/{name}@{resolved}/lib/index.js"),
     ];
     for raw in &candidates {
         let Ok(url) = Url::parse(raw) else {
@@ -588,6 +712,7 @@ async fn resolve_npm(
                     file_url: raw.clone(),
                     text,
                     version: resolved,
+                    guidance: Vec::new(),
                 });
             }
             _ => continue,
@@ -1533,13 +1658,15 @@ fn build_preview(resolved: &ResolvedRegistry) -> AppResult<(ForkRegistryPreview,
     }
     warnings.sort();
     warnings.dedup();
+    let mut final_warnings = resolved.guidance.clone();
+    final_warnings.extend(warnings);
     let preview = ForkRegistryPreview {
         registry: resolved.label.clone(),
         source_url: resolved.file_url.clone(),
         version: resolved.version.clone(),
         sources: previews,
         dropped,
-        warnings,
+        warnings: final_warnings,
     };
     Ok((preview, valid_entries))
 }
@@ -1735,6 +1862,7 @@ mod tests {
             file_url: "https://raw.githubusercontent.com/example/fork/main/src/all.ts".to_string(),
             text,
             version: "1.0.0".to_string(),
+            guidance: Vec::new(),
         };
         let (preview, valid) = build_preview(&resolved).expect("preview");
         assert_eq!(valid.len(), 1);
@@ -1774,6 +1902,7 @@ mod tests {
             file_url: "https://raw.githubusercontent.com/example/fork/main/src/all.ts".to_string(),
             text,
             version: "1.0.0".to_string(),
+            guidance: Vec::new(),
         };
         let (preview, valid) = build_preview(&resolved).expect("preview");
         assert_eq!(valid.len(), 2);
@@ -1789,5 +1918,85 @@ mod tests {
         assert_eq!(entries.len(), 0);
         assert_eq!(dropped, 1);
         assert!(warnings.iter().any(|w| w.contains("disabled upstream")));
+    }
+
+    #[test]
+    fn package_json_dep_hop_reads_movie_web_version() {
+        let api_package = r#"{
+            "name": "example-providers-api",
+            "version": "1.0.0",
+            "dependencies": { "@movie-web/providers": "^2.2.0" }
+        }"#;
+        assert_eq!(
+            providers_dependency_version(api_package).as_deref(),
+            Some("2.2.0")
+        );
+        let tilde_package = r#"{
+            "dependencies": { "@movie-web/providers": "~2.4.13" }
+        }"#;
+        assert_eq!(
+            providers_dependency_version(tilde_package).as_deref(),
+            Some("2.4.13")
+        );
+        let no_dep = r#"{"name": "example", "dependencies": {"other": "^1.0.0"}}"#;
+        assert!(providers_dependency_version(no_dep).is_none());
+        assert_eq!(clean_dependency_version("^2.2.0").as_deref(), Some("2.2.0"));
+        assert_eq!(
+            clean_dependency_version(">=2.2.0 <3.0.0").as_deref(),
+            Some("2.2.0")
+        );
+        assert!(clean_dependency_version("").is_none());
+    }
+
+    #[test]
+    fn npm_bundle_text_parses_with_same_markers() {
+        let bundled = format!(
+            "\"use strict\";var sources=[{s}];var embeds=[{e}];exports.gatherAllSources=function(){{return sources}};",
+            s = source_block(
+                "app.marquee.fork-bundle",
+                "\"https://media.example.com\"",
+                ""
+            ),
+            e = "{ id: \"app.marquee.fork-bundle-embed\", name: \"Example embed\", version: \"1.0.0\", hosts: [\"https://cdn.example.com\"], code: `globalThis.marquee = { \"pstream.resolve\"() { return { streams: [] }; } };` }"
+        );
+        assert!(has_registry_marker(&bundled));
+        let (entries, dropped, _) = parse_registry_text(&bundled, "2.4.13");
+        assert_eq!(dropped, 0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "app.marquee.fork-bundle");
+        assert_eq!(entries[0].version, "1.0.0");
+    }
+
+    #[test]
+    fn api_repo_guidance_names_npm_and_scrape() {
+        let guidance = providers_api_guidance("@movie-web/providers", "2.2.0");
+        assert!(guidance.iter().any(|w| w.contains("@movie-web/providers")));
+        assert!(guidance.iter().any(|w| w.contains("2.2.0")));
+        assert!(guidance
+            .iter()
+            .any(|w| w.contains("deployable API") || w.contains("deployable")));
+        assert!(guidance.iter().any(|w| w.contains("/scrape")));
+        assert!(guidance.iter().any(|w| w.contains("PROXY_URL")));
+        let text = registry_with(&source_block(
+            "app.marquee.fork-good",
+            "\"https://media.example.com\"",
+            "",
+        ));
+        let resolved = ResolvedRegistry {
+            label: "github.com/example/providers-api".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.2.0/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.2.0".to_string(),
+            guidance: guidance.clone(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(valid.len(), 1);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("@movie-web/providers")));
+        assert!(preview.warnings.iter().any(|w| w.contains("/scrape")));
+        assert!(preview.warnings[0].contains("@movie-web/providers"));
     }
 }
