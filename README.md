@@ -4,7 +4,7 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Current build: **0.76.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+Current build: **0.81.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Screens
 
@@ -24,9 +24,9 @@ Current build: **0.76.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 |---|---|
 | ![Plex library](docs/screenshots/plex-library-1440x900.png) | ![Plex detail](docs/screenshots/plex-detail-1440x900.png) |
 
-| Plex playback | Plex transcode handoff |
+| Plex playback | Plex HLS transcode |
 |---|---|
-| ![Plex playback](docs/screenshots/plex-player-1440x900.png) | ![Plex transcode](docs/screenshots/plex-transcode-1440x900.png) |
+| ![Plex playback](docs/screenshots/plex-player-1440x900.png) | ![Plex HLS transcode](docs/screenshots/plex-hls-player-1440x900.png) |
 
 | Extensions | Playback quality |
 |---|---|
@@ -41,7 +41,7 @@ Current build: **0.76.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Discover.** TMDB-powered Home, Movies, Shows and Anime with service, region, genre, year and sort filters.
 - **Know where to watch.** Included, free, rent and buy offers with provider marks and allowlisted official links. No invented prices or quality badges.
 - **Track.** My List, progress, episode marks, history, Continue Watching and a weekly calendar.
-- **Watch what you own.** Jellyfin and Plex connection, library browsing, direct MP4/WebM playback through a loopback proxy, resume and progress reporting. Incompatible Plex or Jellyfin files show an honest transcode handoff.
+- **Watch what you own.** Jellyfin and Plex connection, library browsing, and MP4/WebM playback through a loopback proxy. Plex plays browser-compatible files directly and starts a server-side HLS transcode for the rest. Jellyfin files that need transcoding show an honest handoff.
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
@@ -56,10 +56,11 @@ Paid services are never embedded, scraped or resolved. Marquee opens the officia
 Playable in Marquee:
 
 - Jellyfin direct streams that the WebView can play: MP4, M4V and WebM with H.264 or VP9 and AAC or Opus.
+- Plex direct streams in the same containers, or a Plex HLS transcode when the file falls outside that matrix.
 - Public-domain films from the Internet Archive.
 - The built-in browser samples used for player checks.
 
-A Jellyfin file that needs transcoding shows a clear "This file needs transcoding" panel with an **Open in Jellyfin** action. There is no fake Play button.
+A Jellyfin file that needs transcoding shows a clear "This file needs transcoding" panel with an **Open in Jellyfin** action. There is no fake Play button. If Plex cannot start a transcode or return a playable playlist, the player shows the same honest handoff with **Open in Plex**. hls.js loads only when a Plex transcode plays, so it does not weigh on startup.
 
 ## Stack
 
@@ -69,7 +70,7 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 - Bundled Fraunces and Inter. No runtime font fetch.
 - QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
 - Sideloaded `.mqx` packages with a native picker, in-memory inspection, a one-time pending token, a permission sheet and community trust.
-- Planned: Plex transcoding, AniList and Trakt sync, libmpv or server-side transcoding and a signed registry.
+- Planned: Plex PIN/JWT sign-in and search, Jellyfin transcoding, libmpv, AniList and Trakt sync and a signed registry.
 
 ## Run
 
@@ -98,13 +99,15 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 **Jellyfin.** Open Settings, add the server URL, username and password, grant LAN access when asked, then connect. The access token stays in Windows Credential Manager.
 
-The browser preview never contacts TMDB or Jellyfin. It uses the demo catalogue and says so.
+**Plex.** Open Settings, add the server URL and a Plex token, grant LAN access when asked, then connect. The token stays in Windows Credential Manager and is sent only to the stored server through Rust and the loopback proxy.
+
+The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo catalogue and says so.
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Still open: live verification against a real Jellyfin or Plex server, Plex transcoding and PIN/JWT sign-in, libmpv or server-side transcoding, AniList and Trakt, a signed registry, stats, backup and the updater.
+Still open: live verification against a real Jellyfin or Plex server, Plex PIN/JWT sign-in and search, hls.js level selection and Plex subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 

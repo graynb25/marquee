@@ -56,7 +56,8 @@ libmpv remains the next advanced-format step.
 
 - `pnpm install`
 - `pnpm check`: 0 errors, 0 warnings
-- `pnpm build`: production bundle succeeds
+- `pnpm build`: production bundle succeeds; hls.js is a separate 597 kB chunk
+  loaded on demand, and the startup bundle stays at 430 kB
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test` in `src-tauri`: 242 passed, 1 ignored live TMDB smoke test

@@ -3,10 +3,54 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.76.0` is the 76th commit. It contains the three Plex playback commits below
-plus this release commit. The 0.72.0 section records the My List fix, 0.70.0
-Plex browsing, 0.66.0 the image cache, 0.62.0 the sideload flow, and 0.55.0 the
-54 commits before the first release.
+`0.81.0` is the 81st commit. It contains the four Plex HLS commits below plus
+this release commit. The 0.76.0 section records Plex direct playback, 0.72.0 the
+My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the sideload
+flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.81.0 - 2026-11-21
+
+### Added
+
+- Plex universal HLS transcoding for movies and episodes outside the direct-play
+  matrix. The plan uses `/video/:/transcode/universal/start.m3u8` with the item
+  metadata path, `mediaIndex=0`, `partIndex=0`, `protocol=hls`, `directPlay=0`,
+  `directStream=1`, `fastSeek=1`, `copyts=1`, a random 32 hex session and the
+  resume offset. The command preflights the start playlist before returning the
+  plan.
+- The Ember player attaches hls.js for `kind: "hls"` plans, probes the proxied
+  playlist, keeps the shared controls, resume note and progress reporting, and
+  shows one Transcoded quality option. End, back, unmount and a failed start
+  stop the Plex transcode.
+- The loopback proxy forwards the start, child playlists, segments and stop for
+  one registered transcode session per Plex server. Playlist bodies are
+  buffered and rewritten so the WebView only ever loads proxy URLs.
+- hls.js is loaded on demand. Startup keeps the 430 kB main bundle, and the
+  597 kB player chunk loads only when a Plex transcode plays.
+
+### Security
+
+- The Plex token stays in the Rust proxy and is sent only as `X-Plex-Token`.
+  It is never in a plan, playlist, segment URL or the WebView.
+- Playlists accept only same-origin absolute URLs, relative URLs and the
+  registered session. Foreign hosts, another session and path escapes fail with
+  502, and a token query value is removed.
+- Playlists are capped at 4 MiB, segments accept only `m3u8`, `ts`, `m4s`, `mp4`
+  and `vtt`, and segments keep Range and 206 forwarding.
+
+### Deferred
+
+- hls.js level selection, Plex subtitle burn-in, Jellyfin transcoding, libmpv,
+  Plex PIN/JWT sign-in and Plex search.
+
+### Commit trail
+
+- `7a5406b` feat: add Plex HLS transcode plans and proxy
+- `04bba19` feat: play Plex HLS transcodes in the Ember player
+- `cc3050f` docs: record Plex HLS transcoding
+- `179c245` perf: load hls.js only for Plex transcodes
+
+The release commit adds this section and the version and README changes.
 
 ## 0.76.0 - 2026-11-21
 
