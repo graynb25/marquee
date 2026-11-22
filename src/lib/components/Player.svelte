@@ -74,6 +74,7 @@
   let hlsInstance: HlsType | null = null;
   let hlsModule: typeof import("hls.js").default | null = null;
   let hlsToken = 0;
+  let hlsStartTimer: number | null = null;
   let transcodeStopSent = false;
 
   const isMediaServerPlan = $derived(
@@ -163,6 +164,10 @@
 
   function destroyHls(): void {
     hlsToken += 1;
+    if (hlsStartTimer !== null) {
+      window.clearTimeout(hlsStartTimer);
+      hlsStartTimer = null;
+    }
     if (hlsInstance) {
       hlsInstance.destroy();
       hlsInstance = null;
@@ -277,6 +282,14 @@
     });
     instance.loadSource(url);
     instance.attachMedia(video);
+    hlsStartTimer = window.setTimeout(() => {
+      hlsStartTimer = null;
+      if (video.currentTime > 0.5 || video.readyState >= 3) return;
+      showTranscodeFallback(
+        activePlan,
+        "The Plex transcode did not start. Open the item in Plex instead.",
+      );
+    }, 30000);
   }
 
   async function loadPlan(): Promise<void> {
@@ -889,6 +902,10 @@
   }
 
   function onPlaying(): void {
+    if (hlsStartTimer !== null) {
+      window.clearTimeout(hlsStartTimer);
+      hlsStartTimer = null;
+    }
     buffering = false;
     playing = true;
     scheduleHide();
