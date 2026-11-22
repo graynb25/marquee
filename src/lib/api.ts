@@ -808,6 +808,60 @@ export interface ExtensionLogEntry {
   createdAt: number;
 }
 
+export interface StremioAddonInfo {
+  id: string;
+  name: string;
+  version: string;
+  manifestUrl: string;
+  resources: string[];
+  types: string[];
+  prefixes: string[];
+  enabled: boolean;
+  installedAt: number;
+  updatedAt: number;
+}
+
+export interface StremioAddonHealth {
+  addonId: string;
+  ok: boolean;
+  checkedAt: number;
+  durationMs: number;
+  message: string;
+}
+
+export interface StremioStreamsInput {
+  titleId: string;
+  season?: number | null;
+  episode?: number | null;
+}
+
+export type StremioStreamKind = "mp4" | "webm" | "hls";
+
+export interface StremioSubtitle {
+  id: string;
+  url: string;
+  lang: string;
+  label: string;
+}
+
+export interface StremioStreamItem {
+  addonId: string;
+  addonName: string;
+  name: string;
+  title: string;
+  playable: boolean;
+  url?: string | null;
+  kind?: StremioStreamKind | null;
+  externalUrl?: string | null;
+  subtitles: StremioSubtitle[];
+}
+
+export interface StremioStreamsResult {
+  videoId: string;
+  stremioType: string;
+  streams: StremioStreamItem[];
+}
+
 export type CatalogueTitle = Title & {
   inLibrary: boolean;
   progress?: ProgressSummary;
@@ -973,6 +1027,7 @@ const PREVIEW_STREAMS: Record<string, ExtensionStream> = {
 };
 
 const PREVIEW_COMMUNITY_ID = "app.marquee.community-sample";
+const PREVIEW_STREMIO_ID = "com.example.preview-streams";
 const previewExtensionHealth: Record<string, ExtensionHealth | null> = {
   [PREVIEW_EXTENSION_ID]: null,
   [PREVIEW_COMMUNITY_ID]: null,
@@ -980,6 +1035,12 @@ const previewExtensionHealth: Record<string, ExtensionHealth | null> = {
 const previewExtensionEnabled: Record<string, boolean> = {
   [PREVIEW_EXTENSION_ID]: true,
   [PREVIEW_COMMUNITY_ID]: false,
+};
+const previewStremioEnabled: Record<string, boolean> = {
+  [PREVIEW_STREMIO_ID]: true,
+};
+const previewStremioHealth: Record<string, StremioAddonHealth | null> = {
+  [PREVIEW_STREMIO_ID]: null,
 };
 let previewExtensionLogSeq = 3;
 const previewExtensionLogs: Record<string, ExtensionLogEntry[]> = {
@@ -1064,6 +1125,73 @@ function previewExtensionInfo(extensionId: string): ExtensionInfo {
     codeSha256: "preview-built-in",
     lastError: null,
     lastHealth: previewExtensionHealth[PREVIEW_EXTENSION_ID] ?? null,
+  };
+}
+
+function previewStremioInfo(addonId: string): StremioAddonInfo {
+  if (addonId === PREVIEW_STREMIO_ID) {
+    return {
+      id: PREVIEW_STREMIO_ID,
+      name: "Preview Streams",
+      version: "1.0.0",
+      manifestUrl: "https://addons.example.com/manifest.json",
+      resources: ["stream"],
+      types: ["movie", "series"],
+      prefixes: ["tt"],
+      enabled: previewStremioEnabled[PREVIEW_STREMIO_ID] ?? true,
+      installedAt: DEMO_NOW - 86_400,
+      updatedAt: DEMO_NOW - 3_600,
+    };
+  }
+  return {
+    id: addonId,
+    name: "Preview Streams",
+    version: "1.0.0",
+    manifestUrl: "https://addons.example.com/manifest.json",
+    resources: ["stream"],
+    types: ["movie"],
+    prefixes: ["tt"],
+    enabled: false,
+    installedAt: DEMO_NOW - 86_400,
+    updatedAt: DEMO_NOW - 3_600,
+  };
+}
+
+function previewStremioStreams(): StremioStreamsResult {
+  return {
+    videoId: "tt0137523",
+    stremioType: "movie",
+    streams: [
+      {
+        addonId: PREVIEW_STREMIO_ID,
+        addonName: "Preview Streams",
+        name: "Sample 1080p",
+        title: "Verified HTTPS MP4 with English subtitles.",
+        playable: true,
+        url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
+        kind: "mp4",
+        externalUrl: null,
+        subtitles: [
+          {
+            id: "preview-en",
+            url: "https://cdn.example.com/sintel-en.vtt",
+            lang: "en",
+            label: "English",
+          },
+        ],
+      },
+      {
+        addonId: PREVIEW_STREMIO_ID,
+        addonName: "Preview Streams",
+        name: "Watch page",
+        title: "Opens in your browser. Never plays inside Marquee.",
+        playable: false,
+        url: null,
+        kind: null,
+        externalUrl: "https://watch.example.com/title/tt0137523",
+        subtitles: [],
+      },
+    ],
   };
 }
 
@@ -1690,6 +1818,87 @@ export async function extensionLogs(
     return (previewExtensionLogs[extensionId] ?? []).slice(0, limit);
   }
   return call<ExtensionLogEntry[]>("extension_logs", { extensionId, limit });
+}
+
+function stremioPreviewError(message: string): ApiCallError {
+  return new ApiCallError({
+    code: "EXT_INVALID",
+    message,
+    diagnosticsId: "browser-preview",
+  });
+}
+
+export async function stremioAddonAdd(manifestUrl: string): Promise<StremioAddonInfo> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "Adding a Stremio addon runs in the desktop app. This preview does not fetch manifests or write the SQLite store.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<StremioAddonInfo>("stremio_addon_add", { manifestUrl });
+}
+
+export async function stremioAddonList(): Promise<StremioAddonInfo[]> {
+  if (!isTauri()) {
+    return [previewStremioInfo(PREVIEW_STREMIO_ID)];
+  }
+  return call<StremioAddonInfo[]>("stremio_addon_list", {});
+}
+
+export async function stremioAddonRemove(addonId: string): Promise<void> {
+  if (!isTauri()) {
+    throw stremioPreviewError("Removing an addon runs in the desktop app.");
+  }
+  await call<void>("stremio_addon_remove", { addonId });
+}
+
+export async function stremioAddonToggle(
+  addonId: string,
+  enabled: boolean,
+): Promise<StremioAddonInfo> {
+  if (!isTauri()) {
+    if (addonId !== PREVIEW_STREMIO_ID) {
+      throw stremioPreviewError("That addon is not installed in this preview.");
+    }
+    previewStremioEnabled[addonId] = enabled;
+    return previewStremioInfo(addonId);
+  }
+  return call<StremioAddonInfo>("stremio_addon_toggle", { addonId, enabled });
+}
+
+export async function stremioAddonStreams(
+  input: StremioStreamsInput,
+): Promise<StremioStreamsResult> {
+  if (!isTauri()) {
+    return previewStremioStreams();
+  }
+  return call<StremioStreamsResult>("stremio_addon_streams", {
+    input: {
+      titleId: input.titleId,
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+    },
+  });
+}
+
+export async function stremioAddonHealth(addonId: string): Promise<StremioAddonHealth> {
+  if (!isTauri()) {
+    if (addonId !== PREVIEW_STREMIO_ID) {
+      throw stremioPreviewError("That addon is not installed in this preview.");
+    }
+    const health: StremioAddonHealth = {
+      addonId,
+      ok: true,
+      checkedAt: Math.floor(Date.now() / 1000),
+      durationMs: 18,
+      message: "The preview manifest answered with valid JSON.",
+    };
+    previewStremioHealth[addonId] = health;
+    return health;
+  }
+  return call<StremioAddonHealth>("stremio_addon_health", { addonId });
 }
 
 export function describeApiError(error: unknown): string {

@@ -6,6 +6,7 @@
     type ApiEpisode,
     type CatalogueDetail,
   } from "../api";
+  import { isTauri } from "../ipc";
   import { backdropUrl, detailPosterUrl, posterUrl, thumbUrl } from "../data/tmdb";
   import RatingBadge from "./RatingBadge.svelte";
   import {
@@ -35,6 +36,7 @@
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
+  import StremioStreams from "./StremioStreams.svelte";
 
   let {
     detail,
@@ -141,6 +143,31 @@
   const watchGroups = $derived(
     playable ? [] : groupWatchOffers(detail, app.region),
   );
+  const serverTiles = $derived(
+    watchGroups
+      .flatMap((group) => group.tiles)
+      .filter((tile) => tile.provider.local),
+  );
+  const officialGroups = $derived(
+    watchGroups
+      .map((group) => ({
+        ...group,
+        tiles: group.tiles.filter((tile) => !tile.provider.local),
+      }))
+      .filter((group) => group.tiles.length > 0),
+  );
+  const desktop = $derived(isTauri());
+  const stremioSeason = $derived.by(() => {
+    if (!isSeries) return null;
+    if (selectedSeason > 0) return selectedSeason;
+    return detail.nextUp?.season ?? 1;
+  });
+  const stremioEpisode = $derived.by(() => {
+    if (!isSeries) return null;
+    if (nextEpisode && nextEpisode.season === stremioSeason) return nextEpisode.number;
+    if (detail.nextUp && detail.nextUp.season === stremioSeason) return detail.nextUp.episode;
+    return 1;
+  });
   const primaryTile = $derived(
     firstActionableTile(watchGroups, app.subscribed),
   );
@@ -693,13 +720,13 @@
                 · Public Domain Mark 1.0
               </p>
             </div>
-          {:else if watchGroups.length > 0}
+          {:else}
             <div class="watch-groups">
-              {#each watchGroups as group (group.key)}
-                <div class="watch-group">
-                  <h3 class="watch-group-title">{group.label}</h3>
+              <div class="watch-group">
+                <h3 class="watch-group-title">Your servers</h3>
+                {#if serverTiles.length > 0}
                   <div class="watch-row">
-                    {#each group.tiles as tile (tile.id)}
+                    {#each serverTiles as tile (tile.id)}
                       <button
                         class="watch-tile"
                         class:best={tile.id === bestTileId}
@@ -729,18 +756,78 @@
                       </button>
                     {/each}
                   </div>
-                </div>
-              {/each}
-            </div>
-            <p class="panel-note watch-footnote">
-              Links open in your browser. This is a handoff, not playback.
-            </p>
-          {:else}
-            <div class="episode-empty">
-              <span class="empty-icon"><Icon name="info" size={20} /></span>
-              <div>
-                <h3>No availability in this region</h3>
-                <p>Switch region in Settings to check another country.</p>
+                {:else}
+                  <p class="panel-note">
+                    No Jellyfin or Plex item is linked to this title yet. Connect a server in Settings to play your library here.
+                  </p>
+                {/if}
+              </div>
+
+              <div class="watch-group">
+                <h3 class="watch-group-title">Your extensions</h3>
+                {#if !desktop}
+                  <p class="panel-note">
+                    Preview data. The desktop app queries your enabled Stremio addons for this title. Disabled addons are never queried.
+                  </p>
+                {:else if isSeries}
+                  <p class="panel-note num">
+                    Querying season {stremioSeason} episode {stremioEpisode}. Change the season above to check another episode.
+                  </p>
+                {/if}
+                <StremioStreams titleId={detail.id} season={stremioSeason} episode={stremioEpisode} />
+              </div>
+
+              <div class="watch-group">
+                <h3 class="watch-group-title">Official handoffs</h3>
+                {#if officialGroups.length > 0}
+                  {#each officialGroups as group (group.key)}
+                    <div class="watch-subgroup">
+                      <h4 class="watch-subgroup-title">{group.label}</h4>
+                      <div class="watch-row">
+                        {#each group.tiles as tile (tile.id)}
+                          <button
+                            class="watch-tile"
+                            class:best={tile.id === bestTileId}
+                            type="button"
+                            disabled={!tile.target}
+                            aria-label={watchTileLabel(tile, detail.title)}
+                            title={tileTitle(tile)}
+                            onclick={() => openTile(tile)}
+                          >
+                            <span class="watch-box">
+                              <ProviderMark provider={tile.provider} height={24} />
+                              {#if tile.target}
+                                <span class="watch-open" aria-hidden="true">
+                                  <Icon name="external" size={12} />
+                                </span>
+                              {/if}
+                            </span>
+                            <span class="watch-label">
+                              <b>{tile.typeLabel}</b>
+                              {#if tile.priceLabel}<span>{tile.priceLabel}</span>{/if}
+                              {#if tile.quality}<span>{tile.quality}</span>{/if}
+                              {#if tile.demo}<span class="demo-tag">Demo</span>{/if}
+                            </span>
+                            {#if !tile.target && tile.disabledNote}
+                              <span class="watch-note">{tile.disabledNote}</span>
+                            {/if}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  {/each}
+                  <p class="panel-note watch-footnote">
+                    Paid tiles use Search on service. Links open in your browser. This is a handoff, not playback.
+                  </p>
+                {:else}
+                  <div class="episode-empty">
+                    <span class="empty-icon"><Icon name="info" size={20} /></span>
+                    <div>
+                      <h3>No availability in this region</h3>
+                      <p>Switch region in Settings to check another country.</p>
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
           {/if}
@@ -1329,6 +1416,20 @@
 
   .watch-group:first-child .watch-group-title {
     margin-top: 0;
+  }
+
+  .watch-subgroup {
+    margin-top: 8px;
+  }
+
+  .watch-subgroup-title {
+    margin: 8px 0 6px;
+    color: var(--muted);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
   }
 
   .watch-row {

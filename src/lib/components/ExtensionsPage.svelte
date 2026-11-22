@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    apiErrorCode,
     describeApiError,
     extensionHealth,
     extensionInspect,
@@ -11,19 +12,28 @@
     extensionRun,
     extensionToggle,
     previewCommunityInspection,
+    stremioAddonAdd,
+    stremioAddonHealth,
+    stremioAddonList,
+    stremioAddonRemove,
+    stremioAddonToggle,
     type ExtensionCatalogItem,
     type ExtensionHealth,
     type ExtensionInfo,
     type ExtensionInspect,
     type ExtensionLogEntry,
     type ExtensionRunResult,
+    type StremioAddonHealth,
+    type StremioAddonInfo,
   } from "../api";
   import { formatHistoryWhen, formatRuntime } from "../format";
   import { isTauri } from "../ipc";
+  import { stremioHostOf, validateStremioManifestUrl } from "../stremio";
   import Artwork from "./Artwork.svelte";
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
   import PermissionSheet from "./PermissionSheet.svelte";
+  import StremioPermissionSheet from "./StremioPermissionSheet.svelte";
 
   let extensions = $state<ExtensionInfo[]>([]);
   let loadState = $state<"loading" | "ready" | "error">("loading");
@@ -45,6 +55,24 @@
   let inspectBusy = $state(false);
   let installBusy = $state(false);
   let installError = $state("");
+  let stremioAddons = $state<StremioAddonInfo[]>([]);
+  let stremioState = $state<"loading" | "ready" | "error">("loading");
+  let stremioError = $state("");
+  let stremioOffline = $state(false);
+  let manifestUrl = $state("");
+  let manifestError = $state("");
+  let stremioSheetUrl = $state<string | null>(null);
+  let stremioSheetHost = $state("");
+  let stremioSheetPreview = $state(false);
+  let stremioInstallBusy = $state(false);
+  let stremioInstallError = $state("");
+  let stremioMessage = $state("");
+  let stremioTone = $state<"info" | "success" | "error">("info");
+  let stremioHealthBusy = $state<string | null>(null);
+  let stremioToggleBusy = $state<string | null>(null);
+  let stremioPendingRemove = $state<string | null>(null);
+  let stremioHealth = $state<Record<string, StremioAddonHealth | null>>({});
+  let stremioLogOpen = $state<string | null>(null);
   const desktop = $derived(isTauri());
   const logTarget = $derived(
     extensions.find((extension) => extension.id === logTargetId) ?? extensions[0] ?? null,
@@ -56,6 +84,7 @@
 
   onMount(() => {
     void load();
+    void loadStremio();
   });
 
   async function load(): Promise<void> {
@@ -71,6 +100,155 @@
       loadError = describeApiError(error);
       loadState = "error";
     }
+  }
+
+  async function loadStremio(): Promise<void> {
+    stremioState = "loading";
+    stremioError = "";
+    stremioOffline = false;
+    try {
+      stremioAddons = await stremioAddonList();
+      stremioState = "ready";
+    } catch (error) {
+      stremioError = describeApiError(error);
+      stremioOffline = apiErrorCode(error) === "NETWORK_OFFLINE";
+      stremioState = "error";
+    }
+  }
+
+  function reviewStremioManifest(): void {
+    manifestError = "";
+    stremioInstallError = "";
+    const localError = validateStremioManifestUrl(manifestUrl);
+    if (localError) {
+      manifestError = localError;
+      return;
+    }
+    const trimmed = manifestUrl.trim();
+    const host = stremioHostOf(trimmed) ?? trimmed;
+    if (!desktop) {
+      stremioSheetUrl = trimmed;
+      stremioSheetHost = host;
+      stremioSheetPreview = true;
+      stremioInstallError = "";
+      return;
+    }
+    stremioSheetUrl = trimmed;
+    stremioSheetHost = host;
+    stremioSheetPreview = false;
+    stremioInstallError = "";
+  }
+
+  function closeStremioSheet(): void {
+    if (stremioInstallBusy) return;
+    stremioSheetUrl = null;
+    stremioSheetHost = "";
+    stremioSheetPreview = false;
+    stremioInstallError = "";
+  }
+
+  async function installStremioAddon(): Promise<void> {
+    if (!stremioSheetUrl) return;
+    if (!desktop) {
+      stremioInstallError =
+        "Adding an addon runs in the desktop app. This preview does not fetch manifests or write the SQLite store.";
+      return;
+    }
+    stremioInstallBusy = true;
+    stremioInstallError = "";
+    try {
+      const installed = await stremioAddonAdd(stremioSheetUrl);
+      stremioAddons = await stremioAddonList();
+      stremioSheetUrl = null;
+      stremioSheetHost = "";
+      stremioSheetPreview = false;
+      manifestUrl = "";
+      manifestError = "";
+      stremioMessage = `Installed ${installed.name} v${installed.version}. It is enabled and will be queried for streams.`;
+      stremioTone = "success";
+    } catch (error) {
+      stremioInstallError = describeApiError(error);
+    } finally {
+      stremioInstallBusy = false;
+    }
+  }
+
+  async function toggleStremioAddon(addon: StremioAddonInfo): Promise<void> {
+    stremioToggleBusy = addon.id;
+    stremioMessage = "";
+    try {
+      const updated = await stremioAddonToggle(addon.id, !addon.enabled);
+      stremioAddons = stremioAddons.map((entry) =>
+        entry.id === updated.id ? updated : entry,
+      );
+      stremioMessage = desktop
+        ? `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
+        : `Preview only: ${updated.name} ${updated.enabled ? "enabled" : "disabled"} on this page.`;
+      stremioTone = "info";
+    } catch (error) {
+      stremioMessage = describeApiError(error);
+      stremioTone = "error";
+    } finally {
+      stremioToggleBusy = null;
+    }
+  }
+
+  async function removeStremioAddon(addon: StremioAddonInfo): Promise<void> {
+    if (stremioPendingRemove !== addon.id) {
+      stremioPendingRemove = addon.id;
+      return;
+    }
+    stremioMessage = "";
+    if (!desktop) {
+      stremioMessage = "Removing an addon runs in the desktop app.";
+      stremioTone = "error";
+      stremioPendingRemove = null;
+      return;
+    }
+    try {
+      await stremioAddonRemove(addon.id);
+      stremioAddons = await stremioAddonList();
+      stremioPendingRemove = null;
+      if (stremioLogOpen === addon.id) stremioLogOpen = null;
+      const remaining = { ...stremioHealth };
+      delete remaining[addon.id];
+      stremioHealth = remaining;
+      stremioMessage = `Removed ${addon.name}. Its row and logs were deleted.`;
+      stremioTone = "success";
+    } catch (error) {
+      stremioMessage = describeApiError(error);
+      stremioTone = "error";
+    }
+  }
+
+  async function checkStremioHealth(addon: StremioAddonInfo): Promise<void> {
+    stremioHealthBusy = addon.id;
+    stremioMessage = "";
+    try {
+      const health = await stremioAddonHealth(addon.id);
+      stremioHealth = { ...stremioHealth, [addon.id]: health };
+      stremioMessage = health.ok
+        ? `Health check passed in ${health.durationMs} ms. ${health.message}`
+        : `Health check failed. ${health.message}`;
+      stremioTone = health.ok ? "success" : "error";
+    } catch (error) {
+      stremioMessage = describeApiError(error);
+      stremioTone = "error";
+    } finally {
+      stremioHealthBusy = null;
+    }
+  }
+
+  function toggleStremioLog(addonId: string): void {
+    stremioLogOpen = stremioLogOpen === addonId ? null : addonId;
+  }
+
+  function stremioHealthLine(health: StremioAddonHealth | null | undefined): string {
+    if (!health) return "No health check yet.";
+    const when = formatHistoryWhen(health.checkedAt);
+    return health.ok
+      ? `Passed in ${health.durationMs} ms - ${when}. ${health.message}`
+      : `Failed - ${when}. ${health.message}`;
   }
 
   async function choosePackage(): Promise<void> {
@@ -551,6 +729,229 @@
         {/if}
       </section>
 
+      <section class="panel" aria-labelledby="stremio-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="stremio-title">Stremio addons</h2>
+            <p>Stream addons by manifest URL. Disabled addons are never queried.</p>
+          </div>
+          <span class="state-summary num">
+            {stremioAddons.length} {stremioAddons.length === 1 ? "addon" : "addons"}
+            {#if !desktop}
+              <span class="preview-badge">Preview data</span>
+            {/if}
+          </span>
+        </div>
+
+        {#if !desktop}
+          <div class="page-notice">
+            <DataNotice
+              tone="info"
+              title="Preview data"
+              body="This browser preview shows one sample Stremio addon. Adding, health checks and removal run in the desktop app. Install stays disabled here, like the .mqx flow."
+            />
+          </div>
+        {/if}
+
+        <form
+          class="stremio-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            reviewStremioManifest();
+          }}
+        >
+          <label class="stremio-label" for="stremio-manifest">
+            Addon manifest URL
+            <span class="stremio-hint">Paste the full https manifest link. No file paths.</span>
+          </label>
+          <div class="stremio-row">
+            <input
+              id="stremio-manifest"
+              class="stremio-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck={false}
+              placeholder="https://addons.example.com/manifest.json"
+              bind:value={manifestUrl}
+              aria-invalid={manifestError.length > 0}
+              aria-describedby={manifestError ? "stremio-manifest-error" : undefined}
+            />
+            <button class="button-paper" type="submit" disabled={stremioInstallBusy}>
+              <Icon name="plus" size={15} />
+              Review permissions
+            </button>
+          </div>
+          {#if manifestError}
+            <p class="key-message error" id="stremio-manifest-error" role="alert">{manifestError}</p>
+          {/if}
+          {#if !desktop}
+            <p class="panel-note desktop-note">
+              The desktop app fetches the manifest through Rust, checks https and the public host, and stores the addon only after you consent. Nothing is fetched here.
+            </p>
+          {/if}
+        </form>
+
+        {#if stremioState === "loading"}
+          <p class="panel-note">Reading installed Stremio addons.</p>
+        {:else if stremioState === "error"}
+          <DataNotice
+            title={stremioOffline ? "You are offline" : "Stremio addons could not load"}
+            body={stremioError}
+            actionLabel="Try again"
+            onAction={() => void loadStremio()}
+          />
+        {:else if stremioAddons.length === 0}
+          <p class="panel-note">
+            No Stremio addons yet. Paste a public https manifest URL above. Private hosts, userinfo and non default ports are rejected.
+          </p>
+        {:else}
+          {#each stremioAddons as addon (addon.id)}
+            <article class="extension-card" aria-labelledby={`stremio-${addon.id}`}>
+              <div class="extension-top">
+                <span class="extension-icon" aria-hidden="true">
+                  <Icon name="layers" size={24} />
+                </span>
+                <div class="extension-copy">
+                  <div class="extension-title-row">
+                    <h3 id={`stremio-${addon.id}`}>{addon.name}</h3>
+                    <span class="trust-badge">Unsigned</span>
+                    <span class="enabled-badge" class:on={addon.enabled}>
+                      {addon.enabled ? "Enabled" : "Disabled"}
+                    </span>
+                    {#if !desktop}
+                      <span class="preview-badge">Preview data</span>
+                    {/if}
+                  </div>
+                  <p class="extension-id">
+                    <span>{addon.id}</span>
+                    <span class="dot" aria-hidden="true">·</span>
+                    <span class="num">v{addon.version}</span>
+                  </p>
+                  <p class="extension-id">
+                    <span class="mono">{addon.manifestUrl}</span>
+                  </p>
+                  <div class="chip-row">
+                    {#each addon.resources as resource (resource)}
+                      <span class="chip">{resource}</span>
+                    {/each}
+                    {#each addon.types as type (type)}
+                      <span class="chip">{type}</span>
+                    {/each}
+                    {#if addon.prefixes.length > 0}
+                      <span class="chip legal">Prefixes {addon.prefixes.join(", ")}</span>
+                    {:else}
+                      <span class="chip legal">No id prefix limit</span>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+
+              <div class="health-row" class:failed={stremioHealth[addon.id] && !stremioHealth[addon.id]?.ok}>
+                <span class="health-icon" aria-hidden="true">
+                  <Icon
+                    name={stremioHealth[addon.id]?.ok ? "check" : stremioHealth[addon.id] ? "alert" : "info"}
+                    size={16}
+                  />
+                </span>
+                <div class="health-copy">
+                  <b>Last health</b>
+                  <span>{stremioHealthLine(stremioHealth[addon.id])}</span>
+                </div>
+              </div>
+
+              <div class="extension-actions">
+                <button
+                  class="toggle-button"
+                  type="button"
+                  role="switch"
+                  aria-checked={addon.enabled}
+                  aria-label={`${addon.enabled ? "Disable" : "Enable"} ${addon.name}`}
+                  onclick={() => void toggleStremioAddon(addon)}
+                  disabled={stremioToggleBusy !== null}
+                >
+                  <span class="toggle-track" class:on={addon.enabled} aria-hidden="true">
+                    <span class="toggle-thumb"></span>
+                  </span>
+                  <span>{addon.enabled ? "Enabled" : "Disabled"}</span>
+                </button>
+                <button
+                  class="button-paper"
+                  onclick={() => void checkStremioHealth(addon)}
+                  disabled={stremioHealthBusy !== null}
+                >
+                  <Icon name="refresh" size={15} />
+                  {stremioHealthBusy === addon.id ? "Checking..." : "Health check"}
+                </button>
+                <button class="text-button" onclick={() => toggleStremioLog(addon.id)} aria-expanded={stremioLogOpen === addon.id}>
+                  <Icon name="chevron-right" size={14} />
+                  Logs
+                </button>
+                {#if stremioPendingRemove === addon.id}
+                  <span class="confirm-note">Remove this addon?</span>
+                  <button class="button-danger" onclick={() => void removeStremioAddon(addon)}>
+                    <Icon name="trash" size={14} />
+                    Remove
+                  </button>
+                  <button class="text-button" onclick={() => (stremioPendingRemove = null)}>
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    class="text-button danger"
+                    onclick={() => void removeStremioAddon(addon)}
+                  >
+                    <Icon name="trash" size={14} />
+                    Remove
+                  </button>
+                {/if}
+              </div>
+
+              {#if stremioLogOpen === addon.id}
+                <div class="log-panel">
+                  <div class="log-head">
+                    <span>Local summary</span>
+                  </div>
+                  <div class="log-list" role="log" aria-label="Stremio addon summary">
+                    <div class="log-line">
+                      <span class="log-time num">Installed {formatHistoryWhen(addon.installedAt)}</span>
+                      <span class="log-level">info</span>
+                      <span class="log-message">Manifest {addon.manifestUrl} stored as {addon.id}.</span>
+                    </div>
+                    <div class="log-line">
+                      <span class="log-time num">Updated {formatHistoryWhen(addon.updatedAt)}</span>
+                      <span class="log-level">info</span>
+                      <span class="log-message">Resources {addon.resources.join(", ")} with types {addon.types.join(", ") || "none"}.</span>
+                    </div>
+                    {#if stremioHealth[addon.id]}
+                      <div class="log-line" class:error={!stremioHealth[addon.id]?.ok}>
+                        <span class="log-time num">Checked {formatHistoryWhen(stremioHealth[addon.id]?.checkedAt ?? 0)}</span>
+                        <span class="log-level">{stremioHealth[addon.id]?.ok ? "info" : "error"}</span>
+                        <span class="log-message">{stremioHealth[addon.id]?.message}</span>
+                      </div>
+                    {/if}
+                  </div>
+                  <p class="panel-note desktop-note">
+                    The full log ring stays in Rust. This slice shows install state and the last health result. Stream URLs are never stored.
+                  </p>
+                </div>
+              {/if}
+            </article>
+          {/each}
+        {/if}
+
+        {#if stremioMessage}
+          <p
+            class="key-message"
+            class:error={stremioTone === "error"}
+            class:success={stremioTone === "success"}
+            role="status"
+          >
+            {stremioMessage}
+          </p>
+        {/if}
+      </section>
+
       <section class="panel" aria-labelledby="catalog-title">
         <div class="panel-head">
           <div>
@@ -753,6 +1154,18 @@
     error={installError}
     onInstall={() => void installPackage()}
     onClose={closeSheet}
+  />
+{/if}
+
+{#if stremioSheetUrl}
+  <StremioPermissionSheet
+    manifestUrl={stremioSheetUrl}
+    host={stremioSheetHost}
+    preview={stremioSheetPreview || !desktop}
+    installing={stremioInstallBusy}
+    error={stremioInstallError}
+    onInstall={() => void installStremioAddon()}
+    onClose={closeStremioSheet}
   />
 {/if}
 
@@ -1438,6 +1851,57 @@
     text-align: right;
   }
 
+  .stremio-form {
+    margin-bottom: 16px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--bg);
+  }
+
+  .stremio-label {
+    display: block;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .stremio-hint {
+    display: block;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+  }
+
+  .stremio-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .stremio-input {
+    flex: 1;
+    min-width: 0;
+    min-height: 40px;
+    padding: 8px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--ink);
+    font-size: 13px;
+  }
+
+  .stremio-input:focus-visible {
+    outline: 2px solid var(--ember);
+    outline-offset: 2px;
+  }
+
+  .stremio-row .button-paper {
+    flex: none;
+    min-height: 40px;
+  }
+
   @media (max-width: 1220px) {
     .extensions-layout {
       flex-direction: column;
@@ -1461,6 +1925,22 @@
     .extensions-side,
     .fact-grid {
       grid-template-columns: 1fr;
+    }
+
+    .stremio-row {
+      flex-direction: column;
+    }
+
+    .stremio-row .button-paper {
+      width: 100%;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .toggle-track,
+    .toggle-thumb,
+    .extension-actions button {
+      transition: none;
     }
   }
 </style>
