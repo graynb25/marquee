@@ -533,6 +533,7 @@ fn subtitle_tracks(
                 .map(str::to_string)
                 .unwrap_or_else(|| language.to_ascii_uppercase());
             Some(PlaybackSubtitle {
+                id: format!("jellyfin-{index}"),
                 language,
                 label,
                 url: format!(

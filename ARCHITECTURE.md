@@ -228,7 +228,10 @@ completion rule marks the film watched at 90 percent.
    over the loopback proxy, with duration, title, year, proxied poster, server
    id, rating key and a resume position. `viewOffset` is merged with the local
    `media_playback` row: the newer position wins and a completed row starts at
-   zero. The token is never in the plan or URL.
+   zero. The token is never in the plan or URL. Text subtitle streams
+   (`streamType=3`) from the selected part become `PlaybackSubtitle` entries
+   with a stable id, language, label and a proxy URL. Image codecs such as PGS
+   and VOBSUB are skipped.
 7. A part outside the direct-play matrix starts a Plex universal HLS transcode.
    Rust builds a proxy URL for
    `/video/:/transcode/universal/start.m3u8` with the item metadata path,
@@ -236,7 +239,8 @@ completion rule marks the film watched at 90 percent.
    `directStream=1`, `fastSeek=1`, `copyts=1`, a random session and an `offset`
    for resume. The plan has `kind: "hls"`, one `Transcoded` variant, the same
    duration, title, year, poster, server id, rating key, `playSessionId` and
-   resume position. The command preflights the start playlist, registers the
+   resume position. The same text subtitle streams from `mediaIndex=0` and
+   `partIndex=0` travel in the plan. The command preflights the start playlist, registers the
    session with the proxy and returns `PLEX_TRANSCODE_FAILED` with a token-free
    Plex web item link when it cannot start. The player probes the proxied
    playlist, attaches hls.js, keeps the same controls and progress, and stops
@@ -246,7 +250,11 @@ completion rule marks the film watched at 90 percent.
    headers. Playlist bodies are buffered and rewritten: same-origin absolute
    URLs become proxy URLs, relative URLs stay relative, a foreign host or
    another session fails with 502, and a token query value is removed. Segments
-   keep Range and 206 headers.
+   keep Range and 206 headers. The proxy also accepts
+   `/library/streams/<id>` text subtitles, injects `X-Plex-Token`, converts SRT
+   to WebVTT and returns `text/vtt`. The player fetches the proxied VTT, wraps
+   it in a blob URL and attaches it as a track, so the WebView never rejects a
+   cross-origin track.
 9. Progress saves locally first, then reports `playing`, `progress` and
    `stopped` to `/:/timeline` with `ratingKey`, state, time and duration in
    milliseconds, the token header and `X-Plex-Client-Identifier`. A completed
@@ -317,7 +325,8 @@ current commits, sets the version to the next commit count and syncs the files.
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
   Range forwarding, playback plans, quality selection, the Plex client and
   section mapping, JSON and XML Plex parsing including `Metadata` item arrays,
-  Plex image and media part paths, Plex direct-play selection, Plex HLS
+  Plex image, media part and text subtitle paths, Plex direct-play selection,
+  text subtitle mapping and SRT to WebVTT conversion, Plex HLS
   transcode plans, playlist rewriting,
   session-scoped transcode proxy paths, Range forwarding, transcode stop,
   resume merge, timeline and scrobble payloads, the image cache and the QuickJS
@@ -329,10 +338,9 @@ current commits, sets the version to the next commit count and syncs the files.
 
 ## Current limits
 
-- Jellyfin direct play and Plex direct play or HLS transcode. Jellyfin
-  transcoding, hls.js level selection, subtitle burn-in and libmpv are next.
-  Plex text subtitle tracks are not wired yet; a plan with no subtitle tracks
-  simply shows no subtitle menu.
+- Jellyfin direct play and Plex direct play or HLS transcode, with Plex text
+  subtitle tracks on both. Jellyfin transcoding, hls.js level selection, Plex
+  image subtitles and burn-in, and libmpv are next.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.

@@ -12,6 +12,7 @@
     progressSet,
     titleDetail,
     type PlaybackPlan,
+    type PlaybackSubtitle,
   } from "../api";
   import { formatRuntime } from "../format";
   import { parseJellyfinItemId } from "../jellyfin";
@@ -51,7 +52,10 @@
   let pipSupported = $state(false);
   let inPip = $state(false);
   let subtitleMenuOpen = $state(false);
-  let subtitleLanguage = $state("off");
+  let subtitleId = $state("off");
+  let subtitleTracks = $state<PlaybackSubtitle[]>([]);
+  let subtitleUrls: string[] = [];
+  let subtitleGeneration = 0;
   let qualityMenuOpen = $state(false);
   let activeVariantId = $state("");
   let qualityNote = $state("");
@@ -90,7 +94,7 @@
     duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0,
   );
   const totalTime = $derived(duration > 0 ? duration : (plan?.durationSec ?? 0));
-  const hasSubtitles = $derived((plan?.subtitles.length ?? 0) > 0);
+  const hasSubtitles = $derived(subtitleTracks.length > 0);
   const variants = $derived(plan?.variants ?? []);
   const activeVariant = $derived(
     variants.find((variant) => variant.id === activeVariantId) ??
@@ -277,6 +281,7 @@
 
   async function loadPlan(): Promise<void> {
     status = "loading";
+    clearSubtitleTracks();
     planError = "";
     planErrorCode = "";
     planExternalUrl = "";
@@ -333,6 +338,7 @@
         void stopTranscodeFor(fetched);
         return;
       }
+      void loadSubtitleTracks(fetched.subtitles);
       await applyResume(fetched);
       status = "ready";
       await tick();
@@ -714,19 +720,64 @@
     wake();
   }
 
-  function setSubtitle(language: string): void {
-    subtitleLanguage = language;
+  function clearSubtitleTracks(): void {
+    subtitleGeneration += 1;
+    for (const url of subtitleUrls) URL.revokeObjectURL(url);
+    subtitleUrls = [];
+    subtitleTracks = [];
+    subtitleId = "off";
+  }
+
+  async function loadSubtitleTracks(
+    subtitles: PlaybackSubtitle[],
+  ): Promise<void> {
+    clearSubtitleTracks();
+    if (subtitles.length === 0) return;
+    const generation = subtitleGeneration;
+    const loaded: PlaybackSubtitle[] = [];
+    for (const subtitle of subtitles) {
+      if (generation !== subtitleGeneration) {
+        for (const item of loaded) URL.revokeObjectURL(item.url);
+        return;
+      }
+      try {
+        const response = await fetch(subtitle.url, {
+          headers: { Accept: "text/vtt, */*" },
+        });
+        if (!response.ok) continue;
+        const text = await response.text();
+        if (generation !== subtitleGeneration) {
+          for (const item of loaded) URL.revokeObjectURL(item.url);
+          return;
+        }
+        const url = URL.createObjectURL(
+          new Blob([text], { type: "text/vtt;charset=utf-8" }),
+        );
+        loaded.push({ ...subtitle, url });
+      } catch {
+        // A missing subtitle never blocks playback.
+      }
+    }
+    if (generation !== subtitleGeneration) {
+      for (const item of loaded) URL.revokeObjectURL(item.url);
+      return;
+    }
+    subtitleUrls = loaded.map((item) => item.url);
+    subtitleTracks = loaded;
+  }
+
+  function setSubtitle(id: string): void {
+    subtitleId = id;
     subtitleMenuOpen = false;
     qualityMenuOpen = false;
     if (!videoEl) return;
+    const selected =
+      id === "off" ? -1 : subtitleTracks.findIndex((item) => item.id === id);
     const tracks = videoEl.textTracks;
     for (let index = 0; index < tracks.length; index += 1) {
       const track = tracks[index];
       if (!track) continue;
-      track.mode =
-        language !== "off" && track.language === language
-          ? "showing"
-          : "disabled";
+      track.mode = index === selected ? "showing" : "disabled";
     }
     wake();
   }
@@ -1043,6 +1094,7 @@
     return () => {
       cancelled = true;
       destroyHls();
+      clearSubtitleTracks();
       if (plan && videoEl && videoEl.currentTime > 0) {
         void persist(false, "stopped");
       }
@@ -1160,7 +1212,7 @@
       onvolumechange={onVolumeChange}
       onerror={onMediaError}
     >
-      {#each plan.subtitles as subtitle (subtitle.url)}
+      {#each subtitleTracks as subtitle (subtitle.id)}
         <track
           kind="subtitles"
           src={subtitle.url}
@@ -1374,19 +1426,19 @@
             {#if subtitleMenuOpen}
               <div class="cc-menu" role="menu" aria-label="Subtitles">
                 <button
-                  class:active={subtitleLanguage === "off"}
+                  class:active={subtitleId === "off"}
                   role="menuitemradio"
-                  aria-checked={subtitleLanguage === "off"}
+                  aria-checked={subtitleId === "off"}
                   onclick={() => setSubtitle("off")}
                 >
                   Off
                 </button>
-                {#each plan.subtitles as subtitle (subtitle.url)}
+                {#each subtitleTracks as subtitle (subtitle.id)}
                   <button
-                    class:active={subtitleLanguage === subtitle.language}
+                    class:active={subtitleId === subtitle.id}
                     role="menuitemradio"
-                    aria-checked={subtitleLanguage === subtitle.language}
-                    onclick={() => setSubtitle(subtitle.language)}
+                    aria-checked={subtitleId === subtitle.id}
+                    onclick={() => setSubtitle(subtitle.id)}
                   >
                     {subtitle.label}
                   </button>
@@ -1439,6 +1491,15 @@
     height: 100%;
     background: #000;
     object-fit: contain;
+  }
+
+  .video::cue {
+    background-color: rgb(18 14 10 / 0.86);
+    color: #f7efe2;
+    font-family: Inter, sans-serif;
+    font-size: clamp(1rem, 1.7vw, 1.3rem);
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgb(0 0 0 / 0.85);
   }
 
   .vignette {

@@ -56,7 +56,7 @@ Paid services are never embedded, scraped or resolved. Marquee opens the officia
 Playable in Marquee:
 
 - Jellyfin direct streams that the WebView can play: MP4, M4V and WebM with H.264 or VP9 and AAC or Opus.
-- Plex direct streams in the same containers, or a Plex HLS transcode when the file falls outside that matrix.
+- Plex direct streams in the same containers, or a Plex HLS transcode when the file falls outside that matrix. Plex text subtitle tracks work on both paths.
 - Public-domain films from the Internet Archive.
 - The built-in browser samples used for player checks.
 
@@ -107,7 +107,7 @@ The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo cata
 
 Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, resume, timeline, scrobble and stop. Still open: live Jellyfin verification, Plex PIN/JWT sign-in and search, hls.js level selection and Plex subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
+Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, resume, timeline, scrobble and stop. Still open: live Jellyfin verification, Plex PIN/JWT sign-in and search, hls.js level selection and Plex image subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 

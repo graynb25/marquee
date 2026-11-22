@@ -31,7 +31,10 @@ Server 1.43.5 on Windows now verifies the whole path: both generated movie
 items browse, direct MP4 and an MKV/MPEG-2/AC3 HLS transcode play, timeline
 progress, scrobble and stop work. That test found that Plex JSON names item
 arrays `Metadata`; the client now accepts `Video`, `Directory` and `Metadata`.
-TMDB posters, backdrops, stills and provider marks
+Plex text subtitle tracks now travel in both plans. The proxy reads
+`/library/streams/<id>`, converts SRT to WebVTT and returns a token-free URL.
+The player fetches the VTT into a same-origin blob track, so both direct play
+and HLS show the track. TMDB posters, backdrops, stills and provider marks
 resolve through a Rust disk cache, are resized and written as WebP, and load
 through the Tauri asset protocol on repeat views. Settings shows the cache
 count, size, 512 MB limit and oldest entry.
@@ -65,7 +68,7 @@ libmpv remains the next advanced-format step.
   loaded on demand, and the startup bundle stays at 430 kB
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 242 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 247 passed, 1 ignored live TMDB smoke test
 - Plex client and service: token header, client id, root and identity info,
   section listing, movie items, season children, show `allLeaves`, TEXT rating
   keys, JSON and XML parsing, bad token, redirect and server error mapping,
@@ -89,6 +92,12 @@ libmpv remains the next advanced-format step.
   transcode of MKV/MPEG-2/AC3 with `start.m3u8`, the child playlist, 16 TS
   segments, hls.js playback, timeline reports, stop on back, completion at
   45/45, scrobble, and a terminated Plex transcode session
+- Plex text subtitles: `streamType=3` mapping with `plex-<id>` ids, image codec
+  skip, forced label, `/library/streams/<id>` path rule, SRT to WebVTT
+  conversion, `text/vtt` response and token header with no token in the URL.
+  Against the real Plex 1.43.5 server, both the direct MP4 and the HLS MKV
+  played with the English track shown, 3 cues loaded, Off disabled it, and the
+  WebView had no console errors
 - Plex URL policy: public HTTPS, LAN grant, credentials and query rejection,
   token shape, and token redaction pass offline
 - Proxy: Jellyfin and Plex header injection, Plex image and media part path
@@ -894,9 +903,9 @@ Reference screenshots live in `docs/screenshots/`:
 - Jellyfin transcoding, HLS level selection and subtitle burn-in. A Jellyfin
   file outside the direct-play matrix opens in Jellyfin. Plex HLS transcodes
   play a whole file; there is no hls.js level picker beyond the one
-  `Transcoded` option. Plex PIN/JWT sign-in and Plex search are not implemented.
-  Plex text subtitle tracks are not wired yet; a Plex plan with none simply
-  shows no subtitle menu. No paid service is played or embedded.
+  `Transcoded` option. Plex text subtitle tracks work; Plex image subtitles
+  such as PGS and VOBSUB and burn-in are not wired. Plex PIN/JWT sign-in and
+  Plex search are not implemented. No paid service is played or embedded.
 - Plex HLS resume is only as good as the server. Marquee sends the Plex
   `offset` and also seeks after metadata when the timeline starts at zero. If
   Plex honors neither, the transcode starts at zero; local progress and
@@ -924,9 +933,8 @@ Reference screenshots live in `docs/screenshots/`:
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
-- Plex search, Plex next-up and Plex text subtitle tracks. Plex browse does not
-  accept a query yet; the command returns a typed message that Plex search is
-  not wired yet.
+- Plex search and Plex next-up. Plex browse does not accept a query yet; the
+  command returns a typed message that Plex search is not wired yet.
 - Jellyfin and Plex image caching. Server posters and stills use the loopback
   proxy and are fetched again on each view. Only TMDB artwork is written to the
   disk cache, and a proxy failure falls back to the designed title artwork.

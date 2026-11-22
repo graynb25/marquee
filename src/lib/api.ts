@@ -428,6 +428,7 @@ export interface HistoryClearResult {
 export type PlaybackKind = "mp4" | "webm" | "hls";
 
 export interface PlaybackSubtitle {
+  id: string;
   language: string;
   label: string;
   url: string;

@@ -54,6 +54,8 @@ pub enum PlaybackKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackSubtitle {
+    /// Stable id for selecting one track. Two tracks can share a language.
+    pub id: String,
     pub language: String,
     pub label: String,
     pub url: String,
@@ -221,9 +223,11 @@ pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<P
     let subtitles = source
         .subtitles
         .iter()
-        .map(|(language, label, url)| {
+        .enumerate()
+        .map(|(index, (language, label, url))| {
             validate_https_url(url, "The subtitle link", MEDIA_HOSTS)?;
             Ok(PlaybackSubtitle {
+                id: format!("builtin-{index}"),
                 language: (*language).to_string(),
                 label: (*label).to_string(),
                 url: (*url).to_string(),

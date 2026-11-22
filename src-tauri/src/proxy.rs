@@ -21,14 +21,15 @@ use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
 use crate::plex::client::{
-    plex_image_path_allowed, plex_media_path_allowed, safe_rating_key, safe_transcode_session,
-    TOKEN_HEADER as PLEX_TOKEN_HEADER,
+    plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed, safe_rating_key,
+    safe_transcode_session, TOKEN_HEADER as PLEX_TOKEN_HEADER,
 };
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const TOKEN_BYTES: usize = 32;
 
@@ -85,7 +86,11 @@ impl ProxyAuth {
     fn path_allowed(self, path: &str) -> bool {
         match self {
             Self::Jellyfin => jellyfin_path_allowed(path),
-            Self::Plex => plex_image_path_allowed(path) || plex_media_path_allowed(path),
+            Self::Plex => {
+                plex_image_path_allowed(path)
+                    || plex_media_path_allowed(path)
+                    || plex_subtitle_path_allowed(path)
+            }
         }
     }
 }
@@ -431,6 +436,13 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
         if transcode_kind == Some(PlexTranscodeKind::Stop) && response.status().is_success() {
             state.set_transcode_session(None);
+        }
+
+        if state.auth == ProxyAuth::Plex
+            && plex_subtitle_path_allowed(rest)
+            && response.status().is_success()
+        {
+            return forward_subtitle(response, head, permit).await;
         }
 
         let playlist = transcode_kind.is_some() && response_is_playlist(&response, rest);
@@ -981,6 +993,118 @@ fn clean_transcode_query(query: &str) -> String {
     serializer.finish()
 }
 
+async fn forward_subtitle(
+    response: reqwest::Response,
+    head: bool,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let _permit = permit;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = forwarded_headers(&response);
+    headers.remove(CONTENT_LENGTH);
+    headers.remove("content-encoding");
+    headers.remove("content-range");
+    headers.remove("accept-ranges");
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/vtt; charset=utf-8"),
+    );
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SUBTITLE_BYTES)
+    {
+        return plain(StatusCode::BAD_GATEWAY, "The Plex subtitle is too large.");
+    }
+    if head {
+        return build_response(status, headers, Body::empty());
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, "The subtitle request failed."),
+    };
+    if bytes.len() as u64 > MAX_SUBTITLE_BYTES {
+        return plain(StatusCode::BAD_GATEWAY, "The Plex subtitle is too large.");
+    }
+    let text = match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => text,
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, "The Plex subtitle is not text."),
+    };
+    let Some(vtt) = srt_to_vtt(&text) else {
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "The Plex subtitle is not WebVTT or SRT.",
+        );
+    };
+    if let Ok(length) = HeaderValue::from_str(&vtt.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, length);
+    }
+    build_response(status, headers, Body::from(vtt))
+}
+
+/// Plex serves text subtitles as SRT and does not convert them to WebVTT at the
+/// stream endpoint. Convert the simple SRT cue shape here and pass WebVTT
+/// through unchanged. A body with no cues is rejected instead of returning a
+/// blank track.
+fn srt_to_vtt(body: &str) -> Option<String> {
+    let text = body
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let trimmed = text.trim_start();
+    if trimmed.to_ascii_uppercase().starts_with("WEBVTT") {
+        let mut output = trimmed.to_string();
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        return Some(output);
+    }
+    let mut cues = Vec::new();
+    for block in text.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let start = if lines[0]
+            .trim()
+            .chars()
+            .all(|character| character.is_ascii_digit())
+            && lines.len() > 1
+        {
+            1
+        } else {
+            0
+        };
+        let Some(time) = lines.get(start) else {
+            continue;
+        };
+        let time_parts: Vec<&str> = time.split_whitespace().collect();
+        if time_parts.len() < 3 || time_parts[1] != "-->" {
+            continue;
+        }
+        // Keep the cue above the player's control bar. SRT coordinates are
+        // dropped; the two timestamps are the only portable settings.
+        let mut cue = format!(
+            "{} --> {} line:85%",
+            time_parts[0].replace(',', "."),
+            time_parts[2].replace(',', ".")
+        );
+        for line in &lines[start + 1..] {
+            cue.push('\n');
+            cue.push_str(line);
+        }
+        cues.push(cue);
+    }
+    if cues.is_empty() {
+        return None;
+    }
+    Some(format!("WEBVTT\n\n{}\n", cues.join("\n\n")))
+}
+
 async fn forward_response(
     response: reqwest::Response,
     head: bool,
@@ -1259,6 +1383,10 @@ mod tests {
         assert!(ProxyAuth::Plex.path_allowed("library/metadata/123/art/1700000000"));
         assert!(ProxyAuth::Plex.path_allowed("library/parts/456/1700000000/film.mp4"));
         assert!(ProxyAuth::Plex.path_allowed("library/parts/456/film.webm"));
+        assert!(ProxyAuth::Plex.path_allowed("library/streams/5"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/streams/5.vtt"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/streams/5/extra"));
+        assert!(!ProxyAuth::Plex.path_allowed("library/streams/../5"));
         assert!(!ProxyAuth::Plex.path_allowed("library/metadata/123/children"));
         assert!(!ProxyAuth::Plex.path_allowed("library/sections/1/all"));
         assert!(!ProxyAuth::Plex.path_allowed("library/parts/456"));
@@ -1328,6 +1456,81 @@ mod tests {
             Some(PLEX_CLIENT_ID)
         );
         assert!(!proxy.public_base().contains("plex-secret-456"));
+    }
+
+    #[tokio::test]
+    async fn plex_subtitles_are_converted_to_webvtt() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/library/streams/5" {
+                Reply::bytes(
+                    200,
+                    "text/html",
+                    b"\xEF\xBB\xBF1\r\n00:00:01,000 --> 00:00:05,000\r\nHello\r\n\r\n2\r\n00:00:06,000 --> 00:00:08,000\r\nSecond\r\n"
+                        .to_vec(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let proxy = plex_session(server.base_url()).await;
+        let response = client()
+            .get(format!("{}/library/streams/5", proxy.public_base()))
+            .send()
+            .await
+            .expect("subtitle response");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/vtt; charset=utf-8")
+        );
+        let body = response.text().await.expect("subtitle body");
+        assert!(body.starts_with("WEBVTT\n\n"));
+        assert!(body.contains("00:00:01.000 --> 00:00:05.000 line:85%"));
+        assert!(body.contains("00:00:06.000 --> 00:00:08.000 line:85%"));
+        assert!(body.contains("Hello"));
+        assert!(!body.contains("00:00:01,000"));
+
+        let request = server.requests().pop().expect("subtitle request");
+        assert_eq!(
+            request.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-456")
+        );
+        assert!(!request.path.contains("plex-secret-456"));
+    }
+
+    #[tokio::test]
+    async fn plex_subtitle_paths_reject_escapes_and_extra_segments() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = plex_session(server.base_url()).await;
+        for path in [
+            "library/streams/5/extra",
+            "library/streams/5.vtt",
+            "library/streams/../5",
+            "library/streams/%2e%2e/5",
+        ] {
+            let response = client()
+                .get(format!("{}/{}", proxy.public_base(), path))
+                .send()
+                .await
+                .expect("bad subtitle path");
+            assert_eq!(response.status(), 400, "{path}");
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn srt_conversion_keeps_webvtt_and_rejects_plain_text() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nHi\n";
+        let vtt = srt_to_vtt(srt).expect("srt");
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.000 --> 00:00:02.000 line:85%"));
+        let passthrough =
+            srt_to_vtt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n").expect("webvtt");
+        assert_eq!(passthrough, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n");
+        assert!(srt_to_vtt("plain text").is_none());
     }
 
     #[tokio::test]

@@ -597,9 +597,10 @@ supply a URL, headers or a source id of its own.
 type PlaybackKind = "mp4" | "webm" | "hls";
 
 type PlaybackSubtitle = {
+  id: string;               // stable track id; two tracks can share a language
   language: string;
   label: string;
-  url: string;
+  url: string;              // proxied WebVTT URL, never a token-bearing URL
 };
 
 type PlaybackVariant = {
@@ -687,7 +688,8 @@ returns `JELLYFIN_TRANSCODE_REQUIRED`. A plan carries:
 - `url`: the selected default variant URL, kept as the top-level plan URL for
   backward compatibility.
 - `kind: "mp4"`, the selected source duration, title, year and proxied poster
-- subtitle tracks from the selected source as proxied WebVTT URLs
+- subtitle tracks from the selected source as proxied WebVTT URLs with a stable
+  track id, language and label
 - `serverId`, `itemId`, `playSessionId` and `resumePositionSec`
 
 Each variant URL is
@@ -722,6 +724,13 @@ title, year, duration, a proxied poster, the source page and the resume
 position. The Plex token is never copied into the plan or the URL. There is no
 Plex quality menu: the first compatible part is the one Source, and the player
 shows one option with "This source has one quality."
+
+The same plan carries every text subtitle stream (`streamType=3`) from the
+selected part, except image codecs such as PGS, VOBSUB and DVD subtitles. Each
+`PlaybackSubtitle` has a stable `plex-<streamId>` id, the language tag, the Plex
+display title and a proxy URL `/library/streams/<id>`. The proxy returns WebVTT.
+The HLS plan carries the text subtitle streams from `mediaIndex=0` and
+`partIndex=0` in the same shape. Image subtitles and burn-in are deferred.
 
 Resume compares the local `media_playback.updated_at` with the Plex
 `lastViewedAt`. The newer position wins. A completed local row, or a Plex item
@@ -769,9 +778,12 @@ exact stored server origin. A Jellyfin session accepts only `Items/`, `Videos/`
 and `Audio/` paths and sends `X-Emby-Token`. A Plex session accepts only
 `/library/metadata/<ratingKey>/thumb` or `/art` images, with an optional
 timestamp segment, and `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or
-`.webm` media parts, and sends `X-Plex-Token`. A Plex path with another id, a
-query string, a literal or encoded `..`, a backslash or another file extension
-is rejected before an upstream request is built.
+`.webm` media parts, and `/library/streams/<id>` text subtitles, and sends
+`X-Plex-Token`. The subtitle response is converted from SRT to WebVTT and
+returned as `text/vtt; charset=utf-8`; WebVTT bodies pass through unchanged.
+A Plex path with another id, a query string, a literal or encoded `..`, a
+backslash or another file extension is rejected before an upstream request is
+built.
 
 A Plex session also accepts one active transcode session. The allowed shapes are
 `/video/:/transcode/universal/start.m3u8` (or `start`) with a

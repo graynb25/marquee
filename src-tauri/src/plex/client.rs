@@ -72,10 +72,18 @@ pub struct PlexPlaybackPart {
     pub streams: Vec<PlexPlaybackStream>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PlexPlaybackStream {
+    pub id: Option<String>,
     pub stream_type: Option<i64>,
     pub codec: Option<String>,
+    pub language: Option<String>,
+    pub language_tag: Option<String>,
+    pub language_code: Option<String>,
+    pub title: Option<String>,
+    pub display_title: Option<String>,
+    pub key: Option<String>,
+    pub forced: bool,
     pub height: Option<i64>,
     pub bitrate: Option<i64>,
 }
@@ -725,16 +733,51 @@ fn playback_part(node: &Container) -> PlexPlaybackPart {
             .children_named(&["Stream"])
             .into_iter()
             .map(|stream| PlexPlaybackStream {
+                id: stream
+                    .attr("id")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
                 stream_type: stream.attr_i64("streamType"),
                 codec: stream
                     .attr("codec")
                     .map(str::to_string)
                     .filter(|value| !value.is_empty()),
+                language: stream
+                    .attr("language")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                language_tag: stream
+                    .attr("languageTag")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                language_code: stream
+                    .attr("languageCode")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                title: stream
+                    .attr("title")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                display_title: stream
+                    .attr("displayTitle")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                key: stream
+                    .attr("key")
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty()),
+                forced: stream_bool(stream, "forced"),
                 height: stream.attr_i64("height").filter(|value| *value > 0),
                 bitrate: stream.attr_i64("bitrate").filter(|value| *value > 0),
             })
             .collect(),
     }
+}
+
+fn stream_bool(node: &Container, name: &str) -> bool {
+    node.attr(name)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
 }
 
 fn played_percent(node: &Container, kind: &str) -> Option<f64> {
@@ -919,6 +962,40 @@ pub fn plex_media_path_allowed(path: &str) -> bool {
         .rsplit_once('.')
         .map(|(_, value)| value.to_ascii_lowercase());
     matches!(extension.as_deref(), Some("mp4" | "m4v" | "webm"))
+}
+
+/// Plex serves a text subtitle from `/library/streams/<id>`. The loopback proxy
+/// accepts only that shape and converts the SRT body to WebVTT before the
+/// WebView sees it.
+pub fn plex_subtitle_path_allowed(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.chars().any(|character| character.is_control())
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return false;
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    segments.len() == 3
+        && segments[0] == "library"
+        && segments[1] == "streams"
+        && safe_rating_key(segments[2])
 }
 
 /// The Plex web item page for one stored server. The token is never part of
@@ -1527,6 +1604,18 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_paths_are_narrow() {
+        assert!(plex_subtitle_path_allowed("library/streams/5"));
+        assert!(plex_subtitle_path_allowed("/library/streams/5"));
+        assert!(!plex_subtitle_path_allowed("library/streams/5.vtt"));
+        assert!(!plex_subtitle_path_allowed("library/streams/5/extra"));
+        assert!(!plex_subtitle_path_allowed("library/streams/../5"));
+        assert!(!plex_subtitle_path_allowed("library/streams/%2e%2e/5"));
+        assert!(!plex_subtitle_path_allowed("library/streams/5?format=vtt"));
+        assert!(!plex_subtitle_path_allowed("library/metadata/5/thumb"));
+    }
+
+    #[test]
     fn web_item_url_is_token_free() {
         let url =
             plex_web_url("http://192.168.1.20:32400/plex", "machine-1", "1001").expect("web url");
@@ -1558,7 +1647,10 @@ mod tests {
                                    "container":"mkv","duration":7200000,
                                    "Stream":[
                                      {"streamType":1,"codec":"hevc","height":2160},
-                                     {"streamType":2,"codec":"ac3"}
+                                     {"streamType":2,"codec":"ac3"},
+                                     {"id":31,"streamType":3,"codec":"srt","language":"English",
+                                      "languageTag":"en","languageCode":"eng",
+                                      "displayTitle":"English","key":"/library/streams/31"}
                                    ]}]
                         },{
                           "id":12,"container":"mp4","duration":7200000,"bitrate":8000,
@@ -1597,6 +1689,13 @@ mod tests {
             item.media[1].parts[0].streams[1].codec.as_deref(),
             Some("aac")
         );
+        let subtitle = &item.media[0].parts[0].streams[2];
+        assert_eq!(subtitle.id.as_deref(), Some("31"));
+        assert_eq!(subtitle.stream_type, Some(3));
+        assert_eq!(subtitle.codec.as_deref(), Some("srt"));
+        assert_eq!(subtitle.language_tag.as_deref(), Some("en"));
+        assert_eq!(subtitle.display_title.as_deref(), Some("English"));
+        assert_eq!(subtitle.key.as_deref(), Some("/library/streams/31"));
         let request = server.requests().pop().expect("request");
         assert_eq!(
             request.headers.get("x-plex-token").map(String::as_str),
