@@ -12,11 +12,17 @@ use crate::media_server_url::is_private_host;
 /// rejected before it can fill memory.
 pub const MAX_MANIFEST_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Cap for one meta response. Meta JSON is small and stays in memory.
+pub const MAX_META_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Timeout for one meta request in seconds.
+pub const META_TIMEOUT_SECS: u64 = 5;
+
 /// Maximum redirect hops followed when fetching a manifest. Every hop is
 /// rechecked against the manifest URL policy.
 pub const MAX_REDIRECTS: usize = 3;
 
-const ALLOWED_RESOURCES: &[&str] = &["catalog", "meta", "stream", "subtitles"];
+const ALLOWED_RESOURCES: &[&str] = &["catalog", "meta", "stream", "subtitles", "addon_catalog"];
 const ALLOWED_TYPES: &[&str] = &["movie", "series"];
 
 /// A manifest that passed every static check. The raw JSON travels with it so
@@ -240,9 +246,12 @@ pub fn validate_manifest(json: &Value, raw: &str) -> AppResult<ValidatedManifest
         .get("resources")
         .ok_or_else(|| AppError::extension_invalid("That addon manifest lists no resources."))?;
     let (resources, mut prefixes) = parse_resources(resources_value)?;
-    if !resources.iter().any(|name| name == "stream") {
+    let has_usable = resources
+        .iter()
+        .any(|name| name == "catalog" || name == "meta" || name == "stream" || name == "subtitles");
+    if !has_usable {
         return Err(AppError::extension_invalid(
-            "That addon offers no streams. Only stream addons can be added.",
+            "That addon offers no catalogue, metadata, streams or subtitles.",
         ));
     }
 
@@ -442,6 +451,147 @@ pub fn addon_base_url(manifest_url: &Url) -> String {
     base.trim_end_matches('/').to_string()
 }
 
+/// Build the meta endpoint for one addon base URL.
+pub fn meta_url_for(base: &str, stremio_type: &str, item_id: &str) -> String {
+    let base = base.trim_end_matches('/');
+    format!("{base}/meta/{stremio_type}/{item_id}.json")
+}
+
+/// True when the stored resources include a stream resource.
+pub fn has_stream_resource(resources: &[String]) -> bool {
+    resources.iter().any(|name| name == "stream")
+}
+
+/// True when the stored resources include a meta resource.
+pub fn has_meta_resource(resources: &[String]) -> bool {
+    resources.iter().any(|name| name == "meta")
+}
+
+/// Build a shared HTTP client for meta lookups. Timeout is 5 seconds and
+/// no redirects are followed here. Redirects are handled manually.
+pub fn meta_client(version: &str) -> AppResult<Client> {
+    Client::builder()
+        .user_agent(format!("Marquee/{version}"))
+        .timeout(Duration::from_secs(META_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(META_TIMEOUT_SECS))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| AppError::internal("The addon network client could not start."))
+}
+
+/// Fetch one addon meta document. Only public HTTPS origins pass. Every
+/// redirect hop is rechecked with the same policy as manifests.
+pub async fn fetch_meta_json(
+    http: &Client,
+    base: &str,
+    stremio_type: &str,
+    item_id: &str,
+) -> AppResult<Value> {
+    let start = meta_url_for(base, stremio_type, item_id);
+    let mut url = validate_manifest_url(&start)
+        .map_err(|_| AppError::extension_invalid("That addon meta link is not usable."))?;
+    let mut hops = 0;
+    loop {
+        let response = http
+            .get(url.clone())
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    AppError::new(
+                        crate::error::ErrorCode::NetworkTimeout,
+                        "That addon did not answer in time.",
+                    )
+                } else {
+                    AppError::new(
+                        crate::error::ErrorCode::NetworkError,
+                        "The addon request failed.",
+                    )
+                }
+            })?;
+        let status = response.status();
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| AppError::extension_invalid("That addon redirect has no target."))?
+                .to_string();
+            url = next_redirect_url(&url, &location, hops)?;
+            hops += 1;
+            continue;
+        }
+        if status != StatusCode::OK {
+            return Err(AppError::extension_invalid(
+                "That addon did not return metadata.",
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_META_BYTES)
+        {
+            return Err(AppError::extension_invalid(
+                "That addon metadata is too large.",
+            ));
+        }
+        let body = read_capped_meta(response).await?;
+        let json: Value = serde_json::from_slice(&body)
+            .map_err(|_| AppError::extension_invalid("That addon metadata is not JSON."))?;
+        return Ok(json);
+    }
+}
+
+async fn read_capped_meta(response: reqwest::Response) -> AppResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| AppError::extension_invalid("That addon response failed."))?;
+        if out.len() as u64 + chunk.len() as u64 > MAX_META_BYTES {
+            return Err(AppError::extension_invalid(
+                "That addon metadata is too large.",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Parse an IMDb id from a meta response. Checks meta.imdb_id, meta.id,
+/// imdb_id and id in order. Returns None when no valid tt id is present.
+pub fn parse_meta_imdb_id(body: &Value) -> Option<String> {
+    if let Some(meta) = body.get("meta") {
+        for key in ["imdb_id", "id"] {
+            if let Some(candidate) = meta.get(key).and_then(Value::as_str) {
+                if is_imdb_id(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    for key in ["imdb_id", "id"] {
+        if let Some(candidate) = body.get(key).and_then(Value::as_str) {
+            if is_imdb_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_imdb_id(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() < 3 || trimmed.len() > 32 {
+        return false;
+    }
+    let (prefix, digits) = trimmed.split_at(2);
+    if prefix != "tt" {
+        return false;
+    }
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +658,58 @@ mod tests {
     }
 
     #[test]
+    fn manifest_accepts_catalog_plus_meta_without_stream() {
+        let json = serde_json::json!({
+            "id": "com.example.catalog",
+            "name": "Example Catalog",
+            "version": "1.0.0",
+            "resources": ["catalog", "meta"],
+            "types": ["movie", "series"],
+            "idPrefixes": ["tt"]
+        });
+        let validated = validate_manifest(&json, "{}").expect("catalog plus meta");
+        assert!(validated.resources.contains(&"catalog".to_string()));
+        assert!(validated.resources.contains(&"meta".to_string()));
+        assert!(!has_stream_resource(&validated.resources));
+        assert!(has_meta_resource(&validated.resources));
+
+        let cinemeta = serde_json::json!({
+            "id": "com.example.cinemeta",
+            "name": "Example Cinemeta",
+            "version": "3.0.14",
+            "resources": ["catalog", "meta", "addon_catalog"],
+            "types": ["movie", "series"],
+            "idPrefixes": ["tt"]
+        });
+        let validated = validate_manifest(&cinemeta, "{}").expect("cinemeta shape");
+        assert!(!has_stream_resource(&validated.resources));
+    }
+
+    #[test]
+    fn meta_url_shape_is_stable() {
+        assert_eq!(
+            meta_url_for("https://addons.example.com/", "movie", "tt0371746"),
+            "https://addons.example.com/meta/movie/tt0371746.json"
+        );
+        assert_eq!(
+            meta_url_for("https://addons.example.com/sub/", "series", "tmdb:1726"),
+            "https://addons.example.com/sub/meta/series/tmdb:1726.json"
+        );
+    }
+
+    #[test]
+    fn meta_imdb_parsing_fills_imdb() {
+        let body = serde_json::json!({
+            "meta": {"id": "tt0371746", "imdb_id": "tt0371746", "moviedb_id": 1726}
+        });
+        assert_eq!(parse_meta_imdb_id(&body).as_deref(), Some("tt0371746"));
+        let bare = serde_json::json!({"imdb_id": "tt0944947"});
+        assert_eq!(parse_meta_imdb_id(&bare).as_deref(), Some("tt0944947"));
+        let bad = serde_json::json!({"meta": {"id": "tmdb:1726"}});
+        assert!(parse_meta_imdb_id(&bad).is_none());
+    }
+
+    #[test]
     fn manifest_validation_rejects_bad_id_version_resource_and_type() {
         let mut json = manifest_json();
         json["id"] = serde_json::json!("ab");
@@ -542,9 +744,11 @@ mod tests {
         );
 
         let mut json = manifest_json();
-        json["resources"] = serde_json::json!(["catalog"]);
+        json["resources"] = serde_json::json!(["addon_catalog"]);
         assert_eq!(
-            validate_manifest(&json, "{}").expect_err("no stream").code,
+            validate_manifest(&json, "{}")
+                .expect_err("catalog only list")
+                .code,
             ErrorCode::ExtensionInvalid
         );
 

@@ -43,12 +43,18 @@ pub struct StremioStreamsInput {
 
 /// Combined stream entries across every enabled addon. Playable entries come
 /// first. Handoff entries carry only an external URL for the browser.
+/// Queried addons are stream capable addons that were asked. Catalog only
+/// addons were skipped and never return streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StremioStreamsResult {
     pub video_id: String,
     pub stremio_type: String,
     pub streams: Vec<StremioStreamItem>,
+    #[serde(default)]
+    pub queried_addons: Vec<String>,
+    #[serde(default)]
+    pub catalog_only_addons: Vec<String>,
 }
 
 /// Plan input from the WebView. The addon id and the video id from a prior
@@ -177,9 +183,12 @@ impl StremioService {
     }
 
     /// Resolve streams for a local title across every enabled addon. The title
-    /// id maps to a stored IMDb id; episodes append season and episode. At most
-    /// four addons run at once inside one 8 second budget. Playable entries
-    /// sort first. Playable addons also upsert one addon offer each.
+    /// id maps to a stored IMDb id; episodes append season and episode. When
+    /// no IMDb id is stored, enabled meta addons are asked for one and the
+    /// result is cached. Only stream addons are queried. Catalog only addons
+    /// are skipped with an info log. At most four addons run at once inside
+    /// one 8 second budget. Playable entries sort first. Playable addons
+    /// also upsert one addon offer each.
     pub async fn streams(&self, input: StremioStreamsInput) -> AppResult<StremioStreamsResult> {
         let title_id = input.title_id.trim().to_string();
         if title_id.is_empty() || title_id.len() > 256 {
@@ -187,22 +196,17 @@ impl StremioService {
         }
         let season = input.season;
         let episode = input.episode;
-        let (internal_id, kind, imdb_id) = self
+        let (internal_id, kind, mut imdb_id, tmdb_id) = self
             .db
             .run(move |conn| {
                 let internal = catalog::resolve_title_id(conn, &title_id)?;
                 let kind = stremio::title_kind(conn, internal)?;
                 let imdb = stremio::imdb_id_for_title(conn, internal)?;
-                Ok::<_, AppError>((internal, kind, imdb))
+                let tmdb = stremio::tmdb_id_for_title(conn, internal)?;
+                Ok::<_, AppError>((internal, kind, imdb, tmdb))
             })
             .await?;
         let stremio_type = resolve::stremio_type_for_title_kind(&kind)?;
-        let Some(imdb) = imdb_id else {
-            return Err(AppError::validation(
-                "That title has no IMDb id yet, so no addon stream can be matched.",
-            ));
-        };
-        let video_id = resolve::video_id_for(&imdb, stremio_type, season, episode)?;
 
         let addons: Vec<StremioAddonRecord> = self
             .db
@@ -213,17 +217,57 @@ impl StremioService {
                     .collect())
             })
             .await?;
-        if addons.is_empty() {
+
+        if imdb_id.is_none() {
+            let found = self
+                .lookup_meta_imdb(&addons, stremio_type, tmdb_id.as_deref())
+                .await?;
+            if let Some(imdb) = found {
+                let imdb_clone = imdb.clone();
+                self.db
+                    .run(move |conn| stremio::cache_imdb_id(conn, internal_id, &imdb_clone))
+                    .await?;
+                imdb_id = Some(imdb);
+            }
+        }
+        let Some(imdb) = imdb_id else {
+            return Err(AppError::validation(
+                "That title has no IMDb id yet, so no addon stream can be matched.",
+            ));
+        };
+        let video_id = resolve::video_id_for(&imdb, stremio_type, season, episode)?;
+
+        let (stream_addons, catalog_only_names) = split_stream_addons(&addons);
+        if !catalog_only_names.is_empty() {
+            let db = self.db.clone();
+            let names = catalog_only_names.clone();
+            let ids: Vec<String> = addons
+                .iter()
+                .filter(|row| !client::has_stream_resource(&resources_for(row)))
+                .map(|row| row.id.clone())
+                .collect();
+            db.run(move |conn| {
+                for (addon_id, name) in ids.iter().zip(names.iter()) {
+                    let message = format!("{name} is catalog only, so it never returns streams.");
+                    let _ = stremio::insert_log(conn, addon_id, "info", &message);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        if stream_addons.is_empty() {
             return Ok(StremioStreamsResult {
                 video_id,
                 stremio_type: stremio_type.to_string(),
                 streams: Vec::new(),
+                queried_addons: Vec::new(),
+                catalog_only_addons: catalog_only_names,
             });
         }
 
         let http = resolve::streams_client(&self.version)?;
         let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_ADDONS));
-        let jobs = addons.iter().map(|addon| {
+        let jobs = stream_addons.iter().map(|addon| {
             let http = http.clone();
             let permit_source = Arc::clone(&semaphore);
             let base = client::addon_base_url(
@@ -280,7 +324,7 @@ impl StremioService {
         let playable_addons: Vec<(String, String)> = {
             use std::collections::{HashMap, HashSet};
             let mut names: HashMap<String, String> = HashMap::new();
-            for addon in &addons {
+            for addon in &stream_addons {
                 names.insert(addon.id.clone(), addon.name.clone());
             }
             let mut seen = HashSet::new();
@@ -334,7 +378,51 @@ impl StremioService {
             video_id,
             stremio_type: stremio_type.to_string(),
             streams,
+            queried_addons: stream_addons.iter().map(|row| row.id.clone()).collect(),
+            catalog_only_addons: catalog_only_names,
         })
+    }
+
+    async fn lookup_meta_imdb(
+        &self,
+        addons: &[StremioAddonRecord],
+        stremio_type: &str,
+        tmdb_id: Option<&str>,
+    ) -> AppResult<Option<String>> {
+        let mut meta_addons = Vec::new();
+        for addon in addons {
+            if client::has_meta_resource(&resources_for(addon)) {
+                meta_addons.push(addon.clone());
+            }
+        }
+        if meta_addons.is_empty() {
+            return Ok(None);
+        }
+        let mut candidates = Vec::new();
+        if let Some(tmdb) = tmdb_id.map(str::trim).filter(|value| !value.is_empty()) {
+            candidates.push(format!("tmdb:{tmdb}"));
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let http = client::meta_client(&self.version)?;
+        for addon in meta_addons {
+            let Ok(base_url) =
+                reqwest::Url::parse(&addon.manifest_url).map(|url| client::addon_base_url(&url))
+            else {
+                continue;
+            };
+            for candidate in &candidates {
+                if let Ok(body) =
+                    client::fetch_meta_json(&http, &base_url, stremio_type, candidate).await
+                {
+                    if let Some(imdb) = client::parse_meta_imdb_id(&body) {
+                        return Ok(Some(imdb));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Re-fetch the stored manifest and report whether the addon answers.
@@ -683,6 +771,23 @@ fn check_addon_id(value: &str) -> AppResult<String> {
     Ok(trimmed)
 }
 
+fn resources_for(row: &StremioAddonRecord) -> Vec<String> {
+    serde_json::from_str(&row.resources_json).unwrap_or_else(|_| Vec::new())
+}
+
+fn split_stream_addons(addons: &[StremioAddonRecord]) -> (Vec<StremioAddonRecord>, Vec<String>) {
+    let mut stream = Vec::new();
+    let mut catalog_only = Vec::new();
+    for addon in addons {
+        if client::has_stream_resource(&resources_for(addon)) {
+            stream.push(addon.clone());
+        } else {
+            catalog_only.push(addon.name.clone());
+        }
+    }
+    (stream, catalog_only)
+}
+
 fn record_for(manifest: &ValidatedManifest, manifest_url: &str, now: i64) -> StremioAddonRecord {
     StremioAddonRecord {
         id: manifest.id.clone(),
@@ -720,4 +825,41 @@ fn info_for(row: &StremioAddonRecord) -> AppResult<StremioAddonInfo> {
         installed_at: row.installed_at,
         updated_at: row.updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addon_row(id: &str, name: &str, resources: &str) -> StremioAddonRecord {
+        StremioAddonRecord {
+            id: id.to_string(),
+            manifest_url: "https://addons.example.com/manifest.json".to_string(),
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            manifest_json: "{}".to_string(),
+            resources_json: resources.to_string(),
+            types_json: "[\"movie\"]".to_string(),
+            prefixes_json: "[\"tt\"]".to_string(),
+            enabled: true,
+            installed_at: 100,
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn streams_skips_catalog_only() {
+        let addons = vec![
+            addon_row(
+                "com.example.catalog",
+                "Example Catalog",
+                "[\"catalog\", \"meta\"]",
+            ),
+            addon_row("com.example.streams", "Example Streams", "[\"stream\"]"),
+        ];
+        let (stream, catalog_only) = split_stream_addons(&addons);
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream[0].id, "com.example.streams");
+        assert_eq!(catalog_only, vec!["Example Catalog".to_string()]);
+    }
 }

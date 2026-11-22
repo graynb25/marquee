@@ -968,6 +968,8 @@ export interface StremioStreamsResult {
   videoId: string;
   stremioType: string;
   streams: StremioStreamItem[];
+  queriedAddons: string[];
+  catalogOnlyAddons: string[];
 }
 
 export type CatalogueTitle = Title & {
@@ -1302,6 +1304,8 @@ function previewStremioStreams(): StremioStreamsResult {
         subtitles: [],
       },
     ],
+    queriedAddons: [PREVIEW_STREMIO_ID],
+    catalogOnlyAddons: [],
   };
 }
 

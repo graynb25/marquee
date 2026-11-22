@@ -39,6 +39,14 @@
   const streams = $derived(result?.streams ?? []);
   const playableCount = $derived(streams.filter((item) => item.playable).length);
   const handoffCount = $derived(streams.filter((item) => !item.playable).length);
+  const queriedAddons = $derived(result?.queriedAddons ?? []);
+  const catalogOnlyAddons = $derived(result?.catalogOnlyAddons ?? []);
+  const emptyKind = $derived.by(() => {
+    if (streams.length > 0) return null;
+    if (queriedAddons.length === 0 && catalogOnlyAddons.length === 0) return "none";
+    if (queriedAddons.length === 0) return "catalog";
+    return "empty";
+  });
 
   $effect(() => {
     void load(titleId, season, episode);
@@ -140,11 +148,31 @@
     <div class="stremio-empty">
       <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
       <div>
-        <h4>No addon streams for this title</h4>
-        <p>
-          Enabled addons returned no playable file or web link. Add a Stremio
-          addon in Sources, or use an official handoff below.
-        </p>
+        {#if emptyKind === "catalog"}
+          <h4>Catalog only addon installed</h4>
+          <p>
+            {catalogOnlyAddons.join(", ")} is catalog only, so it never returns streams
+            in detail. Add a stream addon in Sources to get files or web links.
+          </p>
+        {:else if emptyKind === "none"}
+          <h4>No stream addon enabled</h4>
+          <p>
+            No enabled addon offers streams for this title. Add a Stremio addon
+            in Sources, or use an official handoff below.
+          </p>
+        {:else}
+          <h4>No addon streams for this title</h4>
+          <p>
+            Enabled addons returned no playable file or web link. The addon has
+            no stream for this video or returns torrents which Marquee drops.
+            Try another episode or use an official handoff below.
+          </p>
+        {/if}
+        {#if result}
+          <p class="stremio-meta num">
+            <span class="stremio-video">Video {result.videoId} ({result.stremioType})</span>
+          </p>
+        {/if}
       </div>
     </div>
   {:else}

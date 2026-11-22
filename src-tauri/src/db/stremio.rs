@@ -406,6 +406,39 @@ pub fn imdb_id_for_title(conn: &Connection, title_id: i64) -> AppResult<Option<S
     .map_err(Into::into)
 }
 
+/// The primary TMDB id stored for a local title. Used to build the meta
+/// lookup id when no IMDb id is stored yet.
+pub fn tmdb_id_for_title(conn: &Connection, title_id: i64) -> AppResult<Option<String>> {
+    conn.query_row(
+        "SELECT external_id FROM external_ids
+         WHERE title_id = ?1 AND source = 'tmdb' AND is_primary = 1 LIMIT 1",
+        [title_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Cache one IMDb id found through a meta addon. No new table is used.
+/// The row uses source imdb with an empty kind to match TMDB imports.
+pub fn cache_imdb_id(conn: &Connection, title_id: i64, imdb: &str) -> AppResult<()> {
+    let trimmed = imdb.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO external_ids
+           (title_id, source, external_id, kind, is_primary, confidence,
+            season_offset, episode_offset, updated_at)
+         VALUES (?1, 'imdb', ?2, '', 0, 1.0, 0, 0, ?3)
+         ON CONFLICT(source, external_id, kind) DO UPDATE SET
+           title_id = excluded.title_id,
+           updated_at = excluded.updated_at",
+        rusqlite::params![title_id, trimmed, crate::db::now_secs()],
+    )?;
+    Ok(())
+}
+
 /// The local title kind: movie, series or anime. Anime maps to the Stremio
 /// series type.
 pub fn title_kind(conn: &Connection, title_id: i64) -> AppResult<String> {
@@ -695,5 +728,42 @@ mod tests {
             Ok(())
         })
         .expect("offers stay unique");
+    }
+
+    #[test]
+    fn meta_fallback_fills_imdb() {
+        let db = Db::open_in_memory().expect("db opens");
+        let title_id = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles
+                        (kind, title, sort_title, year, runtime_min, status,
+                         metadata_json, fetched_at, updated_at)
+                      VALUES ('movie', 'Iron Man', 'iron man', 2008, 126,
+                              'Released', '{}', 100, 100)",
+                    [],
+                )?;
+                let id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                        (title_id, source, external_id, kind, is_primary,
+                         confidence, season_offset, episode_offset, updated_at)
+                      VALUES (?1, 'tmdb', '1726', 'movie', 1, 1.0, 0, 0, 100)",
+                    [id],
+                )?;
+                Ok(id)
+            })
+            .expect("seed title");
+        db.with_conn(|conn| {
+            assert!(imdb_id_for_title(conn, title_id)?.is_none());
+            assert_eq!(tmdb_id_for_title(conn, title_id)?.as_deref(), Some("1726"));
+            cache_imdb_id(conn, title_id, "tt0371746")?;
+            assert_eq!(
+                imdb_id_for_title(conn, title_id)?.as_deref(),
+                Some("tt0371746")
+            );
+            Ok(())
+        })
+        .expect("meta fallback fills imdb");
     }
 }

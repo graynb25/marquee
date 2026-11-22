@@ -171,7 +171,11 @@
       stremioSheetPreview = false;
       manifestUrl = "";
       manifestError = "";
-      stremioMessage = `Installed ${installed.name} v${installed.version}. It is enabled and will be queried for streams.`;
+      if (installed.resources.includes("stream")) {
+        stremioMessage = `Installed ${installed.name} v${installed.version}. It is enabled and will be queried for streams.`;
+      } else {
+        stremioMessage = `Installed ${installed.name} v${installed.version}. It is catalog only, so it never returns streams in detail.`;
+      }
       stremioTone = "success";
     } catch (error) {
       stremioInstallError = describeApiError(error);
@@ -601,6 +605,10 @@
       return value;
     }
   }
+
+  function isCatalogOnly(addon: StremioAddonInfo): boolean {
+    return !addon.resources.includes("stream");
+  }
 </script>
 
 <div class="page">
@@ -825,7 +833,7 @@
         <div class="panel-head">
           <div>
             <h2 id="stremio-title">Stremio addons</h2>
-            <p>Stream addons by manifest URL. Disabled addons are never queried.</p>
+            <p>Stream and catalog addons by manifest URL. Catalog only addons never return streams. Disabled addons are never queried.</p>
           </div>
           <span class="state-summary num">
             {stremioAddons.length} {stremioAddons.length === 1 ? "addon" : "addons"}
@@ -908,6 +916,9 @@
                   <div class="extension-title-row">
                     <h3 id={`stremio-${addon.id}`}>{addon.name}</h3>
                     <span class="trust-badge">Unsigned</span>
+                    {#if isCatalogOnly(addon)}
+                      <span class="enabled-badge">Catalog only</span>
+                    {/if}
                     <span class="enabled-badge" class:on={addon.enabled}>
                       {addon.enabled ? "Enabled" : "Disabled"}
                     </span>
@@ -936,6 +947,11 @@
                       <span class="chip legal">No id prefix limit</span>
                     {/if}
                   </div>
+                  {#if isCatalogOnly(addon)}
+                    <p class="panel-note desktop-note">
+                      Catalog only. It never returns streams in detail.
+                    </p>
+                  {/if}
                 </div>
               </div>
 

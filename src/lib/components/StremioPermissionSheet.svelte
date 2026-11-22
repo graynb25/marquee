@@ -121,9 +121,9 @@
           <h3 id="honesty-title">This addon is not verified.</h3>
           <p id="stremio-permission-intro">
             {#if preview}
-              Preview data. In the desktop app, Marquee fetches the manifest from the URL you entered, checks that it offers streams, and stores only the addon id, name, version and manifest text. No publisher signature or review is attached.
+              Preview data. In the desktop app, Marquee fetches the manifest from the URL you entered, checks that it offers catalogue, metadata, streams or subtitles, and stores only the addon id, name, version and manifest text. No publisher signature or review is attached.
             {:else}
-              Marquee will fetch the manifest from the URL you entered, check that it offers streams, and store only the addon id, name, version and manifest text. No publisher signature or review is attached.
+              Marquee will fetch the manifest from the URL you entered, check that it offers catalogue, metadata, streams or subtitles, and store only the addon id, name, version and manifest text. No publisher signature or review is attached.
             {/if}
             The manifest URL below is the only address Marquee contacts for setup.
           </p>
@@ -139,7 +139,7 @@
         <dl class="fact-grid">
           <div><dt>Trust</dt><dd>Unsigned</dd></div>
           <div><dt>Manifest host</dt><dd class="mono">{host}</dd></div>
-          <div><dt>Resources</dt><dd>Stream only</dd></div>
+          <div><dt>Resources</dt><dd>Catalogue, meta, stream or subtitles</dd></div>
           <div><dt>Types</dt><dd>Movie and series</dd></div>
           <div><dt>Id prefixes</dt><dd class="mono">Shown after install</dd></div>
           <div><dt>Storage</dt><dd>SQLite row, no tokens</dd></div>
@@ -147,7 +147,7 @@
           <div><dt>Enabled</dt><dd>On after you consent</dd></div>
         </dl>
         <p class="list-note">
-          After install, the addon row shows its real resources, types and id prefixes from the fetched manifest. A disabled addon is never queried.
+          After install, the addon row shows its real resources, types and id prefixes from the fetched manifest. A disabled addon is never queried. A catalog only addon never returns streams in detail.
         </p>
       </section>
 
