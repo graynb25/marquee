@@ -332,9 +332,9 @@ otherwise.
    play, HLS start, child playlist, segments, offset resume, timeline, scrobble,
    stop on back, stop on end and text subtitles on both paths. Plex short-code
    sign-in is implemented; verify one real linked completion. Add Plex image
-   subtitle burn-in, then verify a real failed transcode start and an XML-only
-   server. Plex HLS returns one variant, so an hls.js level picker has nothing
-   to select.
+   subtitle burn-in, then verify an XML-only server. A real failed start now
+   shows the fallback. Plex HLS returns one variant, so an hls.js level picker
+   has nothing to select.
 2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
    the transcode panel against a real Jellyfin server.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
@@ -390,6 +390,8 @@ otherwise.
 - Plex short-code sign-in has offline auth tests and a real code display, but
   the linked completion was interrupted by an app restart. Verify one real link
   before treating it as fully proven.
+- A Plex transcode that returns a playlist but no segment now falls back after
+  30 seconds. An XML-only Plex server is still unverified.
 - No extension rollback generation, signed registry, revocation or developer
   `local` trust. Local `.mqx` install, same-id update, enable, disable and remove
   are implemented. The desktop install flow has not been exercised through a

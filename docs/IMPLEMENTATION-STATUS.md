@@ -109,6 +109,10 @@ libmpv remains the next advanced-format step.
 - Plex HLS resume: with a saved 20 second position, the transcode start carried
   `offset=20`, the player started at 20.25 seconds and showed "Resumed from
   0:20" with no media errors
+- Plex failed start: with the transcode test file hidden, the player showed
+  "This file needs transcoding" and Open in Plex with no console errors. After
+  restoring the file and rescanning, the item played. A 30 second HLS startup
+  timeout now catches a playlist that never produces a playable segment
 - Plex PIN sign-in: PIN start, pending poll, auth token parsing, owned resource
   filtering, connection preference, private HTTP grant and token redaction pass
   offline. The Settings panel showed a real 4 character code and waited for the
@@ -952,8 +956,8 @@ Reference screenshots live in `docs/screenshots/`:
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
   matches for library series and anime, capped at 40 titles per request.
 - Plex next-up. Plex search is implemented and capped at 100 titles. One real
-  linked Plex sign-in completion, a real failed transcode start and an XML-only
-  Plex server are still unverified.
+  linked Plex sign-in completion and an XML-only Plex server are still
+  unverified.
 - Jellyfin and Plex image caching. Server posters and stills use the loopback
   proxy and are fetched again on each view. Only TMDB artwork is written to the
   disk cache, and a proxy failure falls back to the designed title artwork.

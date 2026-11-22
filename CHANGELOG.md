@@ -3,11 +3,51 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.86.0` is the 86th commit. It contains the Plex text subtitle and search
-commits below plus this release commit. The 0.83.0 section records the Plex JSON
-metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback, 0.72.0
-the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the
-sideload flow, and 0.55.0 the 54 commits before the first release.
+`0.89.0` is the 89th commit. It contains the Plex sign-in and transcode
+fallback commits below plus this release commit. The 0.86.0 section records Plex
+text subtitles and search, 0.83.0 the Plex JSON metadata fix, 0.81.0 Plex HLS
+transcoding, 0.76.0 Plex direct playback, 0.72.0 the My List fix, 0.70.0 Plex
+browsing, 0.66.0 the image cache, 0.62.0 the sideload flow, and 0.55.0 the 54
+commits before the first release.
+
+## 0.89.0 - 2026-11-21
+
+### Added
+
+- Plex short-code sign-in in Settings. The app shows a 4 character code, opens
+  plex.tv/link, polls for up to five minutes, reads the owned server resources
+  and connects the chosen server. The account token stays in Rust and only the
+  server access token is stored in Windows Credential Manager.
+- The sign-in panel has its own LAN grant. An HTTPS local connection is
+  preferred; a private HTTP connection needs the grant.
+
+### Fixed
+
+- A Plex transcode that returns a playlist but no playable segment now shows the
+  existing "This file needs transcoding" fallback after 30 seconds instead of
+  leaving the player at 0:00 forever.
+
+### Verified
+
+- With the transcode test file hidden, the player showed the fallback and the
+  Open in Plex action with no console errors. After restoring the file and
+  rescanning the Plex library, the same item played again.
+- Plex sign-in auth client tests cover PIN start, pending poll, token parsing,
+  owned resource filtering, connection preference, private HTTP grant and token
+  redaction. The Settings panel displayed a real code and waited for the link;
+  a real in-app linked completion is still pending.
+
+### Deferred
+
+- Plex image subtitles and burn-in, Plex next-up, a real in-app sign-in
+  completion, an XML-only Plex server, Jellyfin transcoding and libmpv.
+
+### Commit trail
+
+- `304691f` feat: add Plex short-code sign-in
+- `c31fca1` fix: show a fallback when a Plex transcode stalls
+
+The release commit adds this section and the version and README changes.
 
 ## 0.86.0 - 2026-11-21
 
