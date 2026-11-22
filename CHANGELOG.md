@@ -3,10 +3,47 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.81.0` is the 81st commit. It contains the four Plex HLS commits below plus
-this release commit. The 0.76.0 section records Plex direct playback, 0.72.0 the
-My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the sideload
-flow, and 0.55.0 the 54 commits before the first release.
+`0.83.0` is the 83rd commit. It contains the Plex JSON metadata fix below plus
+this release commit. The 0.81.0 section records Plex HLS transcoding, 0.76.0
+Plex direct playback, 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the
+image cache, 0.62.0 the sideload flow, and 0.55.0 the 54 commits before the
+first release.
+
+## 0.83.0 - 2026-11-21
+
+### Fixed
+
+- Plex JSON names item arrays `Metadata`. The client only looked for `Video` and
+  `Directory`, so a real Plex server reported the correct section count but
+  showed an empty library. Section items, item metadata, children, all leaves
+  and playback metadata now accept `Video`, `Directory` and `Metadata`.
+- The Plex client fixtures now use the real `Metadata` JSON shape.
+
+### Verified
+
+- A local Plex Media Server 1.43.5 on Windows, claimed as Marquee Test Server,
+  with two generated 45 second test clips under `D:\Data\Dev\PlexTest\Movies`.
+- Connection with a server token and an explicit LAN grant.
+- Movie library browse lists both items.
+- Direct play: MP4/H.264/AAC through the loopback proxy, 720p, timeline reports,
+  stop at 22 seconds and a saved local position.
+- HLS transcode: MKV/MPEG-2/AC3, `start.m3u8`, the child playlist, 16 TS
+  segments, hls.js playback, timeline reports, stop on back, completion at
+  45/45 and a Plex scrobble. The Plex transcode session ends when playback
+  stops.
+- The Plex token stays in Windows Credential Manager and the header. No token
+  appears in a plan, a proxy URL or a log line.
+
+### Deferred
+
+- hls.js level selection, Plex subtitle tracks and burn-in, Plex PIN/JWT sign-in
+  and Plex search.
+
+### Commit trail
+
+- `37443a9` fix: read Plex JSON metadata items
+
+The release commit adds this section and the version and README changes.
 
 ## 0.81.0 - 2026-11-21
 

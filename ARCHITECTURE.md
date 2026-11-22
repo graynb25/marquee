@@ -213,7 +213,8 @@ completion rule marks the film watched at 90 percent.
    `/library/sections/{key}/all`; a show reads
    `/library/metadata/{key}/allLeaves` for every episode. Responses are JSON
    when Plex returns it and XML otherwise, parsed into one neutral node shape.
-   Every `ratingKey` stays TEXT.
+   Plex JSON names item arrays `Metadata`, while XML uses `Video` or
+   `Directory`; the client accepts all three. Every `ratingKey` stays TEXT.
 4. Pages and section lists are cached in memory for 30 seconds and persisted to
    `media_items` with `library_type` on a section row. Section counts are stored
    on `media_servers`.
@@ -315,8 +316,9 @@ current commits, sets the version to the next commit count and syncs the files.
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
   Range forwarding, playback plans, quality selection, the Plex client and
-  section mapping, JSON and XML Plex parsing, Plex image and media part paths,
-  Plex direct-play selection, Plex HLS transcode plans, playlist rewriting,
+  section mapping, JSON and XML Plex parsing including `Metadata` item arrays,
+  Plex image and media part paths, Plex direct-play selection, Plex HLS
+  transcode plans, playlist rewriting,
   session-scoped transcode proxy paths, Range forwarding, transcode stop,
   resume merge, timeline and scrobble payloads, the image cache and the QuickJS
   host.

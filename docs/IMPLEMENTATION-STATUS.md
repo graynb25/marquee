@@ -26,7 +26,12 @@ that matrix starts a Plex universal HLS transcode through the same proxy and
 plays in the same player with hls.js. The transcode stops on end, back, unmount
 and a failed start. If the transcode cannot start or return a playlist, the
 player shows "This file needs transcoding" with a token-free Open in Plex
-button. Plex PIN/JWT sign-in and Plex search stay deferred. TMDB posters, backdrops, stills and provider marks
+button. Plex PIN/JWT sign-in and Plex search stay deferred. A real Plex Media
+Server 1.43.5 on Windows now verifies the whole path: both generated movie
+items browse, direct MP4 and an MKV/MPEG-2/AC3 HLS transcode play, timeline
+progress, scrobble and stop work. That test found that Plex JSON names item
+arrays `Metadata`; the client now accepts `Video`, `Directory` and `Metadata`.
+TMDB posters, backdrops, stills and provider marks
 resolve through a Rust disk cache, are resized and written as WebP, and load
 through the Tauri asset protocol on repeat views. Settings shows the cache
 count, size, 512 MB limit and oldest entry.
@@ -75,6 +80,15 @@ libmpv remains the next advanced-format step.
   resume merge with local and Plex timestamps, completed rows starting at zero,
   and timeline, scrobble, transcode start and stop headers with the token only
   in the header
+- Plex JSON metadata: item arrays use `Metadata`; `section_items`, `metadata`,
+  `children`, `allLeaves` and `playback_metadata` accept `Video`, `Directory`
+  and `Metadata`, and the fixtures use the real shape
+- Real Plex Media Server 1.43.5 on Windows: connect with a server token and LAN
+  grant, browse two generated movie items, direct MP4/H.264/AAC playback at
+  720p through the proxy, timeline reports and a saved 22 second stop, HLS
+  transcode of MKV/MPEG-2/AC3 with `start.m3u8`, the child playlist, 16 TS
+  segments, hls.js playback, timeline reports, stop on back, completion at
+  45/45, scrobble, and a terminated Plex transcode session
 - Plex URL policy: public HTTPS, LAN grant, credentials and query rejection,
   token shape, and token redaction pass offline
 - Proxy: Jellyfin and Plex header injection, Plex image and media part path

@@ -3,10 +3,12 @@
 Updated 2026-11-21. UI integration, offer handoff, discovery and calendar, the
 built-in public-domain player, Jellyfin connection, library browsing, direct-play
 playback, authenticated images and progress, Plex connection, library browsing,
-direct-play playback, Plex HLS transcoding, timeline and scrobble, playback
-quality selection, the TMDB disk image cache, and the QuickJS extension
-foundation with `.mqx` sideload are on `master`. Jellyfin transcoding, Plex
-PIN/JWT and Plex search are not. No sessions or dev servers are running.
+direct-play playback, Plex HLS transcoding verified against a real Plex Media
+Server 1.43.5, timeline and scrobble, playback quality selection, the TMDB disk
+image cache, and the QuickJS extension foundation with `.mqx` sideload are on
+`master`. Jellyfin transcoding, Plex PIN/JWT and Plex search are not. A local
+Plex test server (`Marquee Test Server`) and the dev app are running for
+verification; the test clips live in `D:\Data\Dev\PlexTest\Movies`.
 
 ## Last verified state
 
@@ -325,11 +327,11 @@ otherwise.
 
 ## Start here tomorrow
 
-1. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback,
-   direct play, resume, timeline, scrobble and a restart against a real Plex
-   server. Then verify an HLS transcode: start, child playlist, segments, offset
-   resume, stop on back, stop on end and a failed start. Keep the PIN/JWT flow
-   deferred until the token path is proven.
+1. Plex is verified against a real server for connect, browse, direct play,
+   HLS start, child playlist, segments, timeline, scrobble, stop on back and
+   stop on end. Add hls.js level selection and Plex subtitle tracks and burn-in,
+   then verify offset resume with a nonzero server position, a failed start and
+   an XML-only server. Keep PIN/JWT and Plex search deferred.
 2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
    the transcode panel against a real Jellyfin server.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
@@ -363,9 +365,12 @@ otherwise.
 - Plex HLS resume relies on the server `offset` and a post-load seek. If Plex
   ignores both, the transcode starts at zero; the local progress row and
   direct-play resume are not changed.
-- Plex HLS has not been verified against a real Plex server in this
-  environment. The plan, proxy, playlist rewrite, segment forwarding, stop and
-  failed-start paths are tested offline with a mock HLS server.
+- Plex HLS is verified against a real Plex Media Server 1.43.5: start playlist,
+  child playlist, 16 TS segments, hls.js playback, timeline, stop and scrobble.
+  Offset resume with a nonzero server position, a real failed start and an
+  XML-only server are still unverified. The plan, proxy, playlist rewrite,
+  segment forwarding, stop and failed-start paths are also covered offline with
+  a mock HLS server.
 - Plex browse does not accept a query yet; the command returns a typed message
   that Plex search is not wired yet. Plex next-up and Continue are not wired.
 - No extension rollback generation, signed registry, revocation or developer
@@ -404,5 +409,5 @@ otherwise.
 - `docs/design/`: Ember direction, Claude review and v2 mockups.
 - `docs/screenshots/`: current UI captures.
 
-Nothing is pushed. TMDB keys and Jellyfin and Plex tokens belong in Windows
-Credential Manager and must never be committed.
+Releases through 0.83.0 are pushed. TMDB keys and Jellyfin and Plex tokens belong
+in Windows Credential Manager and must never be committed.

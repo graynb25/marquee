@@ -4,7 +4,7 @@ A cinematic, local-first Windows app for finding, tracking and watching films, s
 
 Marquee is not a pirate client. Paid services open their official watch page or search page. The in-app player is for Jellyfin direct streams and legal public-domain sources.
 
-Current build: **0.81.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
+Current build: **0.83.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Screens
 
@@ -107,7 +107,7 @@ The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo cata
 
 Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
 
-Still open: live verification against a real Jellyfin or Plex server, Plex PIN/JWT sign-in and search, hls.js level selection and Plex subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
+Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, resume, timeline, scrobble and stop. Still open: live Jellyfin verification, Plex PIN/JWT sign-in and search, hls.js level selection and Plex subtitle burn-in, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 
