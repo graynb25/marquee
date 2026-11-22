@@ -15,6 +15,7 @@ mod proxy;
 mod security;
 mod state;
 mod storage_crypto;
+mod stremio;
 mod tmdb;
 
 use std::fs;
@@ -104,6 +105,12 @@ pub fn run() {
             commands::media::media_transcode_stop,
             commands::media::media_progress_set,
             commands::media::media_playback_open,
+            commands::stremio::stremio_addon_add,
+            commands::stremio::stremio_addon_list,
+            commands::stremio::stremio_addon_remove,
+            commands::stremio::stremio_addon_toggle,
+            commands::stremio::stremio_addon_streams,
+            commands::stremio::stremio_addon_health,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Marquee");

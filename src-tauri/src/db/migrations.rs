@@ -40,6 +40,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "Plex media servers and library section types",
         sql: include_str!("../../migrations/0006_plex_servers.sql"),
     },
+    Migration {
+        version: 7,
+        note: "user installed Stremio addons and addon logs",
+        sql: include_str!("../../migrations/0007_stremio_addons.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -144,6 +149,8 @@ mod tests {
             "extensions",
             "extension_storage",
             "extension_logs",
+            "stremio_addons",
+            "stremio_addon_logs",
         ] {
             let exists: bool = conn
                 .query_row(

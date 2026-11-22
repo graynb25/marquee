@@ -6,6 +6,7 @@ use crate::jellyfin::service::JellyfinService;
 use crate::plex::service::PlexService;
 use crate::proxy::ProxyManager;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
+use crate::stremio::service::StremioService;
 use crate::tmdb::service::TmdbService;
 
 pub struct AppState {
@@ -14,6 +15,7 @@ pub struct AppState {
     pub jellyfin: JellyfinService,
     pub plex: PlexService,
     pub extensions: ExtensionService,
+    pub stremio: StremioService,
     pub proxy: ProxyManager,
     pub images: ImageCache,
     pub version: &'static str,
@@ -49,7 +51,8 @@ impl AppState {
             tmdb,
             jellyfin: JellyfinService::new(),
             plex: PlexService::new(),
-            extensions: ExtensionService::new(db),
+            extensions: ExtensionService::new(db.clone()),
+            stremio: StremioService::new(db.clone(), version),
             proxy: ProxyManager::new(),
             images,
             version,
