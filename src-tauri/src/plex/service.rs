@@ -11,8 +11,8 @@ use crate::error::{AppError, AppResult};
 use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant};
 use crate::plex::client::{
     build_image_url, plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed,
-    plex_web_url, section_item, PlexClient, PlexPlaybackItem, PlexPlaybackMedia, PlexPlaybackPart,
-    PlexPlaybackStream, PlexSection,
+    plex_web_url, safe_burn_in_stream_id, section_item, PlexClient, PlexPlaybackItem,
+    PlexPlaybackMedia, PlexPlaybackPart, PlexPlaybackStream, PlexSection,
 };
 
 pub const LIBRARY_PAGE_TTL_SECS: u64 = 30;
@@ -26,6 +26,24 @@ const IMAGE_SUBTITLE_CODECS: &[&str] = &[
     "dvb_subtitle",
     "xsub",
 ];
+
+/// Optional overrides for one Plex playback plan. Subtitle stream ids are the
+/// numeric Plex stream ids from the selected part. A burn-in request always
+/// resolves to an HLS transcode, even when the item could direct play.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlexPlaybackOptions<'a> {
+    pub burn_in_stream_id: Option<&'a str>,
+    pub start_position_sec: Option<i64>,
+}
+
+#[derive(Clone)]
+struct PartTarget<'a> {
+    media_index: usize,
+    part_index: usize,
+    media: &'a PlexPlaybackMedia,
+    part: &'a PlexPlaybackPart,
+    container: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct PlexHealth {
@@ -219,10 +237,10 @@ impl PlexService {
         Ok(result)
     }
 
-    /// Resolve the first browser-compatible direct-play part for one Plex item.
-    /// The returned URL points at the loopback proxy, never at the server and
-    /// never carries the Plex token. Plex offers no quality menu here: the first
-    /// compatible Media/Part is the one Source.
+    /// Resolve one Plex playback plan. A direct-play part is chosen first. A
+    /// burn-in subtitle request, or a part outside the browser matrix, resolves
+    /// to an HLS transcode. The returned URL points at the loopback proxy,
+    /// never at the server and never carries the Plex token.
     #[allow(clippy::too_many_arguments)]
     pub async fn playback_plan(
         &self,
@@ -233,6 +251,7 @@ impl PlexService {
         local_playback: Option<&MediaPlaybackRecord>,
         _default_quality: &str,
         version: &str,
+        options: PlexPlaybackOptions<'_>,
     ) -> AppResult<PlaybackPlan> {
         let base_url = Url::parse(&server.base_url)
             .map_err(|_| AppError::media_server_invalid("The stored Plex address is invalid."))?;
@@ -245,9 +264,14 @@ impl PlexService {
             .and_then(|direct| proxy_media_url(proxy_base, &base_url, &direct))
             .unwrap_or_default();
 
-        // Direct play stays the first choice. Only a file outside the
-        // browser-compatible matrix starts a Plex universal HLS transcode.
-        let Some((media, part, container)) = select_direct_part(&item) else {
+        let start_position_sec = options
+            .start_position_sec
+            .map(|position| position.clamp(0, 100 * 60 * 60));
+        let direct_part = select_direct_part(&item);
+
+        // Direct play stays the first choice. A burn-in subtitle always needs
+        // the server transcoder, even for a file that could direct play.
+        if options.burn_in_stream_id.is_some() || direct_part.is_none() {
             return self
                 .transcode_plan(
                     &item,
@@ -258,29 +282,34 @@ impl PlexService {
                     server,
                     &client,
                     token,
+                    options.burn_in_stream_id,
+                    start_position_sec,
+                    direct_part.as_ref(),
                 )
                 .await;
-        };
+        }
 
-        let part_id = if part.id.is_empty() {
-            media.id.clone()
+        let selected = direct_part.expect("direct part");
+        apply_part_subtitle(&client, token, selected.part, None, start_position_sec).await?;
+        let part_id = if selected.part.id.is_empty() {
+            selected.media.id.clone()
         } else {
-            part.id.clone()
+            selected.part.id.clone()
         };
         if part_id.is_empty() {
             return Err(AppError::media_playback_failed(
                 "Plex did not return a usable direct-play part id.",
             ));
         }
-        let key = part.key.trim_start_matches('/');
+        let key = selected.part.key.trim_start_matches('/');
         if !plex_media_path_allowed(key) {
             return Err(AppError::media_playback_failed(
                 "Plex returned a media path that Marquee cannot proxy.",
             ));
         }
         let url = format!("{proxy_base}/{key}");
-        let duration_sec = duration_sec(&item, media, part);
-        let kind = if container == "webm" {
+        let duration_sec = duration_sec(&item, selected.media, selected.part);
+        let kind = if selected.container == "webm" {
             PlaybackKind::Webm
         } else {
             PlaybackKind::Mp4
@@ -290,21 +319,25 @@ impl PlexService {
             label: "Source".to_string(),
             url: url.clone(),
             kind,
-            height: part
+            height: selected
+                .part
                 .streams
                 .iter()
                 .find(|stream| stream.stream_type == Some(1))
                 .and_then(|stream| stream.height)
-                .or(media.height),
-            bitrate: media.bitrate.or_else(|| {
-                part.streams
+                .or(selected.media.height),
+            bitrate: selected.media.bitrate.or_else(|| {
+                selected
+                    .part
+                    .streams
                     .iter()
                     .find(|stream| stream.stream_type == Some(1))
                     .and_then(|stream| stream.bitrate)
             }),
         };
-        let resume_position_sec = choose_resume(local_playback, &item, duration_sec);
-        let subtitles = subtitle_tracks(proxy_base, &part.streams);
+        let resume_position_sec =
+            start_position_sec.or_else(|| choose_resume(local_playback, &item, duration_sec));
+        let subtitles = subtitle_tracks(proxy_base, &selected.part.streams);
         let episode_label = if item.kind == "episode" {
             item.grandparent_title.as_ref().map(|show| {
                 let code = match (item.season, item.episode) {
@@ -341,10 +374,11 @@ impl PlexService {
         })
     }
 
-    /// Build a Plex universal transcode plan for a file that cannot direct play.
-    /// The URL points at the loopback proxy and carries a random session id, not
-    /// the Plex token. A failed playlist start becomes `PLEX_TRANSCODE_FAILED`
-    /// with the token-free web item page.
+    /// Build a Plex universal transcode plan for a file that cannot direct play
+    /// or for a requested image subtitle burn-in. The URL points at the loopback
+    /// proxy and carries a random session id, not the Plex token. A failed
+    /// playlist start becomes `PLEX_TRANSCODE_FAILED` with the token-free web
+    /// item page.
     #[allow(clippy::too_many_arguments)]
     async fn transcode_plan(
         &self,
@@ -356,23 +390,41 @@ impl PlexService {
         server: &MediaServerRecord,
         client: &PlexClient,
         token: &str,
+        burn_in_stream_id: Option<&str>,
+        start_position_sec: Option<i64>,
+        target: Option<&PartTarget<'_>>,
     ) -> AppResult<PlaybackPlan> {
-        if item.media.is_empty() {
-            return Err(AppError::plex_transcode_required(
-                format!(
-                    "Plex did not return a playable media file for {}. Open it in Plex instead.",
-                    item.title
-                ),
-                web_url,
-            ));
-        }
+        let target = target
+            .cloned()
+            .or_else(|| first_part_target(item))
+            .ok_or_else(|| {
+                AppError::plex_transcode_required(
+                    format!(
+                        "Plex did not return a playable media file for {}. Open it in Plex instead.",
+                        item.title
+                    ),
+                    web_url.clone(),
+                )
+            })?;
+        apply_part_subtitle(
+            client,
+            token,
+            target.part,
+            burn_in_stream_id,
+            start_position_sec,
+        )
+        .await?;
         let duration_sec = transcode_duration_sec(item);
-        let resume_position_sec = choose_resume(local_playback, item, duration_sec);
+        let resume_position_sec =
+            start_position_sec.or_else(|| choose_resume(local_playback, item, duration_sec));
         let session_id = crate::proxy::random_hex(16);
         let query = crate::plex::client::transcode_query(
             &item.rating_key,
             &session_id,
             resume_position_sec.unwrap_or(0),
+            target.media_index,
+            target.part_index,
+            burn_in_stream_id,
         )?;
         if let Err(error) = client.transcode_start_check(token, &query).await {
             tracing::warn!(
@@ -388,12 +440,7 @@ impl PlexService {
             ));
         }
         let url = transcode_proxy_url(proxy_base, &query)?;
-        let subtitles = item
-            .media
-            .first()
-            .and_then(|media| media.parts.first())
-            .map(|part| subtitle_tracks(proxy_base, &part.streams))
-            .unwrap_or_default();
+        let subtitles = subtitle_tracks(proxy_base, &target.part.streams);
         let variant = PlaybackVariant {
             id: "transcoded".to_string(),
             label: "Transcoded".to_string(),
@@ -413,6 +460,10 @@ impl PlexService {
         } else {
             None
         };
+        let license_label = match burn_in_stream_id {
+            Some(_) => format!("{} · Plex transcode · Burn-in subtitles", server.name),
+            None => format!("{} · Plex transcode", server.name),
+        };
 
         Ok(PlaybackPlan {
             title_id: crate::domain::media_item_boundary_id("plex", &server.id, &item.rating_key),
@@ -426,8 +477,7 @@ impl PlexService {
             poster: poster.to_string(),
             subtitles,
             headers: Vec::new(),
-            license_label: episode_label
-                .unwrap_or_else(|| format!("{} · Plex transcode", server.name)),
+            license_label: episode_label.unwrap_or(license_label),
             license_url: String::new(),
             source_page: web_url,
             source_name: "Plex".to_string(),
@@ -556,11 +606,9 @@ fn client_for(server: &MediaServerRecord, version: &str) -> AppResult<PlexClient
     PlexClient::new(base_url, version).map(|client| client.for_server(&server.id))
 }
 
-fn select_direct_part(
-    item: &PlexPlaybackItem,
-) -> Option<(&PlexPlaybackMedia, &PlexPlaybackPart, String)> {
-    for media in &item.media {
-        for part in &media.parts {
+fn select_direct_part(item: &PlexPlaybackItem) -> Option<PartTarget<'_>> {
+    for (media_index, media) in item.media.iter().enumerate() {
+        for (part_index, part) in media.parts.iter().enumerate() {
             let container = normalized_container(if part.container.is_empty() {
                 &media.container
             } else {
@@ -586,10 +634,33 @@ fn select_direct_part(
                     continue;
                 }
             }
-            return Some((media, part, container));
+            return Some(PartTarget {
+                media_index,
+                part_index,
+                media,
+                part,
+                container,
+            });
         }
     }
     None
+}
+
+fn first_part_target(item: &PlexPlaybackItem) -> Option<PartTarget<'_>> {
+    let media = item.media.first()?;
+    let part = media.parts.first()?;
+    let container = normalized_container(if part.container.is_empty() {
+        &media.container
+    } else {
+        &part.container
+    });
+    Some(PartTarget {
+        media_index: 0,
+        part_index: 0,
+        media,
+        part,
+        container,
+    })
 }
 
 fn normalized_container(value: &str) -> String {
@@ -617,33 +688,44 @@ fn stream_codec(
         .filter(|value| !value.trim().is_empty())
 }
 
+async fn apply_part_subtitle(
+    client: &PlexClient,
+    token: &str,
+    part: &PlexPlaybackPart,
+    burn_in_stream_id: Option<&str>,
+    start_position_sec: Option<i64>,
+) -> AppResult<()> {
+    if let Some(stream_id) = burn_in_stream_id {
+        if part.id.is_empty() {
+            return Err(AppError::media_playback_failed(
+                "Plex did not return a usable part id for subtitle burn-in.",
+            ));
+        }
+        return client
+            .set_part_subtitle(token, &part.id, Some(stream_id))
+            .await;
+    }
+    if start_position_sec.is_some() && !part.id.is_empty() {
+        if let Err(error) = client.set_part_subtitle(token, &part.id, None).await {
+            tracing::warn!(
+                code = error.code.as_str(),
+                "Plex subtitle selection was not cleared"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn subtitle_tracks(proxy_base: &str, streams: &[PlexPlaybackStream]) -> Vec<PlaybackSubtitle> {
     let mut seen = HashSet::new();
     streams
         .iter()
         .filter(|stream| stream.stream_type == Some(3))
-        .filter(|stream| {
-            stream
-                .codec
-                .as_deref()
-                .map(normalized_codec)
-                .is_none_or(|codec| !IMAGE_SUBTITLE_CODECS.contains(&codec.as_str()))
-        })
         .filter_map(|stream| {
-            let key = stream.key.as_deref()?.trim_start_matches('/');
-            if !plex_subtitle_path_allowed(key) {
-                return None;
-            }
-            let id = stream
-                .id
+            let codec = stream.codec.as_deref().map(normalized_codec);
+            let image = codec
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| key.rsplit('/').next().unwrap_or_default().to_string());
-            if id.is_empty() || !seen.insert(id.clone()) {
-                return None;
-            }
+                .is_some_and(|codec| IMAGE_SUBTITLE_CODECS.contains(&codec));
             let language = stream
                 .language_tag
                 .as_deref()
@@ -667,11 +749,43 @@ fn subtitle_tracks(proxy_base: &str, streams: &[PlexPlaybackStream]) -> Vec<Play
             } else {
                 label
             };
+
+            if image {
+                // Only a numeric Plex stream id can drive burn-in. The track
+                // has no URL because the server renders it into the video.
+                let id = stream.id.as_deref()?.trim();
+                if !safe_burn_in_stream_id(id) || !seen.insert(id.to_string()) {
+                    return None;
+                }
+                return Some(PlaybackSubtitle {
+                    id: format!("plex-{id}"),
+                    language,
+                    label,
+                    url: String::new(),
+                    burn_in: true,
+                });
+            }
+
+            let key = stream.key.as_deref()?.trim_start_matches('/');
+            if !plex_subtitle_path_allowed(key) {
+                return None;
+            }
+            let id = stream
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| key.rsplit('/').next().unwrap_or_default().to_string());
+            if id.is_empty() || !seen.insert(id.clone()) {
+                return None;
+            }
             Some(PlaybackSubtitle {
                 id: format!("plex-{id}"),
                 language,
                 label,
                 url: format!("{proxy_base}/{key}"),
+                burn_in: false,
             })
         })
         .collect()
@@ -1147,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_tracks_skip_images_and_keep_forced_labels() {
+    fn subtitle_tracks_keep_text_and_map_image_tracks_for_burn_in() {
         let streams = vec![
             PlexPlaybackStream {
                 id: Some("7".to_string()),
@@ -1163,15 +1277,30 @@ mod tests {
                 id: Some("8".to_string()),
                 stream_type: Some(3),
                 codec: Some("pgs".to_string()),
+                language_tag: Some("fr".to_string()),
+                display_title: Some("French".to_string()),
                 key: Some("/library/streams/8".to_string()),
+                ..PlexPlaybackStream::default()
+            },
+            PlexPlaybackStream {
+                id: Some("not-a-number".to_string()),
+                stream_type: Some(3),
+                codec: Some("vobsub".to_string()),
+                key: Some("/library/streams/9".to_string()),
                 ..PlexPlaybackStream::default()
             },
         ];
         let tracks = subtitle_tracks("http://127.0.0.1:9/abc", &streams);
-        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, "plex-7");
         assert_eq!(tracks[0].label, "English (Forced)");
         assert_eq!(tracks[0].url, "http://127.0.0.1:9/abc/library/streams/7");
+        assert!(!tracks[0].burn_in);
+        assert_eq!(tracks[1].id, "plex-8");
+        assert_eq!(tracks[1].language, "fr");
+        assert_eq!(tracks[1].label, "French");
+        assert_eq!(tracks[1].url, "");
+        assert!(tracks[1].burn_in);
     }
 
     #[test]
@@ -1242,9 +1371,11 @@ mod tests {
             },
         ];
         let selected = select_direct_part(&item).expect("direct part");
-        assert_eq!(selected.0.id, "12");
-        assert_eq!(selected.1.id, "22");
-        assert_eq!(selected.2, "mp4");
+        assert_eq!(selected.media.id, "12");
+        assert_eq!(selected.part.id, "22");
+        assert_eq!(selected.container, "mp4");
+        assert_eq!(selected.media_index, 1);
+        assert_eq!(selected.part_index, 0);
 
         item.media.truncate(1);
         assert!(select_direct_part(&item).is_none());
@@ -1270,7 +1401,7 @@ mod tests {
             }],
         }];
         let selected = select_direct_part(&item).expect("webm");
-        assert_eq!(selected.2, "webm");
+        assert_eq!(selected.container, "webm");
     }
 
     fn metadata_fixture() -> String {
@@ -1298,7 +1429,10 @@ mod tests {
                          {"streamType":2,"codec":"aac","language":"en"},
                          {"id":51,"streamType":3,"codec":"srt","language":"English",
                           "languageTag":"en","displayTitle":"English",
-                          "key":"/library/streams/51"}
+                          "key":"/library/streams/51"},
+                          {"id":52,"streamType":3,"codec":"dvdsub",
+                           "languageTag":"de","displayTitle":"German",
+                           "key":"/library/streams/52"}
                        ]}]
             }]
         }]}}"#
@@ -1325,6 +1459,7 @@ mod tests {
                 Some(&local_playback(120, false, 200)),
                 "auto",
                 "0.72.0",
+                PlexPlaybackOptions::default(),
             )
             .await
             .expect("plan");
@@ -1341,7 +1476,7 @@ mod tests {
         assert_eq!(plan.resume_position_sec, Some(120));
         assert_eq!(plan.server_id.as_deref(), Some("px_test"));
         assert_eq!(plan.item_id.as_deref(), Some("1001"));
-        assert_eq!(plan.subtitles.len(), 1);
+        assert_eq!(plan.subtitles.len(), 2);
         assert_eq!(plan.subtitles[0].id, "plex-51");
         assert_eq!(plan.subtitles[0].language, "en");
         assert_eq!(plan.subtitles[0].label, "English");
@@ -1349,7 +1484,13 @@ mod tests {
             plan.subtitles[0].url,
             "http://127.0.0.1:9/abc/library/streams/51"
         );
+        assert!(!plan.subtitles[0].burn_in);
         assert!(!plan.subtitles[0].url.contains("plex-secret-123"));
+        assert_eq!(plan.subtitles[1].id, "plex-52");
+        assert_eq!(plan.subtitles[1].language, "de");
+        assert_eq!(plan.subtitles[1].label, "German");
+        assert_eq!(plan.subtitles[1].url, "");
+        assert!(plan.subtitles[1].burn_in);
         assert!(plan
             .poster
             .starts_with("http://127.0.0.1:9/abc/library/metadata/1001/thumb"));
@@ -1362,6 +1503,123 @@ mod tests {
             assert!(!request.path.contains("plex-secret-123"));
             assert!(!request.path.contains("transcode"));
         }
+    }
+
+    #[tokio::test]
+    async fn burn_in_plan_uses_hls_and_the_selected_part_at_the_requested_position() {
+        let mock = MockJellyfin::start(|request| {
+            if request.path == "/library/metadata/1001" {
+                Reply::json(200, metadata_fixture())
+            } else if request.method == "PUT" && request.path.starts_with("/library/parts/22?") {
+                Reply::status(200)
+            } else if request
+                .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(
+                    200,
+                    r#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
+                        {"id":"52","streamType":3,"decision":"burn"}
+                    ]}]}]}]}}"#,
+                )
+            } else if request
+                .path
+                .starts_with("/video/:/transcode/universal/start.m3u8?")
+            {
+                let session = query_value(&request.path, "session").expect("session");
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/video/:/transcode/universal/session/{session}/base/index.m3u8\n"
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = PlexService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let plan = service
+            .playback_plan(
+                &row,
+                "plex-secret-123",
+                "1001",
+                "http://127.0.0.1:9/abc",
+                Some(&local_playback(120, false, 200)),
+                "auto",
+                "0.84.0",
+                PlexPlaybackOptions {
+                    burn_in_stream_id: Some("52"),
+                    start_position_sec: Some(321),
+                },
+            )
+            .await
+            .expect("burn-in plan");
+        assert_eq!(plan.kind, PlaybackKind::Hls);
+        assert_eq!(plan.resume_position_sec, Some(321));
+        assert_eq!(plan.subtitles.len(), 2);
+        assert!(plan.subtitles[1].burn_in);
+        assert_eq!(plan.subtitles[1].url, "");
+        assert!(plan.license_label.contains("Burn-in subtitles"));
+        assert!(!plan.url.contains("plex-secret-123"));
+        assert!(!plan.source_page.contains("token"));
+
+        let url = Url::parse(&plan.url).expect("plan url");
+        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("mediaIndex").map(String::as_str), Some("1"));
+        assert_eq!(params.get("partIndex").map(String::as_str), Some("0"));
+        assert_eq!(params.get("offset").map(String::as_str), Some("321"));
+        assert_eq!(params.get("subtitles").map(String::as_str), Some("burn"));
+        assert_eq!(
+            params.get("subtitleStreamID").map(String::as_str),
+            Some("52")
+        );
+
+        let requests = mock.requests();
+        let start = requests
+            .iter()
+            .find(|request| {
+                request
+                    .path
+                    .starts_with("/video/:/transcode/universal/start.m3u8?")
+            })
+            .expect("start request");
+        assert_eq!(
+            start.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert!(!start.path.contains("plex-secret-123"));
+        assert!(start.path.contains("subtitles=burn"));
+        assert!(start.path.contains("subtitleStreamID=52"));
+
+        let selection = requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .expect("part subtitle selection");
+        assert!(selection.path.starts_with("/library/parts/22?"));
+        assert!(selection.path.contains("subtitleStreamID=52"));
+        assert!(selection.path.contains("allParts=1"));
+        assert_eq!(
+            selection.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert!(!selection.path.contains("plex-secret-123"));
+
+        let decision = requests
+            .iter()
+            .find(|request| {
+                request
+                    .path
+                    .starts_with("/video/:/transcode/universal/decision?")
+            })
+            .expect("decision request");
+        assert_eq!(
+            decision.headers.get("x-plex-token").map(String::as_str),
+            Some("plex-secret-123")
+        );
+        assert!(!decision.path.contains("plex-secret-123"));
     }
 
     fn transcode_metadata_fixture() -> String {
@@ -1401,6 +1659,11 @@ mod tests {
                 Reply::json(200, transcode_metadata_fixture())
             } else if request
                 .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(200, r#"{"MediaContainer":{}}"#)
+            } else if request
+                .path
                 .starts_with("/video/:/transcode/universal/start.m3u8?")
             {
                 let session = query_value(&request.path, "session").expect("session");
@@ -1427,6 +1690,7 @@ mod tests {
                 None,
                 "auto",
                 "0.84.0",
+                PlexPlaybackOptions::default(),
             )
             .await
             .expect("transcode plan");
@@ -1444,6 +1708,7 @@ mod tests {
         assert_eq!(plan.subtitles[0].id, "plex-61");
         assert_eq!(plan.subtitles[0].language, "en");
         assert_eq!(plan.subtitles[0].label, "English");
+        assert!(!plan.subtitles[0].burn_in);
         assert_eq!(
             plan.subtitles[0].url,
             "http://127.0.0.1:9/abc/library/streams/61"
@@ -1524,6 +1789,7 @@ mod tests {
                 None,
                 "auto",
                 "0.84.0",
+                PlexPlaybackOptions::default(),
             )
             .await
             .expect_err("failed transcode");

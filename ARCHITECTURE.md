@@ -237,31 +237,37 @@ completion rule marks the film watched at 90 percent.
    `media_playback` row: the newer position wins and a completed row starts at
    zero. The token is never in the plan or URL. Text subtitle streams
    (`streamType=3`) from the selected part become `PlaybackSubtitle` entries
-   with a stable id, language, label and a proxy URL. Image codecs such as PGS
-   and VOBSUB are skipped.
-7. A part outside the direct-play matrix starts a Plex universal HLS transcode.
-   Rust builds a proxy URL for
-   `/video/:/transcode/universal/start.m3u8` with the item metadata path,
-   `mediaIndex=0`, `partIndex=0`, `protocol=hls`, `directPlay=0`,
-   `directStream=1`, `fastSeek=1`, `copyts=1`, a random session and an `offset`
-   for resume. The plan has `kind: "hls"`, one `Transcoded` variant, the same
-   duration, title, year, poster, server id, rating key, `playSessionId` and
-   resume position. The same text subtitle streams from `mediaIndex=0` and
-   `partIndex=0` travel in the plan. The command preflights the start playlist, registers the
+   with a stable id, language, label, `burnIn: false` and a proxy URL. Image
+   codecs such as PGS, VOBSUB and DVD subtitles become burn-in entries with a
+   stable `plex-<streamId>` id, `burnIn: true` and no URL.
+7. A burn-in request, or a part outside the direct-play matrix, starts a Plex
+   universal HLS transcode. Rust sets the selected subtitle on the Plex part,
+   asks the decision endpoint with the same random session, then builds a proxy
+   URL for `/video/:/transcode/universal/start.m3u8` with the item metadata path,
+   the selected `mediaIndex` and `partIndex`, `protocol=hls`, `directPlay=0`,
+   `directStream=1`, `fastSeek=1`, `copyts=1`, the random session, an `offset`
+   for resume and, for an image subtitle, `subtitles=burn` and
+   `subtitleStreamID=<id>` or, on a normal plan, `subtitles=none`. The plan has `kind: "hls"`, one `Transcoded` variant,
+   the same duration, title, year, poster, server id, rating key,
+   `playSessionId` and resume position. The subtitle streams from the same part
+   travel in the plan. The command preflights the start playlist, registers the
    session with the proxy and returns `PLEX_TRANSCODE_FAILED` with a token-free
    Plex web item link when it cannot start. The player probes the proxied
    playlist, attaches hls.js, keeps the same controls and progress, and stops
    the transcode on end, back, unmount or a failed start.
 8. The proxy scopes one active transcode session per Plex server. It forwards
-   the start, child playlists, segments and stop with the Plex token and client
-   headers. Playlist bodies are buffered and rewritten: same-origin absolute
-   URLs become proxy URLs, relative URLs stay relative, a foreign host or
-   another session fails with 502, and a token query value is removed. Segments
-   keep Range and 206 headers. The proxy also accepts
-   `/library/streams/<id>` text subtitles, injects `X-Plex-Token`, converts SRT
-   to WebVTT and returns `text/vtt`. The player fetches the proxied VTT, wraps
-   it in a blob URL and attaches it as a track, so the WebView never rejects a
-   cross-origin track.
+   the start, child playlists, segments and stop with the Plex token, client
+   headers and the active `X-Plex-Session-Identifier`. A new session id keeps a
+   burn-in decision from leaking into a later normal transcode. Playlist bodies
+   are buffered and rewritten: same-origin absolute URLs become proxy URLs,
+   relative URLs stay relative, a foreign host or another session fails with
+   502, and a token query value is removed. Segments keep Range and 206 headers.
+   The proxy also accepts `/library/streams/<id>` text subtitles, injects
+   `X-Plex-Token`, converts SRT to WebVTT and returns `text/vtt`. The player
+   fetches the proxied VTT, wraps it in a blob URL and attaches it as a track,
+   so the WebView never rejects a cross-origin track. Image tracks are never
+   attached as `<track>`; selecting one re-plans the item as a burn-in
+   transcode at the current position.
 9. Progress saves locally first, then reports `playing`, `progress` and
    `stopped` to `/:/timeline` with `ratingKey`, state, time and duration in
    milliseconds, the token header and `X-Plex-Client-Identifier`. A completed
@@ -334,11 +340,12 @@ current commits, sets the version to the next commit count and syncs the files.
   section mapping, Plex PIN sign-in parsing and connection selection, JSON and
   XML Plex parsing including `Metadata` item arrays,
   Plex image, media part and text subtitle paths, Plex direct-play selection,
-  text subtitle mapping and SRT to WebVTT conversion, Plex search hub
-  flattening and deduplication, Plex HLS transcode plans, playlist rewriting,
-  session-scoped transcode proxy paths, Range forwarding, transcode stop,
-  resume merge, timeline and scrobble payloads, the image cache and the QuickJS
-  host.
+  text and image subtitle mapping, SRT to WebVTT conversion, burn-in plan
+  parameters, Plex part subtitle selection, the burn-in decision, Plex search
+  hub flattening and deduplication, Plex HLS transcode plans, playlist
+  rewriting, session-scoped transcode proxy paths, Range forwarding, transcode
+  stop, resume merge, timeline and scrobble payloads, the image cache and the
+  QuickJS host.
 - `pnpm check` runs svelte-check and TypeScript.
 - `pnpm build` runs the production Vite build.
 - Browser preview checks cover Home, Browse, Calendar, Detail, My List, History,
@@ -347,8 +354,8 @@ current commits, sets the version to the next commit count and syncs the files.
 ## Current limits
 
 - Jellyfin direct play and Plex direct play or HLS transcode, with Plex text
-  subtitle tracks on both. Jellyfin transcoding, hls.js level selection, Plex
-  image subtitles and burn-in, and libmpv are next.
+  subtitle tracks and Plex image subtitle burn-in on both. Jellyfin transcoding,
+  hls.js level selection and libmpv are next.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.

@@ -15,8 +15,10 @@ use crate::jellyfin::service::{jellyfin_web_url, page_items, rewrite_page_image_
 use crate::jellyfin::url::normalize_server_url;
 use crate::player::{PlaybackPlan, PlaybackSourceLink};
 use crate::plex::auth::{best_connection, first_owned_server, PlexAuthClient, PlexPinStart};
-use crate::plex::client::{plex_web_url, PlexClient};
-use crate::plex::service::rewrite_page_image_urls as rewrite_plex_image_urls;
+use crate::plex::client::{plex_web_url, safe_burn_in_stream_id, PlexClient};
+use crate::plex::service::{
+    rewrite_page_image_urls as rewrite_plex_image_urls, PlexPlaybackOptions,
+};
 use crate::plex::url::{normalize_plex_url, validate_plex_token};
 use crate::security::keyring::{
     delete_media_server_token, media_server_token_present, read_media_server_token,
@@ -564,6 +566,8 @@ pub async fn media_server_browse(
 pub async fn media_playback_plan(
     server_id: String,
     item_id: String,
+    subtitle_stream_id: Option<String>,
+    start_position_sec: Option<i64>,
     state: State<'_, AppState>,
 ) -> AppResult<PlaybackPlan> {
     let item_id = item_id.trim();
@@ -574,6 +578,12 @@ pub async fn media_playback_plan(
     }
     let row = connected_server(&state, &server_id).await?;
     let item_id = crate::domain::parse_media_item_id(&row.id, item_id).to_string();
+    let (subtitle_stream_id, start_position_sec) =
+        validate_playback_options(&row.kind, subtitle_stream_id.as_deref(), start_position_sec)?;
+    let options = PlexPlaybackOptions {
+        burn_in_stream_id: subtitle_stream_id.as_deref(),
+        start_position_sec,
+    };
     let token = read_token(&row.kind, &row.id).await?;
     let proxy_base = state
         .proxy
@@ -611,6 +621,7 @@ pub async fn media_playback_plan(
                     local.as_ref(),
                     &default_quality,
                     state.version,
+                    options,
                 )
                 .await?;
             if plan.kind == crate::player::PlaybackKind::Hls {
@@ -641,6 +652,34 @@ pub async fn media_playback_plan(
             "Only a Jellyfin or Plex library can play in this player.",
         )),
     }
+}
+
+/// Optional plan overrides are Plex-only. The subtitle stream id must be a
+/// numeric Plex stream id and the start position is bounded like progress.
+fn validate_playback_options(
+    kind: &str,
+    subtitle_stream_id: Option<&str>,
+    start_position_sec: Option<i64>,
+) -> AppResult<(Option<String>, Option<i64>)> {
+    let subtitle_stream_id = subtitle_stream_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if kind != "plex" && (subtitle_stream_id.is_some() || start_position_sec.is_some()) {
+        return Err(AppError::media_playback_rejected(
+            "Playback replanning is only available for Plex.",
+        ));
+    }
+    if let Some(stream_id) = subtitle_stream_id {
+        if !safe_burn_in_stream_id(stream_id) {
+            return Err(AppError::media_playback_rejected(
+                "The Plex subtitle stream id is not valid.",
+            ));
+        }
+    }
+    Ok((
+        subtitle_stream_id.map(str::to_string),
+        start_position_sec.map(|position| position.clamp(0, 100 * 60 * 60)),
+    ))
 }
 
 #[tauri::command]
@@ -902,5 +941,27 @@ mod tests {
             "192.168.1.2"
         );
         assert_eq!(host_label("not a url"), "unknown-host");
+    }
+
+    #[test]
+    fn playback_options_are_optional_and_plex_only() {
+        assert_eq!(
+            validate_playback_options("plex", None, None).expect("defaults"),
+            (None, None)
+        );
+        assert_eq!(
+            validate_playback_options("plex", Some(" 52 "), Some(-5)).expect("burn-in"),
+            (Some("52".to_string()), Some(0))
+        );
+        assert_eq!(
+            validate_playback_options("plex", None, Some(101 * 60 * 60))
+                .expect("bounded start")
+                .1,
+            Some(100 * 60 * 60)
+        );
+        assert!(validate_playback_options("plex", Some("abc"), None).is_err());
+        assert!(validate_playback_options("plex", Some("0"), None).is_err());
+        assert!(validate_playback_options("jellyfin", Some("52"), None).is_err());
+        assert!(validate_playback_options("jellyfin", None, Some(30)).is_err());
     }
 }

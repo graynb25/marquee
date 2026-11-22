@@ -37,7 +37,13 @@ arrays `Metadata`; the client now accepts `Video`, `Directory` and `Metadata`.
 Plex text subtitle tracks now travel in both plans. The proxy reads
 `/library/streams/<id>`, converts SRT to WebVTT and returns a token-free URL.
 The player fetches the VTT into a same-origin blob track, so both direct play
-and HLS show the track. TMDB posters, backdrops, stills and provider marks
+and HLS show the track. Plex image subtitle tracks (PGS, VOBSUB and DVD
+subtitles) now travel in both plans as burn-in entries with no URL. Selecting
+one re-plans the item as an HLS transcode at the current position, sets the
+Plex part subtitle selection, gets a burn decision, and starts with
+`subtitles=burn` and `subtitleStreamID=<id>`. Selecting Off or a text track
+returns to the normal plan at the same position. TMDB posters, backdrops,
+stills and provider marks
 resolve through a Rust disk cache, are resized and written as WebP, and load
 through the Tauri asset protocol on repeat views. Settings shows the cache
 count, size, 512 MB limit and oldest entry.
@@ -68,10 +74,10 @@ libmpv remains the next advanced-format step.
 - `pnpm install`
 - `pnpm check`: 0 errors, 0 warnings
 - `pnpm build`: production bundle succeeds; hls.js is a separate 597 kB chunk
-  loaded on demand, and the startup bundle stays at 430 kB
+  loaded on demand, and the startup bundle stays at 438 kB
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` in `src-tauri`: 252 passed, 1 ignored live TMDB smoke test
+- `cargo test` in `src-tauri`: 254 passed, 1 ignored live TMDB smoke test
 - Plex client and service: token header, client id, root and identity info,
   section listing, movie items, season children, show `allLeaves`, TEXT rating
   keys, JSON and XML parsing, bad token, redirect and server error mapping,
@@ -95,12 +101,21 @@ libmpv remains the next advanced-format step.
   transcode of MKV/MPEG-2/AC3 with `start.m3u8`, the child playlist, 16 TS
   segments, hls.js playback, timeline reports, stop on back, completion at
   45/45, scrobble, and a terminated Plex transcode session
-- Plex text subtitles: `streamType=3` mapping with `plex-<id>` ids, image codec
-  skip, forced label, `/library/streams/<id>` path rule, SRT to WebVTT
-  conversion, `text/vtt` response and token header with no token in the URL.
-  Against the real Plex 1.43.5 server, both the direct MP4 and the HLS MKV
-  played with the English track shown, 3 cues loaded, Off disabled it, and the
-  WebView had no console errors
+- Plex text subtitles: `streamType=3` text mapping with `plex-<id>` ids, forced
+  label, `/library/streams/<id>` path rule, SRT to WebVTT conversion, `text/vtt`
+  response and token header with no token in the URL. Against the real Plex
+  1.43.5 server, both the direct MP4 and the HLS MKV played with the English
+  track shown, 3 cues loaded, Off disabled it, and the WebView had no console
+  errors
+- Plex image subtitle burn-in: image codec mapping with `burnIn: true`, empty
+  URL and no `<track>`, part subtitle selection, the burn-in decision,
+  `subtitles=burn` and `subtitleStreamID=<id>`, media and part indexes,
+  offset, new session on re-plan, and no token in the query or log. Against the
+  real Plex 1.43.5 server, a direct-play MP4 and an HLS MKV each showed the
+  image subtitle burned into the video, the menu marked the English track as
+  Burn-in, Off returned to normal playback at the same position, an English SRT
+  track still rendered 5 cues, progress and stop reported, and the WebView had
+  no console errors
 - Plex search: `/hubs/search` flattening, duplicate rating key removal, local
   paging and a 100 title cap pass offline. Against the real Plex 1.43.5 server,
   the Plex page search for "Marquee" returned both test movies, Clear returned
@@ -655,14 +670,27 @@ Reference screenshots live in `docs/screenshots/`:
   bar and time chip, and it survives a restart.
 - A part outside the direct-play matrix starts a Plex universal HLS transcode.
   The plan URL is `/video/:/transcode/universal/start.m3u8` on the loopback
-  proxy with `path=/library/metadata/<ratingKey>`, `mediaIndex=0`,
-  `partIndex=0`, `protocol=hls`, `directPlay=0`, `directStream=1`,
-  `fastSeek=1`, `copyts=1`, a random 32 hex session and an `offset` when the
-  item resumes. The plan has `kind: "hls"`, one `Transcoded` variant, the same
+  proxy with `path=/library/metadata/<ratingKey>`, the selected `mediaIndex` and
+  `partIndex`, `protocol=hls`, `directPlay=0`, `directStream=1`,
+  `fastSeek=1`, `copyts=1`, a random 32 hex session, `subtitles=none` and an
+  `offset` when the item resumes. A burn-in request adds `subtitles=burn` and
+  `subtitleStreamID=<id>` instead. Rust first persists the part subtitle selection and
+  asks the decision endpoint for the same session; the start then uses that
+  decision. The plan has `kind: "hls"`, one `Transcoded` variant, the same
   duration, title, year, proxied poster, server id, rating key, `playSessionId`
   and `resumePositionSec`. The token is only in the upstream header. A start
   that fails, returns no `#EXTM3U` playlist or redirects outside the session
   returns `PLEX_TRANSCODE_FAILED` with the token-free Plex web item link.
+- Plex subtitles in the plan carry text and image tracks. A text track has
+  `burnIn: false`, a stable `plex-<streamId>` id and a proxy URL
+  `/library/streams/<id>`; the player fetches it as WebVTT and attaches a blob
+  track. An image track (PGS, VOBSUB or DVD subtitles) has `burnIn: true` and no
+  URL. Selecting it on a direct item starts the burn-in HLS transcode at the
+  current position; selecting it on an HLS item stops the old session and starts
+  a new burn-in session at the current position. Selecting Off or a text track
+  while burn-in is active reloads the normal plan at the current position and
+  clears the Plex part selection before applying a text track. The menu labels
+  image tracks as Burn-in and never attaches them as `<track>` elements.
 - `media_transcode_stop` calls
   `/video/:/transcode/universal/stop?session=<sessionId>` with the token
   header, treats 404 as already stopped and clears the proxy scope. The player
@@ -676,7 +704,10 @@ Reference screenshots live in `docs/screenshots/`:
   `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts,
   and one registered HLS transcode session. The transcode shapes are the start
   playlist, child playlists and segments under
-  `/video/:/transcode/universal/session/<session>/`, and the stop path. Start
+  `/video/:/transcode/universal/session/<session>/`, and the stop path. Each
+  upstream Plex transcode request carries the active
+  `X-Plex-Session-Identifier`, so a burn-in decision cannot leak into a later
+  normal session. Start
   playlists are buffered, capped and rewritten: same-origin absolute URLs become
   proxy URLs, relative URLs stay relative, a foreign host or another session
   fails with 502, and a token query value is removed. Segments preserve Range,
@@ -920,14 +951,14 @@ Reference screenshots live in `docs/screenshots/`:
   server flags.
 - Blurhash and dominant-colour paint. The disk cache stores WebP after the
   first fetch, but the UI does not paint a blurhash placeholder yet.
-- Jellyfin transcoding, HLS level selection and subtitle burn-in. A Jellyfin
-  file outside the direct-play matrix opens in Jellyfin. Plex HLS transcodes
-  play a whole file; there is no hls.js level picker beyond the one
-  `Transcoded` option; Plex returns one variant for the current query, so there
-  is nothing for an hls.js level picker to choose. Plex text subtitle tracks
-  work; Plex image subtitles such as PGS and VOBSUB and burn-in are not wired.
-  Plex PIN sign-in is implemented; one real linked completion still needs
-  confirmation. No paid service is played or embedded.
+- Jellyfin transcoding and subtitle burn-in. A Jellyfin file outside the
+  direct-play matrix opens in Jellyfin. Plex HLS transcodes play a whole file;
+  there is no hls.js level picker beyond the one `Transcoded` option; Plex
+  returns one variant for the current query, so there is nothing for an hls.js
+  level picker to choose. Plex text subtitle tracks work on direct play and HLS,
+  and Plex image subtitles such as PGS and VOBSUB burn in on both. Plex PIN
+  sign-in is implemented; one real linked completion still needs confirmation.
+  No paid service is played or embedded.
 - Plex HLS resume is only as good as the server. Marquee sends the Plex
   `offset` and also seeks after metadata when the timeline starts at zero. If
   Plex honors neither, the transcode starts at zero; local progress and
@@ -976,21 +1007,16 @@ Reference screenshots live in `docs/screenshots/`:
 
 ## Next five tasks
 
-1. Verify Plex connect, browse, artwork, bad token, LAN grant, XML fallback,
-   direct play, resume, timeline, scrobble and a restart against a real Plex
-   server. Then verify an HLS transcode: start, child playlist, segments,
-   offset resume, stop on back, stop on end and a failed start. Keep the PIN/JWT
-   flow deferred until the token path is proven.
-2. Verify Jellyfin play, resume, progress, proxied images and the transcode panel
+1. Add Plex next-up and Continue. Verify one real linked Plex sign-in
+   completion and an XML-only Plex server.
+2. Add libmpv for MKV, HEVC and advanced subtitles.
+3. Verify Jellyfin play, resume, progress, proxied images and the transcode panel
    against a real Jellyfin server, including several direct sources and every
    quality switch.
-3. Verify the desktop `.mqx` flow against a packaged build: file picker,
-   permission sheet, install, update with an added host, toggle, health, logs and
-   remove, then confirm the community sample catalog appears in the host.
-4. Verify the image cache on a packaged Windows build: asset scope, CSP,
-   offline hit, 30 day expiry, the 512 MB prune and the Settings stat. Then
-   decide whether to wrap Jellyfin and Plex proxy images.
-5. Add Trakt and AniList sync, then stats, backup and the updater.
+4. Wrap Jellyfin and Plex proxy images in the disk cache, then add optional
+   blurhash placeholders.
+5. Add a signed extension registry with revocation and update rollback, then
+   Trakt and AniList sync, stats, backup and the updater.
 
 ## Demo data
 

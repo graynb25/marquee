@@ -539,6 +539,7 @@ fn subtitle_tracks(
                 url: format!(
                     "{proxy_base}/Videos/{item_id}/{source_id}/Subtitles/{index}/Stream.vtt"
                 ),
+                burn_in: false,
             })
         })
         .collect()

@@ -330,9 +330,9 @@ otherwise.
 
 1. Plex is verified against a real server for connect, browse, search, direct
    play, HLS start, child playlist, segments, offset resume, timeline, scrobble,
-   stop on back, stop on end and text subtitles on both paths. Plex short-code
-   sign-in is implemented; verify one real linked completion. Add Plex image
-   subtitle burn-in, then verify an XML-only server. A real failed start now
+   stop on back, stop on end, text subtitles on both paths and image subtitle
+   burn-in on both paths. Plex short-code sign-in is implemented; verify one real
+   linked completion. Verify an XML-only server next. A real failed start now
    shows the fallback. Plex HLS returns one variant, so an hls.js level picker
    has nothing to select.
 2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
@@ -360,12 +360,12 @@ otherwise.
   after the first fetch; the designed fallback covers the wait.
 - Jellyfin images and Plex images use the loopback proxy and are fetched again
   on each view. Only TMDB artwork is written to the disk cache.
-- No Jellyfin transcoding, hls.js level selection, image subtitle burn-in or
-  libmpv. A Jellyfin file outside the direct-play matrix opens in Jellyfin. Plex
-  HLS transcodes play one `Transcoded` option; Plex returns one variant for the
-  current query, so there is no level picker. Plex text subtitle tracks work on
-  direct play and HLS; Plex image subtitles such as PGS and VOBSUB and burn-in
-  are not wired. Plex short-code sign-in is implemented; one real completion is
+- No Jellyfin transcoding, hls.js level selection or libmpv. A Jellyfin file
+  outside the direct-play matrix opens in Jellyfin. Plex HLS transcodes play one
+  `Transcoded` option; Plex returns one variant for the current query, so there
+  is no level picker. Plex text subtitle tracks work on direct play and HLS;
+  Plex image subtitles such as PGS and VOBSUB burn in on both. Plex short-code
+  sign-in is implemented; one real completion is
   still unconfirmed. The current player is HTML5 MP4 and WebM plus hls.js for
   Plex HLS in the WebView.
 - Plex HLS resume relies on the server `offset` and a post-load seek. If Plex
@@ -380,7 +380,10 @@ otherwise.
 - Plex text subtitles are verified against the real server on direct play and
   HLS: the English SRT track appears, renders above the control bar, and can be
   disabled. The proxy converts SRT to WebVTT and sends the token only in the
-  header. Plex image subtitles and burn-in remain unverified.
+  header. Plex image subtitle burn-in is verified on a direct-play MP4 and an
+  HLS MKV: the menu marks the image track Burn-in, the subtitle is visible in
+  the video, Off returns to normal playback at the same position, and a text
+  track still renders.
 - Plex search is verified against the real server: "Marquee" returned both test
   movies, Clear restored the library, and a no-match query showed the empty
   state. HLS resume with a saved 20 second position carried `offset=20` and

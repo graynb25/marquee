@@ -21,8 +21,9 @@ use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
 use crate::plex::client::{
-    plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed, safe_rating_key,
-    safe_transcode_session, TOKEN_HEADER as PLEX_TOKEN_HEADER,
+    plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed,
+    safe_burn_in_stream_id, safe_rating_key, safe_transcode_session,
+    TOKEN_HEADER as PLEX_TOKEN_HEADER,
 };
 
 const MAX_CONCURRENT_REQUESTS: usize = 8;
@@ -563,13 +564,30 @@ fn transcode_start_query_allowed(query: Option<&str>) -> bool {
         return false;
     }
     for (name, expected) in [
-        ("mediaIndex", "0"),
-        ("partIndex", "0"),
         ("protocol", "hls"),
         ("directPlay", "0"),
         ("directStream", "1"),
     ] {
         if query_param(query, name).is_some_and(|value| value != expected) {
+            return false;
+        }
+    }
+    for name in ["mediaIndex", "partIndex"] {
+        if let Some(value) = query_param(query, name) {
+            if value.is_empty()
+                || value.len() > 3
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+    }
+    if query_param(query, "subtitles").is_some_and(|value| value != "burn" && value != "none") {
+        return false;
+    }
+    let burn = query_param(query, "subtitles").as_deref() == Some("burn");
+    if let Some(value) = query_param(query, "subtitleStreamID") {
+        if !burn || !safe_burn_in_stream_id(&value) {
             return false;
         }
     }
@@ -742,6 +760,9 @@ async fn send_upstream(
             .header("X-Plex-Product", "Marquee")
             .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
             .header("X-Plex-Platform", "Windows");
+        if let Some(session) = state.transcode_session() {
+            request = request.header("X-Plex-Session-Identifier", session);
+        }
     }
     // A transcode playlist is small text. A Range header on it would make Plex
     // return a fragment that cannot be rewritten safely. Segments keep Range.
@@ -1683,7 +1704,7 @@ mod tests {
 
     fn transcode_start_query() -> String {
         format!(
-            "path=%2Flibrary%2Fmetadata%2F1001&mediaIndex=0&partIndex=0&protocol=hls&directPlay=0&directStream=1&fastSeek=1&copyts=1&session={PLEX_SESSION}"
+            "path=%2Flibrary%2Fmetadata%2F1001&mediaIndex=0&partIndex=0&protocol=hls&directPlay=0&directStream=1&fastSeek=1&copyts=1&subtitles=none&session={PLEX_SESSION}"
         )
     }
 

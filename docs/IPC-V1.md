@@ -78,7 +78,7 @@ use the demo payloads in `src/lib/data/demo.ts`.
 | `media_server_test` | `{ serverId: string }` | `MediaServerHealth` |
 | `media_server_remove` | `{ serverId: string }` | `void` |
 | `media_server_browse` | `{ input: MediaServerBrowseInput }` | `MediaItemPage` |
-| `media_playback_plan` | `{ serverId: string; itemId: string }` | `PlaybackPlan` |
+| `media_playback_plan` | `{ serverId: string; itemId: string; subtitleStreamId?: string \| null; startPositionSec?: number \| null }` | `PlaybackPlan` |
 | `media_transcode_stop` | `{ serverId: string; sessionId: string }` | `void` |
 | `media_progress_set` | `{ input: MediaProgressInput }` | `MediaProgressResult` |
 | `media_playback_open` | `{ serverId: string; itemId: string }` | `PlaybackSourceLink` |
@@ -614,7 +614,8 @@ type PlaybackSubtitle = {
   id: string;               // stable track id; two tracks can share a language
   language: string;
   label: string;
-  url: string;              // proxied WebVTT URL, never a token-bearing URL
+  url: string;              // proxied WebVTT URL, or "" for a burned-in image track
+  burnIn: boolean;          // true for Plex image subtitles; never a <track>
 };
 
 type PlaybackVariant = {
@@ -739,12 +740,13 @@ position. The Plex token is never copied into the plan or the URL. There is no
 Plex quality menu: the first compatible part is the one Source, and the player
 shows one option with "This source has one quality."
 
-The same plan carries every text subtitle stream (`streamType=3`) from the
-selected part, except image codecs such as PGS, VOBSUB and DVD subtitles. Each
-`PlaybackSubtitle` has a stable `plex-<streamId>` id, the language tag, the Plex
-display title and a proxy URL `/library/streams/<id>`. The proxy returns WebVTT.
-The HLS plan carries the text subtitle streams from `mediaIndex=0` and
-`partIndex=0` in the same shape. Image subtitles and burn-in are deferred.
+The same plan carries text and image subtitle streams (`streamType=3`) from the
+selected part. A text track has a stable `plex-<streamId>` id, the language tag,
+the Plex display title, a proxy URL `/library/streams/<id>` and
+`burnIn: false`; the proxy returns WebVTT. An image track (PGS, VOBSUB or a DVD
+subtitle) has a numeric `plex-<streamId>` id, `burnIn: true` and an empty `url`.
+The HLS plan carries the streams from its selected media and part in the same
+shape. Image tracks are never attached as `<track>` elements.
 
 Resume compares the local `media_playback.updated_at` with the Plex
 `lastViewedAt`. The newer position wins. A completed local row, or a Plex item
@@ -752,15 +754,21 @@ with `viewCount > 0`, starts at zero. A position at or below 4 seconds or at or
 above 95 percent does not resume. The merged value is the single
 `resumePositionSec` used by the player bar and time chip.
 
-If no part is compatible, the command starts a Plex universal HLS transcode.
-It builds a loopback proxy URL for
-`/video/:/transcode/universal/start.m3u8` with
-`path=/library/metadata/<ratingKey>`, `mediaIndex=0`, `partIndex=0`,
+If no part is compatible, or `subtitleStreamId` names an image track, the
+command starts a Plex universal HLS transcode. It builds a loopback proxy URL
+for `/video/:/transcode/universal/start.m3u8` with
+`path=/library/metadata/<ratingKey>`, the selected `mediaIndex` and `partIndex`,
 `protocol=hls`, `directPlay=0`, `directStream=1`, `fastSeek=1`, `copyts=1`, a
-random 32 hex `session` and an `offset` in seconds when the item resumes. The
-Plex token is never in the URL; the proxy adds `X-Plex-Token`,
-`X-Plex-Client-Identifier`, `X-Plex-Product`, `X-Plex-Version` and
-`X-Plex-Platform`. The plan is one `PlaybackVariant` labelled `Transcoded` with
+random 32 hex `session`, `subtitles=none`, and an `offset` in seconds when the
+item resumes or an explicit `startPositionSec` is supplied. A burn-in request
+first writes the part subtitle selection through `PUT /library/parts/<partId>`
+and asks `/video/:/transcode/universal/decision` with the same session, then
+adds `subtitles=burn` and `subtitleStreamID=<id>` instead of
+`subtitles=none`. The numeric stream id is bounded
+to 1 through 2147483647. The Plex token is never in a URL; the proxy adds
+`X-Plex-Token`, `X-Plex-Client-Identifier`, `X-Plex-Product`, `X-Plex-Version`,
+`X-Plex-Platform` and the active `X-Plex-Session-Identifier`. The plan is one
+`PlaybackVariant` labelled `Transcoded` with
 `kind: "hls"`, the same duration, title, year, proxied poster, `serverId`,
 rating key, `playSessionId` and resume position. The Rust command preflights the
 start playlist before it returns the plan and registers the session with the
@@ -1104,10 +1112,14 @@ hls.js; a failed probe, an unsupported browser or a fatal HLS error shows the
 "This file needs transcoding" panel with Open in Plex and stops the transcode.
 It destroys the Hls instance on source change, back and unmount. A preview
 sample uses a generated SMPTE test pattern, labelled as such, not a real Plex
-transcode. Jellyfin files outside the direct-play matrix return
-`JELLYFIN_TRANSCODE_REQUIRED` and open in Jellyfin rather than faking playback.
-libmpv remains the next advanced-format step for MKV, HDR, richer subtitles and
-DASH, per D-10.
+transcode. Image subtitle tracks are listed with a Burn-in label. Selecting one
+stops any old transcode and re-plans the item at the current video position
+with `subtitleStreamId`; selecting Off or a text track re-plans the normal
+source at the current position and applies the text track after the new plan
+loads. Text tracks stay same-origin blob tracks. Jellyfin files outside the
+direct-play matrix return `JELLYFIN_TRANSCODE_REQUIRED` and open in Jellyfin
+rather than faking playback. libmpv remains the next advanced-format step for
+MKV, HDR, richer subtitles and DASH, per D-10.
 
 ### 6.7 Image cache
 

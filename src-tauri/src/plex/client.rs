@@ -359,13 +359,33 @@ impl PlexClient {
 
     /// Ask Plex to start the universal HLS transcoder for one item. The
     /// returned playlist is discarded here; the loopback proxy fetches it again
-    /// for the player. A failed start becomes a typed transcode failure at the
-    /// service boundary, never a fake play.
+    /// for the player. A burn-in request first asks the decision endpoint,
+    /// which makes Plex select the image subtitle and add the overlay filter.
+    /// A failed start becomes a typed transcode failure at the service
+    /// boundary, never a fake play.
     pub async fn transcode_start_check(
         &self,
         token: &str,
         query: &[(&str, String)],
     ) -> AppResult<()> {
+        let session_id = query
+            .iter()
+            .find(|(name, _)| *name == "session")
+            .map(|(_, value)| value.as_str());
+        if let Some(stream_id) = burn_in_stream_id(query) {
+            self.transcode_decision_check(token, query, stream_id)
+                .await?;
+        } else {
+            // Plex ties a start to a decision for the session identifier. A
+            // fresh session id therefore needs a decision even without burn-in.
+            self.get_container_with_session(
+                token,
+                "video/:/transcode/universal/decision",
+                query,
+                session_id,
+            )
+            .await?;
+        }
         let mut url = self.endpoint("video/:/transcode/universal/start.m3u8")?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -374,7 +394,7 @@ impl PlexClient {
             }
         }
         let request_url = url.clone();
-        let request = self
+        let mut request = self
             .http
             .request(Method::GET, url)
             .header(ACCEPT, "*/*")
@@ -383,6 +403,9 @@ impl PlexClient {
             .header("X-Plex-Version", &self.version)
             .header("X-Plex-Platform", "Windows")
             .header(TOKEN_HEADER, token);
+        if let Some(session_id) = session_id {
+            request = request.header("X-Plex-Session-Identifier", session_id);
+        }
         let response = request.send().await.map_err(network_error)?;
         if response.status().is_redirection() {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
@@ -443,6 +466,114 @@ impl PlexClient {
         Ok(())
     }
 
+    /// Ask Plex what it would do for a burn-in query. Plex marks the selected
+    /// image stream with `decision=burn` only after the part selection has been
+    /// updated. That update is visible immediately in most cases, but a fast
+    /// follow-up can still see the old part state, so retry briefly.
+    async fn transcode_decision_check(
+        &self,
+        token: &str,
+        query: &[(&str, String)],
+        stream_id: &str,
+    ) -> AppResult<()> {
+        let session_id = query
+            .iter()
+            .find(|(name, _)| *name == "session")
+            .map(|(_, value)| value.as_str());
+        let mut last_error = None;
+        for attempt in 0..4 {
+            match self
+                .transcode_decision_once(token, query, stream_id, session_id)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            AppError::media_playback_failed("Plex did not select the image subtitle for burn-in.")
+        }))
+    }
+
+    async fn transcode_decision_once(
+        &self,
+        token: &str,
+        query: &[(&str, String)],
+        stream_id: &str,
+        session_id: Option<&str>,
+    ) -> AppResult<()> {
+        let decision = self
+            .get_container_with_session(
+                token,
+                "video/:/transcode/universal/decision",
+                query,
+                session_id,
+            )
+            .await?;
+        let burns = decision
+            .children_named(&["Metadata"])
+            .into_iter()
+            .next()
+            .and_then(|node| node.children_named(&["Media"]).into_iter().next())
+            .and_then(|media| media.children_named(&["Part"]).into_iter().next())
+            .and_then(|part| {
+                part.children_named(&["Stream"]).into_iter().find(|stream| {
+                    stream.attr_i64("streamType") == Some(3) && stream.attr("id") == Some(stream_id)
+                })
+            })
+            .and_then(|stream| stream.attr("decision"))
+            .is_some_and(|decision| decision.eq_ignore_ascii_case("burn"));
+        if burns {
+            Ok(())
+        } else {
+            Err(AppError::media_playback_failed(
+                "Plex did not select the image subtitle for burn-in.",
+            ))
+        }
+    }
+
+    /// Persist the selected subtitle on one media part. Plex reads this state
+    /// when it decides how to transcode. `None` clears the selection.
+    pub async fn set_part_subtitle(
+        &self,
+        token: &str,
+        part_id: &str,
+        stream_id: Option<&str>,
+    ) -> AppResult<()> {
+        let part_id = safe_key(part_id, "part")?;
+        let stream_id = stream_id.unwrap_or("0");
+        if stream_id != "0" && !safe_burn_in_stream_id(stream_id) {
+            return Err(AppError::media_playback_rejected(
+                "The Plex subtitle stream id is not valid.",
+            ));
+        }
+        let mut url = self.endpoint(&format!("library/parts/{part_id}"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("subtitleStreamID", stream_id);
+            pairs.append_pair("allParts", "1");
+        }
+        let request = self
+            .http
+            .request(Method::PUT, url)
+            .header(ACCEPT, "application/json")
+            .header("X-Plex-Client-Identifier", CLIENT_ID)
+            .header("X-Plex-Product", "Marquee")
+            .header("X-Plex-Version", &self.version)
+            .header("X-Plex-Platform", "Windows")
+            .header(TOKEN_HEADER, token);
+        let response = request.send().await.map_err(network_error)?;
+        if let Some(error) = status_error(response.status()) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Stop one universal transcode session. Plex returns 404 when the session
     /// has already ended, which is a successful stop from the app's view.
     pub async fn stop_transcode(&self, token: &str, session_id: &str) -> AppResult<()> {
@@ -461,6 +592,7 @@ impl PlexClient {
             .header("X-Plex-Product", "Marquee")
             .header("X-Plex-Version", &self.version)
             .header("X-Plex-Platform", "Windows")
+            .header("X-Plex-Session-Identifier", session_id)
             .header(TOKEN_HEADER, token);
         let response = request.send().await.map_err(network_error)?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -518,6 +650,17 @@ impl PlexClient {
         path: &str,
         query: &[(&str, String)],
     ) -> AppResult<Container> {
+        self.get_container_with_session(token, path, query, None)
+            .await
+    }
+
+    async fn get_container_with_session(
+        &self,
+        token: &str,
+        path: &str,
+        query: &[(&str, String)],
+        session_id: Option<&str>,
+    ) -> AppResult<Container> {
         let mut url = self.endpoint(path)?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -525,14 +668,18 @@ impl PlexClient {
                 pairs.append_pair(name, value);
             }
         }
-        let request = self
+        let mut request = self
             .http
             .request(Method::GET, url)
             .header(ACCEPT, "application/json")
             .header("X-Plex-Client-Identifier", CLIENT_ID)
             .header("X-Plex-Product", "Marquee")
             .header("X-Plex-Version", &self.version)
+            .header("X-Plex-Platform", "Windows")
             .header(TOKEN_HEADER, token);
+        if let Some(session_id) = session_id {
+            request = request.header("X-Plex-Session-Identifier", session_id);
+        }
         let response = request.send().await.map_err(network_error)?;
         let status = response.status();
         if let Some(error) = status_error(status) {
@@ -860,12 +1007,28 @@ pub fn safe_transcode_session(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
+/// A Plex subtitle stream id used for burn-in. Plex ids are positive integers;
+/// keep the value numeric and bounded before it reaches the transcode query.
+pub fn safe_burn_in_stream_id(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 10
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value
+            .parse::<i64>()
+            .is_ok_and(|id| (1..=2_147_483_647).contains(&id))
+}
+
 /// The Plex universal transcoder query. `path` is the item metadata path, not a
 /// file path. The token is never part of this query; it travels in the header.
+#[allow(clippy::too_many_arguments)]
 pub fn transcode_query(
     rating_key: &str,
     session_id: &str,
     offset_sec: i64,
+    media_index: usize,
+    part_index: usize,
+    burn_in_stream_id: Option<&str>,
 ) -> AppResult<Vec<(&'static str, String)>> {
     let key = safe_key(rating_key, "item")?;
     if !safe_transcode_session(session_id) {
@@ -873,10 +1036,15 @@ pub fn transcode_query(
             "The Plex transcode session id is not valid.",
         ));
     }
+    if media_index > 999 || part_index > 999 {
+        return Err(AppError::media_playback_rejected(
+            "The Plex media or part index is not valid.",
+        ));
+    }
     let mut query = vec![
         ("path", format!("/library/metadata/{key}")),
-        ("mediaIndex", "0".to_string()),
-        ("partIndex", "0".to_string()),
+        ("mediaIndex", media_index.to_string()),
+        ("partIndex", part_index.to_string()),
         ("protocol", "hls".to_string()),
         ("directPlay", "0".to_string()),
         ("directStream", "1".to_string()),
@@ -884,10 +1052,36 @@ pub fn transcode_query(
         ("copyts", "1".to_string()),
         ("session", session_id.to_string()),
     ];
+    if let Some(stream_id) = burn_in_stream_id {
+        if !safe_burn_in_stream_id(stream_id) {
+            return Err(AppError::media_playback_rejected(
+                "The Plex subtitle stream id is not valid.",
+            ));
+        }
+        query.push(("subtitles", "burn".to_string()));
+        query.push(("subtitleStreamID", stream_id.trim().to_string()));
+    } else {
+        // Keep a stale selected image track from turning a normal HLS plan into
+        // a burn-in. Text tracks are fetched separately by the player.
+        query.push(("subtitles", "none".to_string()));
+    }
     if offset_sec > 0 {
         query.push(("offset", offset_sec.clamp(0, 100 * 60 * 60).to_string()));
     }
     Ok(query)
+}
+
+fn burn_in_stream_id<'a>(query: &'a [(&str, String)]) -> Option<&'a str> {
+    let burn = query
+        .iter()
+        .any(|(name, value)| *name == "subtitles" && value == "burn");
+    if !burn {
+        return None;
+    }
+    query
+        .iter()
+        .find(|(name, _)| *name == "subtitleStreamID")
+        .map(|(_, value)| value.as_str())
 }
 
 fn safe_key<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
@@ -1833,7 +2027,7 @@ mod tests {
     #[test]
     fn transcode_query_is_narrow_and_token_free() {
         let session = "abcdef0123456789abcdef0123456789";
-        let query = transcode_query("1001", session, 60).expect("query");
+        let query = transcode_query("1001", session, 60, 0, 0, None).expect("query");
         let values: BTreeMap<&str, &str> = query
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
@@ -1848,12 +2042,37 @@ mod tests {
         assert_eq!(values.get("copyts"), Some(&"1"));
         assert_eq!(values.get("session"), Some(&session));
         assert_eq!(values.get("offset"), Some(&"60"));
+        assert_eq!(values.get("subtitles"), Some(&"none"));
+        assert!(!values.contains_key("subtitleStreamID"));
         assert!(query.iter().all(|(_, value)| !value.contains("token")));
-        assert!(transcode_query("../1001", session, 0).is_err());
-        assert!(transcode_query("1001", "../session", 0).is_err());
+        assert!(transcode_query("../1001", session, 0, 0, 0, None).is_err());
+        assert!(transcode_query("1001", "../session", 0, 0, 0, None).is_err());
         assert!(!safe_transcode_session("short"));
         assert!(!safe_transcode_session("../abcdef0123456789"));
         assert!(safe_transcode_session(session));
+        assert!(!safe_burn_in_stream_id(""));
+        assert!(!safe_burn_in_stream_id("0"));
+        assert!(!safe_burn_in_stream_id("-7"));
+        assert!(!safe_burn_in_stream_id("7abc"));
+        assert!(!safe_burn_in_stream_id("99999999999"));
+        assert!(safe_burn_in_stream_id("7"));
+        assert!(safe_burn_in_stream_id("2147483647"));
+
+        let burned = transcode_query("1001", session, 42, 1, 2, Some("61")).expect("burn query");
+        let values: BTreeMap<&str, &str> = burned
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        assert_eq!(values.get("mediaIndex"), Some(&"1"));
+        assert_eq!(values.get("partIndex"), Some(&"2"));
+        assert_eq!(values.get("offset"), Some(&"42"));
+        assert_eq!(values.get("subtitles"), Some(&"burn"));
+        assert_eq!(values.get("subtitleStreamID"), Some(&"61"));
+        assert!(burned
+            .iter()
+            .all(|(name, value)| *name != "X-Plex-Token" && !value.contains("token")));
+        assert!(transcode_query("1001", session, 0, 0, 0, Some("../61")).is_err());
+        assert!(transcode_query("1001", session, 0, 0, 0, Some("0")).is_err());
     }
 
     #[tokio::test]
@@ -1861,6 +2080,11 @@ mod tests {
         let session = "abcdef0123456789abcdef0123456789";
         let server = MockJellyfin::start(|request| {
             if request
+                .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(200, r#"{"MediaContainer":{}}"#)
+            } else if request
                 .path
                 .starts_with("/video/:/transcode/universal/start.m3u8?")
             {
@@ -1879,7 +2103,7 @@ mod tests {
             }
         });
         let client = client(&server);
-        let query = transcode_query("1001", session, 0).expect("query");
+        let query = transcode_query("1001", session, 0, 0, 0, None).expect("query");
         client
             .transcode_start_check("plex-secret-123", &query)
             .await
@@ -1900,6 +2124,13 @@ mod tests {
                 .get("x-plex-client-identifier")
                 .map(String::as_str),
             Some(CLIENT_ID)
+        );
+        assert_eq!(
+            start
+                .headers
+                .get("x-plex-session-identifier")
+                .map(String::as_str),
+            Some(session)
         );
         assert!(!start.path.contains("plex-secret-123"));
 
@@ -1932,35 +2163,49 @@ mod tests {
     #[tokio::test]
     async fn a_transcode_start_redirect_is_checked_for_the_session_path() {
         let session = "abcdef0123456789abcdef0123456789";
-        let server = MockJellyfin::start(move |_| {
-            Reply::bytes_with_headers(
-                302,
-                "text/plain",
-                Vec::new(),
-                vec![(
-                    "Location".to_string(),
-                    format!("/video/:/transcode/universal/session/{session}/base/index.m3u8"),
-                )],
-            )
+        let server = MockJellyfin::start(move |request| {
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(200, r#"{"MediaContainer":{}}"#)
+            } else {
+                Reply::bytes_with_headers(
+                    302,
+                    "text/plain",
+                    Vec::new(),
+                    vec![(
+                        "Location".to_string(),
+                        format!("/video/:/transcode/universal/session/{session}/base/index.m3u8"),
+                    )],
+                )
+            }
         });
         let plex_client = client(&server);
-        let query = transcode_query("1001", session, 0).expect("query");
+        let query = transcode_query("1001", session, 0, 0, 0, None).expect("query");
         plex_client
             .transcode_start_check("plex-secret-123", &query)
             .await
             .expect("same origin redirect");
 
-        let foreign = MockJellyfin::start(|_| {
-            Reply::bytes_with_headers(
-                302,
-                "text/plain",
-                Vec::new(),
-                vec![(
-                    "Location".to_string(),
-                    "http://evil.example/video/:/transcode/universal/session/x/base/index.m3u8"
-                        .to_string(),
-                )],
-            )
+        let foreign = MockJellyfin::start(|request| {
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(200, r#"{"MediaContainer":{}}"#)
+            } else {
+                Reply::bytes_with_headers(
+                    302,
+                    "text/plain",
+                    Vec::new(),
+                    vec![(
+                        "Location".to_string(),
+                        "http://evil.example/video/:/transcode/universal/session/x/base/index.m3u8"
+                            .to_string(),
+                    )],
+                )
+            }
         });
         let error = client(&foreign)
             .transcode_start_check("plex-secret-123", &query)
@@ -1972,8 +2217,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_playlist_transcode_start_is_rejected() {
-        let server = MockJellyfin::start(|_| Reply::json(200, r#"{"error":"not hls"}"#));
-        let query = transcode_query("1001", "abcdef0123456789abcdef0123456789", 0).expect("query");
+        let server = MockJellyfin::start(|request| {
+            if request
+                .path
+                .starts_with("/video/:/transcode/universal/decision?")
+            {
+                Reply::json(200, r#"{"MediaContainer":{}}"#)
+            } else {
+                Reply::json(200, r#"{"error":"not hls"}"#)
+            }
+        });
+        let query = transcode_query("1001", "abcdef0123456789abcdef0123456789", 0, 0, 0, None)
+            .expect("query");
         let error = client(&server)
             .transcode_start_check("plex-secret-123", &query)
             .await

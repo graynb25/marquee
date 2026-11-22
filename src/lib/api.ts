@@ -432,6 +432,7 @@ export interface PlaybackSubtitle {
   language: string;
   label: string;
   url: string;
+  burnIn: boolean;
 }
 
 export interface PlaybackVariant {
@@ -1350,14 +1351,22 @@ export async function offerOpen(input: OfferOpenInput): Promise<OfferOpenResult>
   return call<OfferOpenResult>("offer_open", { input });
 }
 
-export async function playerSource(titleId: string): Promise<PlaybackPlan> {
+export interface MediaPlaybackPlanOptions {
+  subtitleStreamId?: string | null;
+  startPositionSec?: number | null;
+}
+
+export async function playerSource(
+  titleId: string,
+  options: MediaPlaybackPlanOptions = {},
+): Promise<PlaybackPlan> {
   const jellyfin = parseJellyfinItemId(titleId);
   if (jellyfin) {
-    return mediaPlaybackPlan(jellyfin.serverId, jellyfin.itemId);
+    return mediaPlaybackPlan(jellyfin.serverId, jellyfin.itemId, options);
   }
   const plex = parsePlexItemId(titleId);
   if (plex) {
-    return mediaPlaybackPlan(plex.serverId, plex.itemId);
+    return mediaPlaybackPlan(plex.serverId, plex.itemId, options);
   }
   if (!isTauri()) {
     const plan = builtinPlaybackPlan(titleId);
@@ -1375,13 +1384,22 @@ export async function playerSource(titleId: string): Promise<PlaybackPlan> {
 export async function mediaPlaybackPlan(
   serverId: string,
   itemId: string,
+  options: MediaPlaybackPlanOptions = {},
 ): Promise<PlaybackPlan> {
   if (!isTauri()) {
     const server = demoMediaServerList().find((entry) => entry.id === serverId);
     if (server?.kind === "plex") return demoPlexPlaybackPlan(serverId, itemId);
     return demoJellyfinPlaybackPlan(serverId, itemId);
   }
-  return call<PlaybackPlan>("media_playback_plan", { serverId, itemId });
+  return call<PlaybackPlan>("media_playback_plan", {
+    serverId,
+    itemId,
+    subtitleStreamId: options.subtitleStreamId ?? null,
+    startPositionSec:
+      options.startPositionSec === null || options.startPositionSec === undefined
+        ? null
+        : Math.round(options.startPositionSec),
+  });
 }
 
 export async function mediaTranscodeStop(

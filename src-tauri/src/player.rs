@@ -58,7 +58,11 @@ pub struct PlaybackSubtitle {
     pub id: String,
     pub language: String,
     pub label: String,
+    /// Empty for an image track. Text tracks carry a proxied WebVTT URL.
     pub url: String,
+    /// Plex image subtitles are rendered into the video by the server. They
+    /// have no fetchable URL and are never attached as a `<track>`.
+    pub burn_in: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -231,6 +235,7 @@ pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<P
                 language: (*language).to_string(),
                 label: (*label).to_string(),
                 url: (*url).to_string(),
+                burn_in: false,
             })
         })
         .collect::<AppResult<Vec<_>>>()?;

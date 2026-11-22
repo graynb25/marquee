@@ -11,6 +11,7 @@
     playerSource,
     progressSet,
     titleDetail,
+    type MediaPlaybackPlanOptions,
     type PlaybackPlan,
     type PlaybackSubtitle,
   } from "../api";
@@ -76,6 +77,7 @@
   let hlsToken = 0;
   let hlsStartTimer: number | null = null;
   let transcodeStopSent = false;
+  let planToken = 0;
 
   const isMediaServerPlan = $derived(
     Boolean(plan?.serverId && plan?.itemId),
@@ -292,7 +294,16 @@
     }, 30000);
   }
 
-  async function loadPlan(): Promise<void> {
+  interface PlanLoadOptions {
+    startPositionSec?: number | null;
+    burnInStreamId?: string | null;
+    subtitleId?: string;
+  }
+
+  async function loadPlan(options: PlanLoadOptions = {}): Promise<void> {
+    const token = planToken + 1;
+    planToken = token;
+    const requestedSubtitleId = options.subtitleId ?? "off";
     status = "loading";
     clearSubtitleTracks();
     planError = "";
@@ -301,9 +312,13 @@
     mediaError = "";
     serverStopped = false;
     transcodeStopSent = false;
+    const request: MediaPlaybackPlanOptions = {
+      subtitleStreamId: options.burnInStreamId ?? null,
+      startPositionSec: options.startPositionSec ?? null,
+    };
     try {
-      const fetched = await playerSource(id);
-      if (cancelled) {
+      const fetched = await playerSource(id, request);
+      if (cancelled || token !== planToken) {
         void stopTranscodeFor(fetched);
         return;
       }
@@ -317,6 +332,10 @@
       }
       if (fetched.kind === "hls") {
         const Hls = await loadHls();
+        if (cancelled || token !== planToken) {
+          void stopTranscodeFor(fetched);
+          return;
+        }
         if (!Hls || !Hls.isSupported()) {
           plan = fetched;
           applyInitialVariant(fetched);
@@ -336,7 +355,7 @@
           fetched.variants.find((entry) => entry.id === activeVariantId) ??
           fetched.variants[0];
         if (!(await probeHls(variant?.url ?? fetched.url))) {
-          if (cancelled) {
+          if (cancelled || token !== planToken) {
             void stopTranscodeFor(fetched);
             return;
           }
@@ -347,20 +366,21 @@
           return;
         }
       }
-      if (cancelled) {
+      if (cancelled || token !== planToken) {
         void stopTranscodeFor(fetched);
         return;
       }
-      void loadSubtitleTracks(fetched.subtitles);
+      await loadSubtitleTracks(fetched.subtitles);
       await applyResume(fetched);
       status = "ready";
       await tick();
+      applySubtitleSelection(requestedSubtitleId);
       if (videoEl) {
         videoEl.volume = volume;
         videoEl.muted = muted;
       }
     } catch (caught) {
-      if (cancelled) return;
+      if (cancelled || token !== planToken) return;
       planError = describeApiError(caught);
       planErrorCode = apiErrorCode(caught) ?? "";
       planExternalUrl =
@@ -640,11 +660,17 @@
     ended = false;
     mediaError = "";
     if (plan?.kind === "hls") {
+      const selected = subtitleTracks.find((track) => track.id === subtitleId);
+      const streamId = selected?.burnIn ? burnInStreamId(selected) : null;
       transcodeStopSent = false;
       pendingResumeSec = null;
       current = 0;
       autoPlayPending = true;
-      void loadPlan();
+      void loadPlan({
+        startPositionSec: 0,
+        burnInStreamId: streamId,
+        subtitleId: selected ? subtitleId : "off",
+      });
       return;
     }
     videoEl.currentTime = 0;
@@ -741,6 +767,12 @@
     subtitleId = "off";
   }
 
+  function revokeSubtitleUrls(items: PlaybackSubtitle[]): void {
+    for (const item of items) {
+      if (item.url) URL.revokeObjectURL(item.url);
+    }
+  }
+
   async function loadSubtitleTracks(
     subtitles: PlaybackSubtitle[],
   ): Promise<void> {
@@ -750,9 +782,16 @@
     const loaded: PlaybackSubtitle[] = [];
     for (const subtitle of subtitles) {
       if (generation !== subtitleGeneration) {
-        for (const item of loaded) URL.revokeObjectURL(item.url);
+        revokeSubtitleUrls(loaded);
         return;
       }
+      if (subtitle.burnIn) {
+        // The server renders image subtitles into the transcode. There is no
+        // URL to fetch and no <track> to attach.
+        loaded.push(subtitle);
+        continue;
+      }
+      if (!subtitle.url) continue;
       try {
         const response = await fetch(subtitle.url, {
           headers: { Accept: "text/vtt, */*" },
@@ -760,7 +799,7 @@
         if (!response.ok) continue;
         const text = await response.text();
         if (generation !== subtitleGeneration) {
-          for (const item of loaded) URL.revokeObjectURL(item.url);
+          revokeSubtitleUrls(loaded);
           return;
         }
         const url = URL.createObjectURL(
@@ -772,26 +811,104 @@
       }
     }
     if (generation !== subtitleGeneration) {
-      for (const item of loaded) URL.revokeObjectURL(item.url);
+      revokeSubtitleUrls(loaded);
       return;
     }
-    subtitleUrls = loaded.map((item) => item.url);
+    subtitleUrls = loaded
+      .filter((item) => !item.burnIn && item.url)
+      .map((item) => item.url);
     subtitleTracks = loaded;
   }
 
-  function setSubtitle(id: string): void {
-    subtitleId = id;
-    subtitleMenuOpen = false;
-    qualityMenuOpen = false;
+  function applySubtitleSelection(id: string): void {
+    const exists =
+      id === "off" || subtitleTracks.some((track) => track.id === id);
+    subtitleId = exists ? id : "off";
     if (!videoEl) return;
+    const textTracks = subtitleTracks.filter((track) => !track.burnIn);
     const selected =
-      id === "off" ? -1 : subtitleTracks.findIndex((item) => item.id === id);
+      subtitleId === "off"
+        ? -1
+        : textTracks.findIndex((item) => item.id === subtitleId);
     const tracks = videoEl.textTracks;
     for (let index = 0; index < tracks.length; index += 1) {
       const track = tracks[index];
       if (!track) continue;
       track.mode = index === selected ? "showing" : "disabled";
     }
+  }
+
+  function selectedSubtitleTrack(): PlaybackSubtitle | null {
+    return subtitleTracks.find((track) => track.id === subtitleId) ?? null;
+  }
+
+  function burnInIsActive(): boolean {
+    return Boolean(selectedSubtitleTrack()?.burnIn && plan?.kind === "hls");
+  }
+
+  function burnInStreamId(track: PlaybackSubtitle): string | null {
+    const match = /^plex-(\d{1,10})$/.exec(track.id);
+    return match?.[1] ?? null;
+  }
+
+  async function replanAtCurrentPosition(
+    nextSubtitleId: string,
+    streamId: string | null,
+  ): Promise<void> {
+    if (!plan) return;
+    const previous = plan;
+    const position = videoEl?.currentTime ?? current;
+    const wasPlaying =
+      Boolean(videoEl && !videoEl.paused && !videoEl.ended) && !ended;
+    if (videoEl && position > 0) void persist(false);
+    if (previous.kind === "hls") {
+      transcodeStopSent = true;
+      await stopTranscodeFor(previous);
+    }
+    destroyHls();
+    mediaError = "";
+    ended = false;
+    buffering = true;
+    pendingResumeSec = position > 0.5 ? position : null;
+    resumePlayPending = wasPlaying;
+    autoPlayPending = false;
+    await loadPlan({
+      startPositionSec: position,
+      burnInStreamId: streamId,
+      subtitleId: nextSubtitleId,
+    });
+  }
+
+  function setSubtitle(id: string): void {
+    subtitleMenuOpen = false;
+    qualityMenuOpen = false;
+    if (!plan) {
+      wake();
+      return;
+    }
+    const target = subtitleTracks.find((track) => track.id === id) ?? null;
+    if (id !== "off" && target?.burnIn) {
+      const streamId = burnInStreamId(target);
+      if (!streamId) {
+        app.announce("That Plex subtitle track cannot be burned in.");
+        wake();
+        return;
+      }
+      if (plan.kind === "hls" && subtitleId === id) {
+        applySubtitleSelection(id);
+        wake();
+        return;
+      }
+      void replanAtCurrentPosition(id, streamId);
+      wake();
+      return;
+    }
+    if (burnInIsActive()) {
+      void replanAtCurrentPosition(id, null);
+      wake();
+      return;
+    }
+    applySubtitleSelection(id);
     wake();
   }
 
@@ -1229,7 +1346,7 @@
       onvolumechange={onVolumeChange}
       onerror={onMediaError}
     >
-      {#each subtitleTracks as subtitle (subtitle.id)}
+      {#each subtitleTracks.filter((subtitle) => !subtitle.burnIn) as subtitle (subtitle.id)}
         <track
           kind="subtitles"
           src={subtitle.url}
@@ -1443,21 +1560,26 @@
             {#if subtitleMenuOpen}
               <div class="cc-menu" role="menu" aria-label="Subtitles">
                 <button
+                  class="cc-option"
                   class:active={subtitleId === "off"}
                   role="menuitemradio"
                   aria-checked={subtitleId === "off"}
                   onclick={() => setSubtitle("off")}
                 >
-                  Off
+                  <span>Off</span>
                 </button>
                 {#each subtitleTracks as subtitle (subtitle.id)}
                   <button
+                    class="cc-option"
                     class:active={subtitleId === subtitle.id}
                     role="menuitemradio"
                     aria-checked={subtitleId === subtitle.id}
                     onclick={() => setSubtitle(subtitle.id)}
                   >
-                    {subtitle.label}
+                    <span class="cc-option-label">{subtitle.label}</span>
+                    {#if subtitle.burnIn}
+                      <span class="burn-in-tag">Burn-in</span>
+                    {/if}
                   </button>
                 {/each}
               </div>
@@ -1857,7 +1979,7 @@
     position: absolute;
     right: 0;
     bottom: 46px;
-    width: 184px;
+    width: 224px;
     overflow: hidden;
     border: 1px solid var(--line-strong);
     border-radius: 12px;
@@ -1867,7 +1989,6 @@
   }
 
   .cc-menu button {
-    display: block;
     width: 100%;
     padding: 10px 14px;
     color: var(--ink-2);
@@ -1879,6 +2000,31 @@
   .cc-menu button.active {
     background: rgb(247 239 227 / 0.09);
     color: var(--ink);
+  }
+
+  .cc-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .cc-option-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .burn-in-tag {
+    flex: none;
+    padding: 2px 6px;
+    border: 1px solid rgb(247 239 227 / 0.18);
+    border-radius: 999px;
+    color: var(--ember);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
   }
 
   .center-play {
