@@ -346,9 +346,9 @@
               </div>
               <p>
                 This title lives on your own Plex server. Marquee plays a
-                browser-compatible direct stream through a loopback proxy and
-                sends position and pause state back to Plex. A file that needs
-                transcoding opens in Plex instead.
+                browser-compatible direct stream through a loopback proxy.
+                Other files use a Plex HLS transcode through the same proxy,
+                and position and pause state still report to Plex.
               </p>
               <div class="server-actions">
                 <button class="button-line" onclick={openSettings}>

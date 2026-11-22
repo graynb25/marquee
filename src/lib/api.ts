@@ -59,6 +59,7 @@ export type ApiErrorCode =
   | "MEDIA_PLAYBACK_PROXY"
   | "JELLYFIN_TRANSCODE_REQUIRED"
   | "PLEX_TRANSCODE_REQUIRED"
+  | "PLEX_TRANSCODE_FAILED"
   | "MEDIA_SERVER_UNREACHABLE"
   | "MEDIA_SERVER_AUTH"
   | "MEDIA_SERVER_INVALID"
@@ -1376,6 +1377,14 @@ export async function mediaPlaybackPlan(
   return call<PlaybackPlan>("media_playback_plan", { serverId, itemId });
 }
 
+export async function mediaTranscodeStop(
+  serverId: string,
+  sessionId: string,
+): Promise<void> {
+  if (!isTauri()) return;
+  await call<void>("media_transcode_stop", { serverId, sessionId });
+}
+
 export async function mediaProgressSet(
   input: MediaProgressInput,
 ): Promise<MediaProgressResult> {
@@ -2493,6 +2502,9 @@ function demoJellyfinPlaybackPlan(
   };
 }
 
+/** A generated SMPTE test pattern, not a Plex transcode or a licensed clip. */
+const DEMO_PLEX_HLS_SAMPLE = "/preview/hls/plex-transcode.m3u8";
+
 function demoPlexPlaybackPlan(
   serverId: string,
   itemId: string,
@@ -2503,14 +2515,6 @@ function demoPlexPlaybackPlan(
   const webUrl = plexWebItemUrl(baseUrl, machineId, itemId);
   const item = findDemoPlexItem(serverId, itemId);
   const title = item?.title ?? "Plex preview sample";
-  if (itemId === "1204" || title.toLowerCase().includes("interstellar")) {
-    throw new ApiCallError({
-      code: "PLEX_TRANSCODE_REQUIRED",
-      message: `${title} needs transcoding before the built-in player can play it. Open it in Plex instead.`,
-      diagnosticsId: "browser-preview",
-      externalUrl: webUrl,
-    });
-  }
   const sample = builtinPlaybackPlan("builtin:sintel-trailer");
   if (!sample) {
     throw new ApiCallError({
@@ -2520,6 +2524,36 @@ function demoPlexPlaybackPlan(
     });
   }
   const percent = item?.playedPercent ?? 0;
+  if (itemId === "1204" || title.toLowerCase().includes("interstellar")) {
+    return {
+      ...sample,
+      titleId: item?.id ?? `plex:${serverId}:${itemId}`,
+      title,
+      year: item?.year ?? 0,
+      url: DEMO_PLEX_HLS_SAMPLE,
+      kind: "hls",
+      variants: [
+        {
+          id: "transcoded",
+          label: "Transcoded",
+          url: DEMO_PLEX_HLS_SAMPLE,
+          kind: "hls",
+        },
+      ],
+      defaultVariantId: "transcoded",
+      durationSec: 20,
+      poster: item?.posterUrl ?? "",
+      sourcePage: webUrl,
+      sourceName: "Plex transcode preview sample",
+      licenseLabel: "Preview sample · generated test pattern, not your server",
+      licenseUrl: "",
+      playSessionId: "preview-plex-transcode",
+      itemId,
+      serverId,
+      resumePositionSec: percent > 4 && percent < 95 ? 6 : 0,
+      preview: true,
+    };
+  }
   const resumePositionSec =
     percent > 4 && percent < 95
       ? Math.round((sample.durationSec * percent) / 100)

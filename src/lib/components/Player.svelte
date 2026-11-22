@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Hls from "hls.js";
   import { onMount, tick } from "svelte";
   import {
     ApiCallError,
@@ -6,6 +7,7 @@
     describeApiError,
     mediaPlaybackOpen,
     mediaProgressSet,
+    mediaTranscodeStop,
     playerSource,
     progressSet,
     titleDetail,
@@ -65,6 +67,8 @@
   let autoPlayPending = true;
   let resumePlayPending = false;
   let serverStopped = false;
+  let hlsInstance: Hls | null = null;
+  let transcodeStopSent = false;
 
   const isMediaServerPlan = $derived(
     Boolean(plan?.serverId && plan?.itemId),
@@ -74,7 +78,10 @@
     parseJellyfinItemId(id) !== null || isPlexTitle,
   );
   const transcodeLabel = $derived(
-    planErrorCode === "PLEX_TRANSCODE_REQUIRED" ? "Plex" : "Jellyfin",
+    planErrorCode === "PLEX_TRANSCODE_REQUIRED" ||
+      planErrorCode === "PLEX_TRANSCODE_FAILED"
+      ? "Plex"
+      : "Jellyfin",
   );
 
   const progressPercent = $derived(
@@ -94,7 +101,9 @@
       ? activeVariant.height >= 2160
         ? "4K"
         : `${activeVariant.height}p`
-      : "Q",
+      : plan?.kind === "hls"
+        ? "HLS"
+        : "Q",
   );
   const qualityLabel = $derived(activeVariant?.label ?? "Auto");
   const volumeIcon = $derived(
@@ -135,6 +144,120 @@
     }
   }
 
+  function destroyHls(): void {
+    if (hlsInstance) {
+      hlsInstance.destroy();
+      hlsInstance = null;
+    }
+  }
+
+  async function stopTranscodeFor(
+    activePlan: PlaybackPlan | null,
+  ): Promise<void> {
+    if (
+      !activePlan ||
+      activePlan.kind !== "hls" ||
+      !activePlan.serverId ||
+      !activePlan.playSessionId
+    ) {
+      return;
+    }
+    try {
+      await mediaTranscodeStop(activePlan.serverId, activePlan.playSessionId);
+    } catch {
+      // An abandoned Plex transcode ends on its own; the player still stops.
+    }
+  }
+
+  async function stopTranscode(
+    activePlan: PlaybackPlan | null = plan,
+  ): Promise<void> {
+    if (!activePlan || activePlan.kind !== "hls" || transcodeStopSent) {
+      return;
+    }
+    transcodeStopSent = true;
+    await stopTranscodeFor(activePlan);
+  }
+
+  function showTranscodeFallback(
+    activePlan: PlaybackPlan | null,
+    message: string,
+  ): void {
+    if (activePlan) plan = activePlan;
+    planError = message;
+    planErrorCode = "PLEX_TRANSCODE_FAILED";
+    planExternalUrl = activePlan?.sourcePage ?? "";
+    mediaError = "";
+    buffering = false;
+    status = "error";
+    destroyHls();
+    void stopTranscode(activePlan);
+  }
+
+  async function probeHls(url: string): Promise<boolean> {
+    if (!url) return false;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: "application/vnd.apple.mpegurl, */*" },
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      const body = await response.text();
+      return body.trimStart().startsWith("#EXTM3U");
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
+  function attachHls(
+    video: HTMLVideoElement,
+    url: string,
+    activePlan: PlaybackPlan,
+  ): void {
+    destroyHls();
+    if (!Hls.isSupported()) {
+      showTranscodeFallback(
+        activePlan,
+        "This build cannot decode HLS. Open the item in Plex instead.",
+      );
+      return;
+    }
+    const instance = new Hls({
+      enableWorker: true,
+      lowLatencyMode: false,
+      backBufferLength: 90,
+    });
+    hlsInstance = instance;
+    let networkRecovered = false;
+    let mediaRecovered = false;
+    instance.on(Hls.Events.MANIFEST_PARSED, () => {
+      buffering = false;
+    });
+    instance.on(Hls.Events.ERROR, (_event, data) => {
+      if (!data.fatal) return;
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !networkRecovered) {
+        networkRecovered = true;
+        instance.startLoad();
+        return;
+      }
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
+        mediaRecovered = true;
+        instance.recoverMediaError();
+        return;
+      }
+      showTranscodeFallback(
+        activePlan,
+        "The Plex transcode stopped before playback could start. Open the item in Plex instead.",
+      );
+    });
+    instance.loadSource(url);
+    instance.attachMedia(video);
+  }
+
   async function loadPlan(): Promise<void> {
     status = "loading";
     planError = "";
@@ -142,9 +265,13 @@
     planExternalUrl = "";
     mediaError = "";
     serverStopped = false;
+    transcodeStopSent = false;
     try {
       const fetched = await playerSource(id);
-      if (cancelled) return;
+      if (cancelled) {
+        void stopTranscodeFor(fetched);
+        return;
+      }
       if (fetched.headers.length > 0) {
         plan = fetched;
         applyInitialVariant(fetched);
@@ -153,9 +280,39 @@
         status = "error";
         return;
       }
+      if (fetched.kind === "hls" && !Hls.isSupported()) {
+        plan = fetched;
+        applyInitialVariant(fetched);
+        duration = fetched.durationSec;
+        showTranscodeFallback(
+          fetched,
+          "This build cannot decode HLS. Open the item in Plex instead.",
+        );
+        return;
+      }
       plan = fetched;
       applyInitialVariant(fetched);
       duration = fetched.durationSec;
+      if (fetched.kind === "hls") {
+        const variant =
+          fetched.variants.find((entry) => entry.id === activeVariantId) ??
+          fetched.variants[0];
+        if (!(await probeHls(variant?.url ?? fetched.url))) {
+          if (cancelled) {
+            void stopTranscodeFor(fetched);
+            return;
+          }
+          showTranscodeFallback(
+            fetched,
+            "Plex did not return a playable HLS playlist for this file. Open it in Plex instead.",
+          );
+          return;
+        }
+      }
+      if (cancelled) {
+        void stopTranscodeFor(fetched);
+        return;
+      }
       await applyResume(fetched);
       status = "ready";
       await tick();
@@ -239,7 +396,7 @@
     wake();
 
     await tick();
-    if (videoEl) videoEl.load();
+    if (plan.kind !== "hls" && videoEl) videoEl.load();
   }
 
   function cycleVariant(): void {
@@ -310,9 +467,11 @@
   ): Promise<void> {
     if (!plan || !videoEl) return;
     const total =
-      Number.isFinite(videoEl.duration) && videoEl.duration > 0
-        ? videoEl.duration
-        : plan.durationSec;
+      plan.kind === "hls" && plan.durationSec > 0
+        ? plan.durationSec
+        : Number.isFinite(videoEl.duration) && videoEl.duration > 0
+          ? videoEl.duration
+          : plan.durationSec;
     if (total <= 0) return;
     const position = Math.min(Math.max(0, videoEl.currentTime), total);
     if (position < 1 && !completed) return;
@@ -374,9 +533,11 @@
   async function reportPlaying(): Promise<void> {
     if (!plan || !isMediaServerPlan || !plan.serverId || !plan.itemId) return;
     const total =
-      Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
-        ? (videoEl?.duration ?? 0)
-        : plan.durationSec;
+      plan.kind === "hls" && plan.durationSec > 0
+        ? plan.durationSec
+        : Number.isFinite(videoEl?.duration) && (videoEl?.duration ?? 0) > 0
+          ? (videoEl?.duration ?? 0)
+          : plan.durationSec;
     try {
       await mediaProgressSet({
         serverId: plan.serverId,
@@ -439,6 +600,14 @@
     if (!videoEl) return;
     ended = false;
     mediaError = "";
+    if (plan?.kind === "hls") {
+      transcodeStopSent = false;
+      pendingResumeSec = null;
+      current = 0;
+      autoPlayPending = true;
+      void loadPlan();
+      return;
+    }
     videoEl.currentTime = 0;
     current = 0;
     void attemptPlay();
@@ -577,16 +746,27 @@
   function onLoadedMetadata(): void {
     if (!videoEl) return;
     duration =
-      Number.isFinite(videoEl.duration) && videoEl.duration > 0
-        ? videoEl.duration
-        : (plan?.durationSec ?? 0);
+      plan?.kind === "hls" && plan.durationSec > 0
+        ? plan.durationSec
+        : Number.isFinite(videoEl.duration) && videoEl.duration > 0
+          ? videoEl.duration
+          : (plan?.durationSec ?? 0);
     if (pendingResumeSec !== null && duration > 0) {
       const target = Math.min(pendingResumeSec, Math.max(0, duration - 1));
-      try {
-        videoEl.currentTime = target;
-        current = target;
-      } catch {
-        // Metadata can arrive without a seekable range; start from the top.
+      // Plex with copyts keeps the saved position in the transcode timeline.
+      // When the offset is honored, do not seek a second time.
+      const alreadyThere =
+        plan?.kind === "hls" &&
+        Math.abs(videoEl.currentTime - target) <= 3;
+      if (alreadyThere) {
+        current = videoEl.currentTime;
+      } else {
+        try {
+          videoEl.currentTime = target;
+          current = target;
+        } catch {
+          // Metadata can arrive without a seekable range; start from the top.
+        }
       }
       pendingResumeSec = null;
     }
@@ -630,6 +810,7 @@
     buffering = false;
     showControls();
     void persist(true, "stopped");
+    void stopTranscode();
   }
 
   function onWaiting(): void {
@@ -670,6 +851,17 @@
   function retryMedia(): void {
     mediaError = "";
     buffering = true;
+    if (plan?.kind === "hls") {
+      resumePlayPending = true;
+      if (videoEl && activeVariantUrl) {
+        attachHls(videoEl, activeVariantUrl, plan);
+      } else {
+        autoPlayPending = true;
+        void loadPlan();
+      }
+      wake();
+      return;
+    }
     if (videoEl) {
       if (videoEl.currentTime > 1) pendingResumeSec = videoEl.currentTime;
       resumePlayPending = true;
@@ -686,6 +878,8 @@
     if (plan && videoEl && videoEl.currentTime > 0) {
       void persist(false, "stopped");
     }
+    destroyHls();
+    void stopTranscode();
     const parsed = parseJellyfinItemId(id);
     if (parsed) {
       router.back(
@@ -799,6 +993,22 @@
     };
   });
 
+  $effect(() => {
+    const video = videoEl;
+    const activePlan = plan;
+    const url = activeVariantUrl;
+    if (!video || !activePlan || status !== "ready") {
+      destroyHls();
+      return;
+    }
+    if (activePlan.kind !== "hls" || !url) {
+      destroyHls();
+      return;
+    }
+    attachHls(video, url, activePlan);
+    return () => destroyHls();
+  });
+
   onMount(() => {
     readStoredVolume();
     pipSupported =
@@ -812,9 +1022,11 @@
 
     return () => {
       cancelled = true;
+      destroyHls();
       if (plan && videoEl && videoEl.currentTime > 0) {
         void persist(false, "stopped");
       }
+      void stopTranscode();
       if (idleTimer !== null) window.clearTimeout(idleTimer);
       if (resumeTimer !== null) window.clearTimeout(resumeTimer);
       if (qualityTimer !== null) window.clearTimeout(qualityTimer);
@@ -856,13 +1068,18 @@
   {:else if status === "error"}
     <div class="plan-error" role="alert">
       <span class="error-mark"><Icon name="alert" size={24} /></span>
-      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_REQUIRED"}
+      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_FAILED"}
         <p class="eyebrow">{transcodeLabel}</p>
         <h1>This file needs transcoding</h1>
         <p class="error-copy">{planError}</p>
         <p class="error-hint">
-          Marquee plays browser-compatible direct streams. {transcodeLabel} can
-          transcode this file in its own web player.
+          {#if planErrorCode === "PLEX_TRANSCODE_FAILED"}
+            Plex could not start or keep the HLS transcode for this file. Open
+            it in Plex to watch with the server's own player.
+          {:else}
+            Marquee plays browser-compatible direct streams. {transcodeLabel}
+            can transcode this file in its own web player.
+          {/if}
         </p>
         <div class="error-actions">
           <button class="button-paper" onclick={() => void openInMediaServer()}>
@@ -878,8 +1095,10 @@
         <p class="error-hint">
           {#if mediaServerTitle}
             Check the {isPlexTitle ? "Plex" : "Jellyfin"} connection in Settings,
-            then try the item again. Marquee only plays direct streams that the
-            browser can decode.
+            then try the item again. {#if isPlexTitle}Marquee plays Plex direct
+              streams and server HLS transcodes that the browser can decode.
+            {:else}Marquee plays browser-compatible direct streams from your
+              server.{/if}
           {:else}
             Marquee plays only verified built-in sources. Paid services stay on
             the browser handoff.
@@ -906,7 +1125,7 @@
     <video
       bind:this={videoEl}
       class="video"
-      src={activeVariantUrl}
+      src={plan.kind === "hls" ? undefined : activeVariantUrl}
       poster={plan.poster || undefined}
       preload="metadata"
       playsinline
