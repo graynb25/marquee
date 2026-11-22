@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Hls from "hls.js";
+  import type HlsType from "hls.js";
   import { onMount, tick } from "svelte";
   import {
     ApiCallError,
@@ -67,7 +67,9 @@
   let autoPlayPending = true;
   let resumePlayPending = false;
   let serverStopped = false;
-  let hlsInstance: Hls | null = null;
+  let hlsInstance: HlsType | null = null;
+  let hlsModule: typeof import("hls.js").default | null = null;
+  let hlsToken = 0;
   let transcodeStopSent = false;
 
   const isMediaServerPlan = $derived(
@@ -144,7 +146,19 @@
     }
   }
 
+  async function loadHls(): Promise<typeof import("hls.js").default | null> {
+    if (hlsModule) return hlsModule;
+    try {
+      const module = await import("hls.js");
+      hlsModule = module.default;
+      return hlsModule;
+    } catch {
+      return null;
+    }
+  }
+
   function destroyHls(): void {
+    hlsToken += 1;
     if (hlsInstance) {
       hlsInstance.destroy();
       hlsInstance = null;
@@ -213,13 +227,16 @@
     }
   }
 
-  function attachHls(
+  async function attachHls(
     video: HTMLVideoElement,
     url: string,
     activePlan: PlaybackPlan,
-  ): void {
+  ): Promise<void> {
     destroyHls();
-    if (!Hls.isSupported()) {
+    const token = hlsToken;
+    const Hls = await loadHls();
+    if (token !== hlsToken) return;
+    if (!Hls || !Hls.isSupported()) {
       showTranscodeFallback(
         activePlan,
         "This build cannot decode HLS. Open the item in Plex instead.",
@@ -280,15 +297,18 @@
         status = "error";
         return;
       }
-      if (fetched.kind === "hls" && !Hls.isSupported()) {
-        plan = fetched;
-        applyInitialVariant(fetched);
-        duration = fetched.durationSec;
-        showTranscodeFallback(
-          fetched,
-          "This build cannot decode HLS. Open the item in Plex instead.",
-        );
-        return;
+      if (fetched.kind === "hls") {
+        const Hls = await loadHls();
+        if (!Hls || !Hls.isSupported()) {
+          plan = fetched;
+          applyInitialVariant(fetched);
+          duration = fetched.durationSec;
+          showTranscodeFallback(
+            fetched,
+            "This build cannot decode HLS. Open the item in Plex instead.",
+          );
+          return;
+        }
       }
       plan = fetched;
       applyInitialVariant(fetched);
@@ -854,7 +874,7 @@
     if (plan?.kind === "hls") {
       resumePlayPending = true;
       if (videoEl && activeVariantUrl) {
-        attachHls(videoEl, activeVariantUrl, plan);
+        void attachHls(videoEl, activeVariantUrl, plan);
       } else {
         autoPlayPending = true;
         void loadPlan();
@@ -1005,7 +1025,7 @@
       destroyHls();
       return;
     }
-    attachHls(video, url, activePlan);
+    void attachHls(video, url, activePlan);
     return () => destroyHls();
   });
 
