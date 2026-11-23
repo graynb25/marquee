@@ -757,6 +757,72 @@ The checks it runs, in order:
 | embed | resolve returned a link but the package defines no `pstream.embed` |
 | coverage | the whole pack produced no playable file |
 
+## 10.5 A real third-party source pack
+
+`extensions/youplex-source.js`, `extensions/build-youplex-pack.ps1` and the
+built `extensions/youplex-pack.json` are a working source pack against live
+third-party servers. The files are local and untracked. A pack that scrapes
+third-party sites is user installed config, never bundled, and the committed
+examples stay on legal hosts only.
+
+What it calls. `api.youplex.site` is the scraper API the public StreamWatch
+client ships with (github.com/steveyout/streamwatch, a P-Stream v5 family
+fork). One signed request per provider returns files and subtitles keyed by a
+TMDB id:
+
+- `GET /scrape?type=movie|tv&id={tmdbId}&season=&episode=&provider={id}&_ts=&_sig=&_enc=1`
+- `_ts` is unix seconds and `_sig` is `HMAC-SHA256(secret, "{type}:{id}:{ts}")`
+  truncated to 32 hex characters. The secret is a constant in the public
+  client source.
+- The API rejects a request without a browser `User-Agent` with 403. No
+  cookie, token header or referer is needed, so the bridge `net.fetch` with a
+  `user-agent` header is enough.
+- The body is XOR encrypted. The keystream is chained
+  `sha256("{secret}:{iv}:{n}")`, the tag is the first 32 hex characters of
+  `hmac(secret, "{iv}.{data}")`, and the payload is base64. The pack decrypts
+  with bridge `crypto.sha256` and `crypto.hmac` plus its own base64 and UTF-8
+  byte helpers, because bridge `base64.decode` returns UTF-8 text and rejects
+  arbitrary binary.
+- Each `sources[]` row carries a `rawUrl` on the upstream file host and a
+  `url` on the API's own proxy. The pack returns the proxy row. That keeps
+  `mediaOrigins` at the API host plus subtitle hosts, because the proxy
+  injects the upstream referer itself.
+
+Verified live on 2026-11-23:
+
+- `/providers` returned 19 sources: movi47, netmirror, oneshows (Nova),
+  arrowtv (Apex), zoechip, rivestream (Nebula), vidcore (Quasar), bingeBANG,
+  taroflix (Starkio), cinemaos (Screenscape), aether, vidlink, cno (Titan),
+  cinejoy (Aurora), cinecat (Shadow), zetmoon (Eclipse), pressplayz
+  (Midnight), kaizoku (Vortex) and chillflix (Frost).
+- `pack_check` on the built pack passed: 9 host rules, 11 playable rows for a
+  film and 11 for an episode, 0 dropped, every contract rule held. Rows came
+  from netmirror (four MP4 qualities plus captions), aether (MP4 and HLS plus
+  captions), cno, vidcore and oneshows. cinecat errored at the API that day.
+- The proxy answered a range request with `206`, `video/mp4`,
+  `Accept-Ranges: bytes` and `access-control-allow-origin: *`, so rows play
+  direct with no headers.
+
+Honest limits. The API is unauthenticated and unofficial. It can rate limit,
+change its signature or disappear. The pack declares the file and subtitle
+hosts the five enabled providers returned; a provider with other hosts drops
+by row validation with a log line until its hosts are added. No DRM bypass
+and no torrents.
+
+Registry import status, checked the same day:
+
+- `p-stream/providers`, the up to date P-Stream source list, is blocked on
+  GitHub with HTTP 451, and its tarball is blocked on codeload. jsDelivr keeps
+  no mirror. `@p-stream/providers` does not exist on npm; the P-Stream app
+  installs it from the blocked repo tarball.
+- The npm bundle `@movie-web/providers` (known good 2.4.13) stays the working
+  registry path for the fork importer.
+- The archived `movie-web-archive/providers` keeps its registry at
+  `src/providers/all.ts` on `dev`, but that file exports scraper identifiers,
+  not inline objects. The text parser reads inline objects only, so that repo
+  parses to zero entries and is not importable. No accessible repo with an
+  inline `all.ts` was found.
+
 ## 11. Next slice
 
 Sideload install is complete for this build. Slice 1 of the pstream runner is

@@ -339,7 +339,10 @@ otherwise.
    the transcode panel against a real Jellyfin server.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
    permission sheet, install, update with an added host, toggle, health, logs and
-   remove, then confirm the community sample catalog appears in the host.
+   remove, then confirm the community sample catalog appears in the host. Import
+   `extensions/youplex-pack.json` the same way, read the permission sheet, enable
+   it and play a film and an episode from the live API. The pack is verified with
+   `pack_check` only so far; the desktop import and playback are not.
 4. Verify the image cache on a packaged Windows build: asset scope, CSP,
    offline hit after a restart, 30 day expiry, the 512 MB prune and the
    Settings stat. Then decide whether to wrap Jellyfin and Plex proxy images.
@@ -403,6 +406,19 @@ otherwise.
 - No live extension network call. The bridge allowlist, redirect policy and
   denial paths are tested offline; the built-in sample never fetches. There is
   no public registry, Plex extension or tracking capability.
+- No accessible GitHub fork registry holds an inline source list.
+  `p-stream/providers` is blocked with HTTP 451 on GitHub and its tarball is
+  blocked on codeload, with no jsDelivr mirror and no `@p-stream/providers` on
+  npm. The npm `@movie-web/providers` bundle (known good 2.4.13) is the working
+  registry import. `movie-web-archive/providers` exports scraper identifiers
+  rather than inline objects, so the text parser reads zero entries from it.
+- The youplex source pack (`extensions/youplex-pack.json`, untracked, built by
+  `extensions/build-youplex-pack.ps1`) is verified with `pack_check` only: 11
+  playable rows for a film and an episode across netmirror, aether, cno,
+  vidcore and oneshows through `api.youplex.site`. The desktop import,
+  permission sheet, enable and playback are not exercised yet, and the API can
+  rate limit, change its signature or disappear. See `docs/EXTENSION-API.md`
+  10.5.
 - Jellyfin and Plex next-up and Continue do not read `media_playback` yet.
   Jellyfin series detail loads one page of up to 100 episodes; Plex series
   detail loads every episode up to 25 pages of 100.
@@ -425,7 +441,6 @@ otherwise.
 
 - `docs/RESEARCH.md`: data sources, legal boundary, extension landscape.
 - `docs/PLAN.md`: architecture, schema, IPC, extension API, milestones.
-- `docs/DECISIONS.md`: baseline choices and defaults.
 - `docs/IPC-V1.md`: implemented command and type contract.
 - `docs/IMPLEMENTATION-STATUS.md`: detailed work and stubs.
 - `docs/design/`: Ember direction, Claude review and v2 mockups.
