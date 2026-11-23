@@ -13,10 +13,13 @@ streaming client.
 
 - Paid services: official search or watch page, opened in the default browser.
 - Playable: Jellyfin direct streams, Plex direct streams and Plex HLS
-  transcodes, the built-in public-domain film and the bundled CC samples used
-  for player checks.
-- Not supported: DRM, paid-service embeds, scrapers, torrents, IPTV, arbitrary
-  stream resolvers and a public extension registry.
+  transcodes, the built-in public-domain film, the bundled CC samples used
+  for player checks, and streams resolved by a user-installed `pstream`
+  package (Stremio addon, P-Stream or Aether source).
+- Not supported: DRM, paid-service embeds, torrents, IPTV, Kodi/APK addons and
+  a public extension registry. No source list is bundled and no source host is
+  hardcoded: an Aether or P-Stream source arrives as a pasted pack, is shown on
+  the permission sheet with its hosts, and installs disabled.
 
 ## Stack
 
@@ -29,7 +32,7 @@ streaming client.
 | Extensions | QuickJS through rquickjs |
 | Frontend | Svelte 5 with runes, TypeScript, Vite |
 | Styling | Tailwind CSS 4 with the Ember token set |
-| Player | HTML5 video for MP4 and WebM, hls.js for Plex HLS transcodes |
+| Player | HTML5 video for MP4 and WebM, hls.js for Plex HLS transcodes and for proxied P-Stream and Aether streams |
 | Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
 | Media server | Jellyfin and Plex, library browsing, direct playback and Plex HLS transcodes |
@@ -100,7 +103,9 @@ src-tauri/src/
   jellyfin/     client, service, url, mock
   plex/         client, service, url
   image_cache.rs  TMDB artwork fetch, resize, WebP, prune and stats
-  ext/          host, manifest, package, net, result, service, builtin
+  ext/          host, manifest, package, net, result, service, builtin,
+                aether (pack import), fork (registry import), cloudstream,
+                pstream (plan input and validation), pstream_proxy
   availability/ provider link registry and URL validation
   browse.rs     discover filters and page rules
   calendar.rs   air-date window and grouping rules
@@ -292,6 +297,34 @@ minutes, and a built-in id can never be replaced. Community code is stored in
 SQLite and loaded from there by the host. A same-id update keeps storage and
 enabled state and shows a diff. No public registry exists.
 
+### Stremio, P-Stream and Aether sources
+
+A source is a `pstream` package: `apiVersion 1.1`, capability `pstream`, legal
+kind `third-party-explicit`, and the source's own hosts as `mediaOrigins`.
+Nothing is bundled. The user pastes a pack URL or picks a pack `.json`, or
+imports a Stremio registry, a `providers` fork or a Cloudstream `plugins.json`.
+Each valid entry becomes one disabled community package; paid and DRM hosts are
+dropped with a warning.
+
+Two operations play it:
+
+1. `pstream.resolve({ tmdbId, type, season?, episode?, imdbId? })` returns
+   `{ streams, embeds }`. A stream with a playable URL plays at once.
+2. `pstream.embed({ url, ... })` turns one embed link into streams. This is the
+   step a link-only source needs, and it is optional: a package without it is
+   reported by `embedResolver: false` and its links stay a browser handoff.
+
+`extension_plan` carries `embedIndex`, so the page sends an index and Rust
+reads the URL from its own resolve output. `extension_run` refuses
+`pstream.embed`. Streams with headers or `needsProxy` go through a loopback
+proxy that injects the headers upstream; captions become proxied WebVTT. HLS
+playlists are rewritten to proxy URLs. Torrents, magnets, non-HTTPS URLs,
+private hosts and paid-service hosts are dropped by row validation.
+
+The source contract, field by field, is `docs/EXTENSION-API.md` section 10.2.
+The committed examples are `extensions/legal-aether-pack.json` (direct stream)
+and `extensions/embed-aether-pack.json` (link then stream).
+
 ## Security boundaries
 
 - Credentials: Windows Credential Manager for TMDB, Jellyfin and Plex. DPAPI for
@@ -371,5 +404,10 @@ current commits, sets the version to the next commit count and syncs the files.
   yet.
 - No signed extension registry, rollback generation or revocation. Local
   sideload install and removal are implemented; there is no public registry.
+- Stremio, P-Stream and Aether sources play through `pstream.resolve` and the
+  optional `pstream.embed`, with the loopback proxy carrying headers and
+  captions. A source that only returns links and defines no `pstream.embed`
+  cannot play in-app and stays a browser handoff. Nothing is bundled and no
+  host is hardcoded.
 - No stats, backup/restore or updater yet.
 - Light theme is not in this build.

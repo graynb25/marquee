@@ -930,7 +930,8 @@ type ExtensionOp =
   | "metadata.get"
   | "availability.list"
   | "stream.resolve"
-  | "pstream.resolve";
+  | "pstream.resolve"
+  | "pstream.embed";
 
 type ExtensionHealth = {
   extensionId: string;
@@ -965,6 +966,7 @@ type ExtensionInfo = {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+  embedResolver: boolean;   // the code defines pstream.embed
   aether?: AetherMeta | null;
 };
 
@@ -1138,9 +1140,11 @@ type ExtensionLogEntry = {
 `extension_health` returns a recorded result with `ok: false` for a runtime
 failure, so the page can show the last check. An unknown, disabled or untrusted
 package returns the matching typed command error. `extension_run` accepts only
-the seven operations, requires the declared capability, and accepts no URL, code,
-path or manifest from the WebView. `pstream.resolve` takes only TMDB and IMDb
-ids. Built-in and community packages run through
+the operations in `ExtensionOp`, requires the declared capability, and accepts
+no URL, code, path or manifest from the WebView. `pstream.resolve` takes only
+TMDB and IMDb ids. `pstream.embed` is parsed but refused on this command: its
+link comes from the package's own resolve output, which Rust reads, so only
+`extension_plan` can reach it. Built-in and community packages run through
 the same host; `verified` and `local` have no install path and are refused with
 `EXT_UNTRUSTED`. `extension_open` validates one source page handoff in Rust
 and opens it with `tauri-plugin-opener`.
@@ -1176,10 +1180,29 @@ sample makes no network request. The manifest still lists its media origins:
 per extension and redacts token-like values before storage. The page loads the
 newest 50.
 
+```ts
+type PstreamPlanInput = {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  streamIndex: number;      // 0 to 200
+  embedIndex?: number | null; // 0 to 64, which embeds row to resolve
+  startPositionSec?: number | null;
+};
+```
+
 `extension_plan` reloads `pstream.resolve` in Rust, picks one index, validates
 a public HTTPS MP4 or HLS URL inside `mediaOrigins`, and returns a
-`PlaybackPlan`. Streams with headers return a loopback proxy URL. The WebView
-never sends custom headers. Captions return proxied WebVTT URLs. Resume reads
+`PlaybackPlan`. When the input carries `embedIndex`, Rust instead takes that
+`embeds` row from the resolve output and reloads the package's optional
+`pstream.embed` with it, then picks `streamIndex` from the streams that stage
+returned. The page sends an index only; it never names a URL. An index that is
+out of range returns `VALIDATION`. `extension_run` refuses `pstream.embed`
+outright, so the second stage is reachable through `extension_plan` alone.
+Streams with headers return a loopback proxy URL. The WebView never sends
+custom headers. Captions return proxied WebVTT URLs. Resume reads
 `playback_state`. `extension_progress` writes `playback_state` with origin
 `player` and a history row with `source_id` set to the extension id. Films
 complete at 90 percent and episodes at 80 percent. The newest write wins.

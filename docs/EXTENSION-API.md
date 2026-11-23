@@ -147,9 +147,10 @@ globalThis.marquee = {
   "catalog.list"() {},
   "catalog.search"(args) {},
   "metadata.get"(args) {},
-  "availability.list"() {},
+  "availability.list"(args) {},
   "stream.resolve"(args) {},
-  "pstream.resolve"(args) {}
+  "pstream.resolve"(args) {},
+  "pstream.embed"(args) {}
 };
 ```
 
@@ -166,12 +167,21 @@ required for each operation:
 | `availability.list` | `availability` | `{}` | `{ "items": AvailabilityItem[] }` |
 | `stream.resolve` | `stream` | `{ "id": string }` | one `StreamItem` |
 | `pstream.resolve` | `pstream` | `{ "tmdbId": number, "type": "movie" \| "series", "season"?: number, "episode"?: number, "imdbId"?: string }` | `{ "streams": PstreamStream[], "embeds"?: string[] }` |
+| `pstream.embed` | `pstream` | `{ "url": string, "tmdbId": number, "type": "movie" \| "series", "season"?: number, "episode"?: number, "imdbId"?: string }` | `{ "streams": PstreamStream[] }` |
 
 `pstream.resolve` is opt-in. It needs `apiVersion 1.1` and the `pstream`
 capability. It uses the 15 second resolve deadline, 64 MB memory and 1 MB
 stack. Trust is computed by Rust. Sideload is `community`. No URL or code
 comes from the WebView. A source page opens only through `extension_open`
 after Rust validation.
+
+`pstream.embed` is the optional second stage. It takes the link that
+`pstream.resolve` returned and turns it into playable files, which is how a
+source that only finds an embed page plays instead of handing off to the
+browser. It uses the same capability, deadline and row validation as
+`pstream.resolve`. It is not in `ops_for_capability`, so a health check never
+demands it. The page cannot call it: `extension_run` refuses the operation and
+`extension_plan` supplies the URL from the resolve output itself, by index.
 
 `CatalogItem`:
 
@@ -265,6 +275,13 @@ Rules for `pstream.resolve` in slice 1:
   source list is shipped. The user installs one `.mqx` file.
 - Bad rows are dropped with a log line. A malformed whole result returns
   `EXT_INVALID`. One bad row never crashes the app.
+
+`pstream.embed` follows the same rules for its returned streams. Its `url`
+argument is checked separately: it must be a public HTTPS URL of at most 2048
+characters. An embed link only has to be public HTTPS. It does not have to sit
+inside `mediaOrigins`, because the link is a page the package scrapes, not a
+file the player loads. The file it returns does have to sit inside
+`mediaOrigins`.
 
 Result validation happens in Rust after the runtime returns. The host trims
 strings, enforces length caps, rejects ids that are not strings, rejects
@@ -365,7 +382,10 @@ JSON fields, and cannot accept a URL, code string, path or manifest from the
 WebView. It loads the stored package by id, verifies the code hash, checks the
 enabled and trust state, then checks the capability. Built-in and community
 code go through the same host, bridge, deadlines, DPAPI storage and logs.
-`pstream.resolve` takes only TMDB and IMDb ids, never a URL.
+`pstream.resolve` takes only TMDB and IMDb ids, never a URL. `pstream.embed`
+is one op further: it is parsed, but `extension_run` refuses it, because its
+link must come from the package's own resolve output. Only `extension_plan`
+reaches it, and only by index.
 
 `extension_open` opens one source page in the browser. It validates the stored
 package and the public HTTPS handoff URL in Rust, then uses
@@ -424,10 +444,13 @@ Unsigned and goes through the same inspect, consent and host path.
 
 ## 10. Pstream playback slice
 
-`extension_plan` takes `extensionId`, `tmdbId`, `type`, `season`, `episode`
-and `streamIndex`. It reloads `pstream.resolve`, picks the index, checks a
-public HTTPS MP4 or HLS URL inside `mediaOrigins`, and returns a `PlaybackPlan`.
-A stream with headers returns a loopback proxy URL. The proxy injects the
+`extension_plan` takes `extensionId`, `tmdbId`, `type`, `season`, `episode`,
+`streamIndex` and, when a source only finds links, `embedIndex`. It reloads
+`pstream.resolve`, picks the index, checks a public HTTPS MP4 or HLS URL inside
+`mediaOrigins`, and returns a `PlaybackPlan`. With `embedIndex` it reloads the
+package's `pstream.embed` for that link instead, then picks `streamIndex` from
+what came back. A stream with headers returns a loopback proxy URL. The proxy
+injects the
 stored headers upstream and the page sends none. Captions return proxied WebVTT
 URLs through the same proxy with SRT to WebVTT conversion. HLS playlists are
 rewritten to proxy segment URLs with the same headers. Resume reads
@@ -479,12 +502,171 @@ Example pack entry:
 }
 ```
 
+## 10.2 Source contract: what a source must contain
+
+This is the answer to "what does a source need before Marquee can play it".
+Nothing is bundled and no host is hardcoded. The user installs a pack, and the
+entry has to satisfy every line here or it is dropped with a reason in the
+import warnings.
+
+### Pack entry fields
+
+| Field | Required | Rule |
+|---|---|---|
+| `id` | yes | 3 to 128 characters, lowercase reverse-DNS, starts with a letter |
+| `name` | yes | 1 to 80 characters |
+| `version` | yes | `major.minor.patch` |
+| `description` | no | up to 500 characters, with a default |
+| `hosts` or `mediaOrigins` | yes | 1 to 16 public HTTPS host rules. Paid-service and DRM hosts are rejected |
+| `kinds` | no | `mp4`, `hls` or both. Defaults to both |
+| `code` | yes | inline JavaScript defining `globalThis.marquee` |
+| `codeSha256` | no | 64 hex characters, recorded on inspect |
+| `manifestUrl` | no | public HTTPS. This slice still needs inline `code` to run |
+| `meta` | no | `{ fourK, dualAudio, subtitles, ads }`, shown as marks on the row |
+
+### The code a source must define
+
+Required:
+
+```js
+globalThis.marquee = {
+  "pstream.resolve"(args) { /* { tmdbId, type, season?, episode?, imdbId? } */ }
+};
+```
+
+`pstream.resolve` returns `{ streams, embeds }`.
+
+**A source that only finds embed links also has to define `pstream.embed`.**
+This is the piece most P-Stream family sources are missing. A sourcerer
+normally returns a link to an embed page rather than a file, so without the
+second stage Marquee has nothing to play and can only offer the browser
+handoff:
+
+```js
+globalThis.marquee = {
+  "pstream.resolve"(args) {
+    return { streams: [], embeds: ["https://host.example/embed/1"] };
+  },
+  "pstream.embed"(args) {
+    // args.url is the link Rust picked from the resolve output
+    return {
+      streams: [{ url: "https://host.example/file.mp4", kind: "mp4" }],
+      embeds: []
+    };
+  }
+};
+```
+
+### The two paths that play
+
+1. `pstream.resolve` returns `streams` with a playable URL. It plays at once.
+2. `pstream.resolve` returns `embeds`, and `pstream.embed` turns one of them
+   into `streams`. It plays after one more package call.
+
+Anything else stops at **Open link**. `extension_list` reports `embedResolver`
+per package, so the picker can say that before you press Play rather than
+after it fails.
+
+A link is only ever handed to `pstream.embed` by index. The page sends
+`embedIndex`; Rust reloads the resolve result and reads the URL itself.
+`extension_run` refuses `pstream.embed` outright.
+
+### What will not play, by design
+
+Torrents and magnet links, non-HTTPS URLs, DRM, paid-service hosts, a stream
+URL outside the entry `hosts`, and a stream kind the manifest does not
+declare. Each is dropped with a log line rather than quietly fitted to
+something that almost works.
+
+### Committed examples
+
+- `extensions/legal-aether-pack.json`: path 1, three verified public-domain
+  and Creative Commons files.
+- `extensions/embed-aether-pack.json`: path 2, resolve returns a link and
+  embed returns the file. Both stages, legal hosts only.
+
+## 10.3 Translating a real Aether or movie-web source
+
+Aether is a movie-web fork, and so are P-Stream, Cinecat and Basement. Their
+sources are TypeScript objects built with `makeSourcerer` and `makeEmbed`,
+compiled into the site. There is **no public JSON source list to paste**. The
+FMHY "add extra sources" link is a browser extension, and what it does is flip
+the runner target from `browser` to `browser-extension`, which relaxes the
+`cors-allowed` requirement so more built-in sources run. It ships no sources
+of its own.
+
+So a real source reaches Marquee by being rewritten into the contract above.
+These are the exact differences, verified against
+`@movie-web/providers@2.4.13`, the `p-stream/providers` fork and the Stremio
+addon protocol:
+
+| Movie-web shape | Marquee shape | What to do |
+|---|---|---|
+| `SourcererOutput = { embeds: [{ embedId, url }], stream?: Stream[] }` | `{ streams, embeds: string[] }` | `embeds[].url` becomes an `embeds` string. `embedId` is dropped: Marquee resolves a link, it does not route by embed id |
+| `Stream.type` is `"hls"` or `"file"` | `kind` is `hls` or `mp4` | `"hls"` maps to `hls`. `"file"` maps to `mp4` |
+| HLS carries `playlist` | `url` | Copy `playlist` to `url` |
+| File carries `qualities: { unknown, 360, 480, 720, 1080, 4k }` each `{ type, url }` | one `url` | Pick the best quality entry and copy its `url`. One Marquee row per quality if you want a picker |
+| `headers` and `preferredHeaders` | `headers` | Merge both. Only `accept`, `accept-language`, `referer`, `origin`, `user-agent` survive; anything else is stripped |
+| `captions: [{ type, id, url, language, hasCorsRestrictions }]` | `captions: [{ url, lang, label }]` | `language` becomes `lang`. `type: "srt"` is fine: the proxy converts SRT to WebVTT |
+| `flags: ["cors-allowed", "ip-locked", "cf-blocked", "proxy-blocked"]` | `needsProxy` | See the gap below |
+| **no `hosts` field exists** | `hosts`, 1 to 16, required | **This is the main thing you have to add.** See below |
+
+### The two real gaps
+
+**1. Sources declare no hosts.** Nothing in `SourcererOptions`, `EmbedOptions`,
+`Stream` or `all.ts` names a hostname. The upstream app derives them at play
+time from the resolved URL. Marquee needs them up front, because
+`mediaOrigins` is both the stream allowlist and the `net.fetch` allowlist and
+the permission sheet shows them before install.
+
+You therefore have to supply the hosts yourself when you write the pack, and
+they must cover every host the source can return a stream from, or row
+validation drops the row with `url is not in the manifest media origins`. The
+fork importer refuses to invent them: an entry with no hosts is marked
+`Needs review: missing hosts. No hosts were invented.`
+
+**2. `needsProxy` only reflects headers today.** Upstream decides with
+`requiresProxy(stream)` = the stream lacks `cors-allowed`, **or** it has
+headers. Marquee sets `needsProxy` from headers alone, which is enough for a
+server-side fetch but not for a stream the WebView loads cross-origin without
+CORS. Until that is widened, a source whose streams carry `flags: []` or
+`ip-locked` should set a harmless header such as `referer` so the row routes
+through the loopback proxy, or its host must send CORS headers itself.
+
+### What Marquee does not do
+
+The fork importer reads `makeSourcerer` and `makeEmbed` blocks as **text**, pulls
+out `id`, `name`, `rank` and `hosts`, and, when hosts exist, writes generic
+bridge code that fetches an origin page and scans it for `.mp4` and `.m3u8`
+links. It does not execute the upstream scraper and does not translate
+`playlist`, `qualities` or `flags`. That generated row is marked
+`Generated bridge code. Review hosts before enabling.` and is a starting point,
+not a working port.
+
+A source that has to actually scrape has to be hand-written into
+`pstream.resolve` and `pstream.embed` using the table above. That is the
+honest cost of there being no shared source format.
+
+### Stremio addons are simpler
+
+A Stremio addon serves `GET /stream/{type}/{videoId}.json` returning
+`{ streams: [...] }`. Each stream has exactly one of `url`, `ytId`, `infoHash`,
+`nzbUrl`, `rarUrls`, `zipUrls` or `externalUrl`, plus optional `name`,
+`description`, `subtitles: [{ id, url, lang, label }]` and `behaviorHints`.
+
+Only `url` plays: map it straight to a `PstreamStream`. `infoHash` is a
+torrent and is dropped. `externalUrl` becomes an `embeds` entry and goes
+through `pstream.embed` or the browser handoff.
+
 ## 11. Next slice
 
 Sideload install is complete for this build. Slice 1 of the pstream runner is
 complete: manifest `1.1` with `pstream` and `third-party-explicit`, the
 `pstream.resolve` contract, Rust validation, `extension_open` handoff and
-offline tests. The next extension work is a loopback proxy path for headered
-streams, a rollback generation for a failed update, a developer `local` trust path behind
-an explicit setting, and a signed curated registry with revocation in P1. No
-open registry, Plex extension or tracking capability is in scope.
+offline tests. The embed second stage is complete: `pstream.embed` resolves a
+link by index, `extension_plan` carries `embedIndex`, `extension_list` reports
+`embedResolver`, and both committed packs are parsed by tests. The next
+extension work is a rollback generation for a failed update, a developer
+`local` trust path behind an explicit setting, and a signed curated registry
+with revocation in P1. No open registry, Plex extension or tracking
+capability is in scope.

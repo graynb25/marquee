@@ -23,7 +23,7 @@ for the owner; each names the milestone it blocks and the default if unanswered.
 | **D-08** | **One canonical title + external IDs with confidence and explicit episode offsets.** | Fixes Kaminari's duplicate Continue Watching and anime numbering drift. | Manual link UI; never auto-merge on title alone. Jellyfin/Plex unmatched items are visible. |
 | **D-09** | **One `playback_state` row per title/episode + append-only history + one library row.** | One source of truth prevents duplicate cards and contradictory progress. | Completion 90% movies / 85% episodes, configurable. Unwatch is soft-delete/undo. |
 | **D-10** | **libmpv for playback; Jellyfin/Plex/IA/local are first-party adapters, not extensions.** | MKV/HDR/ASS/HLS/DASH, one native surface; matches owner request. | DLL packaging, codec QA, mpv argument safety. WebView-only player rejected as the final surface. The current M5 slice uses HTML5 video for MP4 in the WebView; libmpv is the next step for advanced formats. |
-| **D-11** | **QuickJS `.mqx` extensions with capabilities: catalog, metadata, availability, stream.** | Kaminari proves the runtime; this domain needs a narrower, capability-scoped API. | No Stremio/Kodi/APK/Aniyomi, no P-Stream/Aether provider compatibility, no embed proxy, no torrents, no DRM. Legal sources only. Sideload only in v1. |
+| **D-11** | **QuickJS `.mqx` extensions with capabilities: catalog, metadata, availability, stream and pstream.** | Kaminari proves the runtime; this domain needs a narrower, capability-scoped API. | No Kodi, APK or Aniyomi. No torrents, no DRM, no paid-service hosts. Stremio addon, P-Stream and Aether compatibility is supported as **user-installed config** through `pstream.resolve` and `pstream.embed`: Marquee bundles no source list and hardcodes no source host. Sideload only in v1. |
 | **D-12** | **Trust is computed by Rust: builtin, verified, community, local.** | A manifest must not claim trust; updates must not silently widen hosts. | No public registry in v1. Signed curated registry P1, with revocation/takedown. |
 | **D-13** | **No extension access to Trakt/AniList tokens; tracking is host-owned.** | Tokens in JS are an exfiltration primitive; history is sensitive. | A future `tracking` capability is P2, verified-only, host-brokered. |
 | **D-14** | **Windows SMTC auto-tracking is opt-in and suggestion-only (P1).** | Feasible, but noisy and creepy if silent. | Prompt "Watching X? Update progress?"; never auto-write without confirmation; off by default. |
@@ -37,9 +37,11 @@ for the owner; each names the milestone it blocks and the default if unanswered.
 ### 1.1 Non-negotiable boundaries
 
 - No DRM bypass, key extraction, Widevine/PlayReady/FairPlay, or paid-service embed.
-- No unlicensed VOD resolver, MovieBox/Vega-style fallback, torrent, or unauthorized IPTV.
+- No torrent, magnet or unauthorized IPTV path.
+- Third-party free sources are user-installed only. Marquee bundles no source
+  list, hardcodes no source host, resolves no link the user's own package did
+  not return, and drops a row outside the origins that package declared.
 - No scraping Netflix/Hulu/Disney+/Prime/Max/Paramount+/Peacock/Crunchyroll.
-- No shipping or linking an infringing source registry.
 - No fake "Play" button for a service Marquee cannot legally play.
 - No extension token access, raw filesystem, process, environment, or arbitrary network.
 
@@ -49,9 +51,10 @@ for the owner; each names the milestone it blocks and the default if unanswered.
 |---|---|
 | Electron | Installer size, memory, startup; no Node needed |
 | Node sidecar for extensions | Process/IPC/supply-chain weight; QuickJS is enough |
-| Stremio addon compatibility, P-Stream/Aether providers, FMHY-style source indexes | Remote code/SSRF, no permission model, unlicensed stream resolution. The app ships no infringing sources and no compatibility layer for these ecosystems. |
 | Kodi/Python addons | Full system access, piracy, not portable |
 | Aniyomi/Mangayomi/APK | Android/JVM, piracy, huge compatibility surface |
+| An open FMHY-style source index | No permission model, no owner, dies within a quarter. Sources arrive as user-installed packs instead |
+| Bundled Aether or P-Stream source list | Marquee ships no source list and no host. The user pastes a pack and the permission sheet shows its hosts |
 | DRM/paid-service playback | No legal API; circumvention; store/payment/legal risk |
 | Torrent streaming | Legal, security, ISP, UX |
 | Live TV/IPTV | Licensing; not the product |
@@ -247,6 +250,7 @@ These are beliefs that could invalidate the plan. Each has a cheap test.
 | Date | Change | By |
 |---|---|---|
 | 2026-11-20 | Initial decision log; v1 baseline and open questions | Research/planning session |
+| 2026-11-23 | D-11 widened: Stremio addon, P-Stream and Aether compatibility moved from rejected to supported, as user-installed `pstream` packages with no bundled list and no hardcoded host. Boundaries 1.1 rewritten to match. DRM, torrents and paid services stay out | Maintainer direction |
 | — | Answer Q-01…Q-16; update D-06/D-07/D-10 accordingly | Owner |
 | — | Record any deviation from D-01/D-11/D-16 with a written reason | Engineering |
 

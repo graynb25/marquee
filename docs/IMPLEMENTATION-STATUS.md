@@ -802,6 +802,49 @@ Reference screenshots live in `docs/screenshots/`:
   keeps Install .mqx disabled with a desktop-only note. No install is claimed in
   the browser.
 
+### Stremio, P-Stream and Aether sources
+
+- A source is a `pstream` package: `apiVersion 1.1`, capability `pstream`,
+  legal kind `third-party-explicit`, and the source hosts as `mediaOrigins`.
+  Nothing is bundled, no source host is hardcoded, and every imported row is
+  disabled until the user enables it.
+- `pstream.resolve({ tmdbId, type, season?, episode?, imdbId? })` returns
+  `{ streams, embeds }`. It takes TMDB and IMDb ids only, never a URL.
+- `pstream.embed({ url, ... })` is the optional second stage. It turns one
+  embed link from the resolve output into playable streams, which is what a
+  source that only finds an embed page needs before it can play in Marquee.
+  It uses the same capability, 15 second deadline and row validation as
+  `pstream.resolve`.
+- `extension_plan` accepts `embedIndex`. Rust reloads `pstream.resolve`, takes
+  that `embeds` row itself, calls `pstream.embed` with it and picks
+  `streamIndex` from the streams that came back. The page sends an index and
+  never a URL. An out-of-range index returns `VALIDATION`.
+- `extension_run` parses `pstream.embed` and refuses it, so the second stage is
+  reachable through `extension_plan` alone.
+- `extension_list` reports `embedResolver` per package, derived from the stored
+  code. A package without it shows links as a browser handoff with a reason
+  instead of a Play button that would fail.
+- Streams with headers or `needsProxy` return a loopback proxy URL; the page
+  sends no headers. Captions become proxied WebVTT. HLS playlists are rewritten
+  to proxy segment URLs. Resume reads `playback_state`, and
+  `extension_progress` writes `playback_state` and history with `source_id` set
+  to the package id.
+- Four import paths write the same kind of disabled community package:
+  `aether_pack_import` (pasted pack URL or pack `.json`),
+  `fork_registry_preview` / `fork_registry_import` (`all.ts` or an npm
+  `providers` bundle), and `cloudstream_preview` / `cloudstream_import`
+  (`plugins.json`). Paid, DRM, private, torrent and non-HTTPS hosts are dropped
+  with a warning; a pack with no usable entries returns `EXT_INVALID`.
+- Row validation drops a stream URL outside the package `mediaOrigins`, a kind
+  the manifest does not declare, a non-HTTPS URL and any magnet or torrent
+  link. An embed link only has to be public HTTPS, because it is a page the
+  package scrapes rather than a file the player loads.
+- Committed examples: `extensions/legal-aether-pack.json` covers the direct
+  stream path and `extensions/embed-aether-pack.json` covers link then stream.
+  Both are parsed by Rust tests. Fixtures use `example.com` and verified
+  public-domain hosts; no Aether or P-Stream host appears in code, docs or
+  tests.
+
 ### Tracking
 
 - My List uses `libraryList`, `libraryUpsert` and `libraryRemove` when live.
