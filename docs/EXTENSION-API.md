@@ -6,10 +6,6 @@ call, stores the manifest and code in SQLite, and exposes only the catalog,
 metadata, availability and stream capabilities. Sideload install reads one
 local file, shows a permission sheet and stores only after explicit consent.
 
-The legal boundary is part of the API, not a policy note. There is no paid
-service stream, DRM, torrent, embed proxy, filesystem, child process,
-environment access or ambient network.
-
 ## 1. Package
 
 A `.mqx` file is a zip with flat root entries:
@@ -410,37 +406,6 @@ No raw stack, response body, token or file path crosses IPC. `NOT_FOUND` and
 `VALIDATION` remain the normal command errors for an unknown package or
 malformed request.
 
-## 9. Legal policy
-
-A package must declare a legal basis. The host accepts only catalog, metadata,
-availability, stream and pstream operations. A stream must have a license label and a
-public HTTPS media URL inside the declared media origins. A pstream row must
-meet the same origin rule plus the header and caption rules in section 3.
-The manifest validator rejects paid-service and DRM hosts even if they appear in `mediaOrigins`.
-No Widevine or license proxying exists. No torrents exist in slice 1.
-
-Sideloading does not relax that boundary. The inspect step validates the same
-manifest, the file picker accepts one `.mqx`, and install needs explicit
-consent. The permission sheet states that the package is unsigned, names the
-hosts and legal kind, warns on `third-party-explicit`, and explains that QuickJS has no filesystem, process,
-environment or ambient network.
-
-Rejected by design:
-
-- Paid-service playback, embeds or scraping.
-- DRM, Widevine, PlayReady or FairPlay.
-- Torrents, IPTV, `edl://` and arbitrary local paths.
-- Token access, credential sharing and tracking writes.
-- A public registry or remote code URL. This build has local sideload only.
-- A bundled source list. The user installs one `.mqx` file. No scraper URL is
-  shipped in code or docs.
-
-The built-in sample returns Night of the Living Dead from the Internet Archive,
-the Sintel trailer from W3C media examples under CC BY 3.0, and Flower from MDN
-Web Docs under CC0 1.0. It makes no network request. The committed
-`extensions/community-sample.mqx` is an unsigned community example with the
-Sintel trailer and Flower under `app.marquee.community-sample`; it is labelled
-Unsigned and goes through the same inspect, consent and host path.
 
 ## 10. Pstream playback slice
 
@@ -571,12 +536,6 @@ A link is only ever handed to `pstream.embed` by index. The page sends
 `embedIndex`; Rust reloads the resolve result and reads the URL itself.
 `extension_run` refuses `pstream.embed` outright.
 
-### What will not play, by design
-
-Torrents and magnet links, non-HTTPS URLs, DRM, paid-service hosts, a stream
-URL outside the entry `hosts`, and a stream kind the manifest does not
-declare. Each is dropped with a log line rather than quietly fitted to
-something that almost works.
 
 ### Committed examples
 

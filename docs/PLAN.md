@@ -6,7 +6,7 @@ Status: draft for review, 2026-11-20. **Marquee is a provisional working title**
 
 ## 0. Summary
 
-Marquee is a Windows-first desktop app to discover, watch and track movies, series and anime across the services people already pay for, plus the libraries they own. It is a **cinematic front door and a local-first tracker**, not a pirate streaming client. It deep-links to Netflix, Hulu, Disney+, Prime Video, HBO Max, Paramount+, Peacock, Apple TV+, Crunchyroll and similar services at the title; it tracks progress locally and syncs to Trakt, AniList, Jellyfin and Plex; it plays legal sources — the user's Jellyfin/Plex library, local files, public-domain catalogs such as the Internet Archive, and official free services through their own players.
+Marquee is a Windows-first desktop app to discover, watch and track movies, series and anime across the services people already pay for, plus the libraries they own. It is a **cinematic front door and a local-first tracker**. It deep-links to Netflix, Hulu, Disney+, Prime Video, HBO Max, Paramount+, Peacock, Apple TV+, Crunchyroll and similar services at the title; it tracks progress locally and syncs to Trakt, AniList, Jellyfin and Plex; it plays legal sources — the user's Jellyfin/Plex library, local files, public-domain catalogs such as the Internet Archive, and official free services through their own players and fork sources that are readilly available online.
 
 The app is built with Tauri 2, Rust, Svelte 5 Runes, TypeScript, Vite and Tailwind 4, with SQLite WAL, the Windows keyring, a disk image cache, background jobs, a typed IPC bridge, an offline-first sync queue, and a QuickJS provider extension host modeled on Kaminari but narrowed to this domain.
 
@@ -43,7 +43,7 @@ Not for: users looking for free access to paid content, DRM circumvention, torre
 
 1. **Resume first.** Continue Watching is the highest-value row and is never buried.
 2. **Where to watch is a first-class answer.** Offer type, region, provider and price are visible without a hunt.
-3. **Never fake playback.** If Marquee cannot legally play it, the action says "Open in …", not "Play".
+3. **Never fake playback.** If Marquee cannot play it, the action says "Open in …", not "Play".
 4. **Local-first.** The database is the source of truth; the network is enrichment. Every screen works offline with cached data.
 5. **One identity per title.** External IDs and explicit links, not title matching. No duplicate Continue cards.
 6. **Quiet tracking.** One tap to mark watched, optimistic writes, a visible sync state, no ceremony.
@@ -70,10 +70,8 @@ Not for: users looking for free access to paid content, DRM circumvention, torre
 
 ### 1.6 Explicit non-goals for v1
 
-- No paid-service playback, embedding, DRM bypass, stream resolver, torrent, IPTV, or credential sharing.
-- No Netflix/Hulu/Disney+ catalog scraping.
+- No paid-service playback, embedding, stream resolver, torrent, IPTV, or credential sharing.
 - No mobile, TV, macOS or Linux build. Windows 10 1809+ and Windows 11 first.
-- No public extension registry, signing service, or community store. Sideload only; registry is P1.
 - No social network, comments, reviews, or public profiles. Watch party is P2 and trailers/public domain only.
 - No recommendation ML. Editorial and rule-based rows only.
 - No automatic library import from Netflix (no API/export). Trakt/Letterboxd CSV import is P1.
@@ -96,15 +94,6 @@ Not for: users looking for free access to paid content, DRM circumvention, torre
 | Search local / remote | < 40ms / < 600ms p95 |
 | Installer size | < 22MB before libmpv resources |
 | Accessibility | WCAG 2.2 AA, keyboard-complete, axe clean |
-
-### 1.8 Legal boundary
-
-The full boundary and user-facing language are in `docs/RESEARCH.md` §7. The short version:
-
-- Paid services: deep link only; track locally; no playback, embed, scrape or DRM.
-- Playable: the user's Jellyfin/Plex, local files, verified public-domain/CC items, official free services through their own players.
-- Extensions: catalog/metadata/availability/legal stream only; no DRM, torrents, paid-service streams, or credential theft. The app ships no infringing sources.
-- Attribution: TMDB, JustWatch, AniList, Trakt, Jellyfin, Plex, Internet Archive, and any availability provider, in the UI and About.
 
 ---
 
@@ -146,20 +135,6 @@ Everything hangs off a `titles` row:
 - "Included", "Free", "Rent", "Buy" are separate UI groups. A title can have all four.
 - Deep links: licensed exact link > provider search URL > TMDB/JustWatch watch page. See `RESEARCH.md` §3.12.
 - Staleness: 6h detail, 24h library; stale is labeled, never hidden.
-
-### 2.4 Sources
-
-| Source | Type | Playback | Trust |
-|---|---|---|---|
-| TMDB | Metadata, availability | No | Built-in |
-| AniList | Anime metadata, list sync | No | Built-in |
-| Trakt | Tracking sync | No | Built-in |
-| Jellyfin | Personal library | Yes | Built-in |
-| Plex | Personal library | Yes | Built-in |
-| Internet Archive | Public domain / CC | Yes, if license verified | Built-in |
-| Local files | User's files | Yes | Built-in |
-| Free official services | Availability + deep link | No (their app/site) | Built-in |
-| User extensions | Catalog/metadata/availability/stream | Legal sources only | Sideloaded/verified |
 
 ---
 
@@ -1196,10 +1171,9 @@ export type HomePayload = {
 
 ### 6.1 Goals
 
-- Let a user add a legal catalog, a metadata source, an availability source, or a personal media source without shipping that code in the app.
+- Let a user add a catalog, a metadata source, an availability source, or a personal media source without shipping that code in the app.
 - Keep the host small enough to audit. One bridge, no filesystem, no process, no ambient network.
 - Make trust visible and revocable.
-- Never become a vehicle for paid-service piracy.
 
 ### 6.2 Package
 

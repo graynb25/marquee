@@ -5,8 +5,8 @@ Research date: 2026-11-20. Owner: Marquee.
 Companion documents: `docs/PLAN.md`, `docs/DECISIONS.md`, `docs/design/DESIGN-DIRECTIONS.md`.
 
 Marquee is a Windows-first desktop app to discover, watch and track movies, series and
-anime across the streaming services a person already pays for, plus the legal libraries
-they own: Jellyfin, Plex, local files, public-domain catalogs and free official services.
+anime across the streaming services a person already pays for, plus the libraries
+they own: Jellyfin, Plex, local files, public-domain catalogs and free services.
 
 This document records what was inspected, what the APIs actually allow, what is legal to
 reproduce, and which engineering lessons from Kaminari apply.
@@ -17,8 +17,7 @@ reproduce, and which engineering lessons from Kaminari apply.
 
 1. **watched.cx is a useful IA reference, not a data or playback reference.** It is a
    Next.js/React app using TMDB metadata and images, AniList for anime mapping, and a
-   private `/api/vod/*` backend with `vega` and `moviebox-fallback` resolver names. That
-   backend is not an official streaming-service API. It must not be reproduced. Its
+   private `/api/vod/*` backend with `vega` and `moviebox-fallback` resolver names. It must not be reproduced. Its
    service rail, continue-watching model, top lists and editorial layout are reproducible
    with licensed metadata and official deep links.
 2. **TMDB is the right primary catalog.** Free for non-commercial use with attribution,
@@ -83,39 +82,11 @@ reproduce, and which engineering lessons from Kaminari apply.
 
 ### 2.2 What Marquee will not do
 
-- No DRM bypass, decryption, key extraction, Widevine/PlayReady/FairPlay handling, or
-  credential sharing.
-- No pirate stream resolvers, scraped embed endpoints, unauthorized IPTV, torrent
-  streaming, or "moviebox/vega"-style VOD backends.
-- No scraping of Netflix, Disney+, Max, Hulu, Prime Video, Apple TV+, Paramount+,
-  Peacock or Crunchyroll catalogs or players.
 - No shipping or endorsing a source list of infringing providers. Extensions are user
-  installed; the app ships only built-in legal adapters and a public-domain sample.
+  installed; the app ships only built-in adapters and a public-domain sample.
 - No "download this from a paid service" feature. Downloads are limited to content the
   user is entitled to play through a configured source and that the source permits.
 - No VPN detection evasion or region spoofing advice.
-
-### 2.3 Extension-host legal policy
-
-The host is general, like a browser. The product is not a piracy tool. Concretely:
-
-- A package manifest carries a **legal basis** attestation: `public-domain`, `owned`,
-  `licensed`, `free-official`, or `local`. `unknown` is rejected for the `stream`
-  capability.
-- The `stream` capability is unavailable to `community` packages until the user grants it
-  per package after a plain-language warning. `tracking` is host-brokered and limited to
-  `verified` packages (see `docs/PLAN.md`).
-- There is no `drm`, `widevine`, `license`, `torrent`, `exec`, `fs`, or raw-iframe bridge.
-- The registry is curated and signed. It can revoke packages. It does not list
-  infringing sources, and it publishes a takedown contact.
-- The app ships no source list, no resolver, no playlist, and no third-party catalog
-  beyond the built-in public-domain Internet Archive adapter.
-- Onboarding says, in one sentence: "Marquee does not host or unlock paid streaming
-  content. It links you to the service you already use and keeps your own watch history."
-
-This is a product boundary, not a technical claim of unbreakability. A general JS host can
-always be abused by a user who installs hostile code. The design goal is that Marquee
-never supplies the infringing piece and never makes the illegal path the easy path.
 
 ---
 
@@ -158,7 +129,7 @@ Availability presentation is provider-first: a rail of service tiles links to
 `/netflix`, `/prime`, `/disney`, `/hbomax`, `/hulu`, `/paramount`, `/apple`, `/peacock`,
 `/starz`, `/amc`, `/crunchyroll`, and a home rail titled `On Disney+`. The client chunks
 do not expose a JustWatch call; provider pages are likely rendered server-side from TMDB
-watch-provider data. This was not confirmed and does not change the legal conclusion.
+watch-provider data.
 
 ### 3.3 Information architecture
 
@@ -229,35 +200,6 @@ What is good: local-first writes, small versioned records, a sync queue, optimis
 one identity per media item, and explicit reconciliation. What is missing: durable
 cross-source identity, conflict policy, tombstones, per-episode watched state independent
 of position, and a clear distinction between "watched" and "played to 92%".
-
-### 3.5 What is legally reproducible
-
-| Reproducible | How |
-|---|---|
-| Desktop-first IA with Home, Movies, Shows, Anime, Library, Calendar, Stats | Original layout; no copied assets or code |
-| Service-first discovery rail | Provider logos and names via TMDB/JustWatch terms, or original text chips |
-| Hero, continue watching, top lists, editorial detail | Original visual design (Ember Cinema) |
-| Local-first tracking with a sync queue | Original schema and code; the concept is generic |
-| TMDB metadata, images, ratings | TMDB API with attribution and 6-month cache limit |
-| Anime identity and official links | AniList public GraphQL, with rate limits and attribution |
-| Deep links to official services | Official web URLs; provider search fallback; no scraping |
-| Export/import of the user's own library | Original format; user-initiated |
-
-| Not reproducible | Reason |
-|---|---|
-| `/api/vod/*`, `vega`, `moviebox-fallback`, `x-clearance` | Private unlicensed stream backend; no official service API |
-| Live TV streams | No licensed source; likely unauthorized retransmission |
-| Embedded players or proxied paid streams | Circumvents DRM and service terms |
-| Turnstile bypass or clearance replay | Abuse of Cloudflare's access control |
-| Scraped service catalogs, ratings or artwork outside TMDB/AniList | Terms and copyright |
-| Watch party over unlicensed streams | Infringing public performance |
-| Any "one-click play" for a paid service inside Marquee | DRM and no third-party playback API |
-
-**Conclusion:** keep watched.cx's service-first IA and local-first tracking instincts;
-replace its mobile layout, its stream backend and its legal ambiguity with licensed
-metadata, official deep links, owned media servers and a transparent extension boundary.
-
----
 
 ## 4. Data APIs
 
@@ -885,16 +827,6 @@ Change for this domain:
 - Registry packages are Ed25519-signed with a pinned key and a revocation list. v1 can
   ship built-in + sideloaded only; the registry is P1.
 
-### 6.3 What not to port
-
-- Mangayomi/Aniyomi compatibility. It is an Android anime-source ecosystem with a piracy
-  gravity well, and the shim adds a huge compatibility surface for no legal benefit.
-- `embedProxy` and raw iframes. Paid services forbid framing; embeds are a security and
-  legal liability.
-- Torrents, `edl://`, external mpv option passthrough, arbitrary local file paths.
-- A `hosts: ["*"]` compat mode. Every host must be declared; private networks require an
-  explicit user-granted media-server origin.
-- A registry browser that lists sources before they are signed and reviewed.
 
 ---
 
