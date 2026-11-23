@@ -43,7 +43,7 @@ pub struct CloudstreamPreview {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CloudstreamPackage {
+pub struct CloudstreamPackage {
     pub id: String,
     pub name: String,
     pub version: String,

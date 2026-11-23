@@ -164,6 +164,11 @@ impl PendingStore {
             .map(|entries| entries.len())
             .unwrap_or(0)
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Read one `.mqx` file with the archive cap applied while reading. No path is

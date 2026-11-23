@@ -4,8 +4,10 @@ mod calendar;
 mod commands;
 mod db;
 mod domain;
-mod error;
-mod ext;
+// `error` and `ext` are public so the offline `pack_check` example can drive
+// the real parser, sandbox and row validation. Nothing else consumes them.
+pub mod error;
+pub mod ext;
 mod image_cache;
 mod jellyfin;
 mod media_server_url;

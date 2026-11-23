@@ -755,4 +755,41 @@ mod tests {
             "the manifest should allow {stream}"
         );
     }
+
+    #[test]
+    fn the_template_pack_exercises_every_stage_a_source_needs() {
+        let text = include_str!("../../../extensions/template-source-pack.json");
+        let (entries, dropped, warnings) = parse_pack(text).expect("template pack");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(dropped, 0);
+        assert!(warnings.is_empty());
+
+        let (manifest, code) = entry_to_manifest(&entries[0]).expect("manifest");
+        assert_eq!(manifest.id, "app.marquee.source-template");
+        assert_eq!(manifest.api_version, "1.1");
+        assert!(manifest.capabilities().contains(&"pstream"));
+
+        // Both stages, so a title whose resolve only finds a link still plays.
+        assert!(code.contains("pstream.resolve"));
+        assert!(code.contains("pstream.embed"));
+        // Season and episode have to reach the resolver.
+        assert!(code.contains("args.season"));
+        assert!(code.contains("args.episode"));
+        // A header routes through the loopback proxy; a caption needs an origin.
+        assert!(code.contains("headers"));
+        assert!(code.contains("captions"));
+
+        // Every asset the template hands back sits inside the declared hosts.
+        for url in [
+            "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
+            "https://media.w3.org/2010/05/sintel/trailer.mp4",
+            "https://archive.org/download/Sintel/sintel-2048-surround_512kb.mp4",
+            "https://interactive-examples.mdn.mozilla.net/media/examples/friday.vtt",
+        ] {
+            assert!(
+                manifest.allows_media_url(url),
+                "the template must allow {url}"
+            );
+        }
+    }
 }

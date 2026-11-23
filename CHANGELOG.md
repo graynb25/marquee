@@ -13,6 +13,19 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ## Unreleased
 
+### Added
+
+- `extensions/template-source-pack.json`, a complete worked example of the
+  source contract that imports and plays. It shows both stages, season and
+  episode handling, a header that routes through the loopback proxy, two
+  streams that become two quality options, and a caption track. Every host is
+  a verified public-domain or Creative Commons origin.
+- `cargo run --example pack_check -- <pack.json>`, an offline contract check
+  that runs a pack through the same parser, sandbox and row validation the app
+  uses and names the exact rule a result breaks: pack fields, manifest, the
+  resolve stage, every returned row, the embed stage and overall coverage. It
+  exits non-zero on failure, and it fetches nothing itself.
+
 ### Fixed
 
 - The Home source strip and the Settings source rows hid their own logos on

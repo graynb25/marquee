@@ -689,6 +689,89 @@ Only `url` plays: map it straight to a `PstreamStream`. `infoHash` is a
 torrent and is dropped. `externalUrl` becomes an `embeds` entry and goes
 through `pstream.embed` or the browser handoff.
 
+## 10.4 Template and offline check
+
+`extensions/template-source-pack.json` is a complete worked example of the
+contract above. It is a real pack: import it from the Extensions page and it
+plays. Every host is a verified public-domain or Creative Commons origin, so
+nothing about it depends on a site that can vanish.
+
+It demonstrates, in one entry:
+
+- **Both stages.** `pstream.resolve` returns an embed link for a film and for
+  an episode, and `pstream.embed` turns each link into playable files. A
+  source that only returns links and defines no `pstream.embed` cannot play.
+- **Season and episode.** The resolver reads `args.season` and `args.episode`
+  and picks the page for that episode from a lookup table.
+- **Headers through the loopback proxy.** The film stream carries a `referer`,
+  so it routes through the proxy and the page never sends a header itself. The
+  second Sintel stream has no headers and loads directly, which is why the
+  player shows two quality options.
+- **Captions.** Both Sintel streams carry a caption URL inside the declared
+  hosts. The caption file is MDN's `friday.vtt`, a stand-in that exercises the
+  caption path end to end; it does not match the video, and the pack says so
+  in its description.
+
+To port it to your own source, keep the two function signatures and the return
+shapes, and replace the bodies: stage 1 searches your site with the ids you
+were handed, stage 2 extracts the file from the page that search returned.
+
+### Checking a pack without opening the app
+
+```bash
+cargo run --manifest-path src-tauri/Cargo.toml --example pack_check -- extensions/template-source-pack.json
+```
+
+`pack_check` runs the pack through the same parser, sandbox and row validation
+the app uses and names the exact rule a result breaks. It exits non-zero on any
+failure, so it can sit in a script. Nothing in the harness fetches the network;
+only the package's own code does, and only inside the sandbox.
+
+A pack that holds:
+
+```
+pack .......... 1 usable entry, 0 dropped
+
+== app.marquee.source-template 1.0.0 (mp4,hls) ==
+manifest ...... ok  api 1.1  capability pstream  legal third-party-explicit  4 host rule(s)
+resolve film  ok  0 stream(s), 1 link(s)
+  embed[0]     ok  1 stream(s), 0 link(s)
+                 - mp4 archive.org/download/night-of-the-living-dead-...  loopback proxy  0 caption(s)
+resolve episode ok  0 stream(s), 1 link(s)
+  embed[0]     ok  2 stream(s), 0 link(s)
+                 - mp4 media.w3.org/2010/05/sintel/trailer.mp4  loopback proxy  1 caption(s)
+                 - mp4 archive.org/download/Sintel/sintel-2048-surround_512kb.mp4  direct  1 caption(s)
+
+coverage ...... ok  3 playable file(s) across the pack
+
+PASS  every contract rule held.
+```
+
+A pack that does not, and each line names the rule that failed:
+
+```
+  embed[0]     FAIL: 3 row(s) dropped by row validation
+                 - dropped pstream row 2: url is not in the manifest media origins
+                 - dropped pstream row 3: url must be public https
+                 - dropped pstream row 4: kind must be mp4 or hls
+
+coverage ...... FAIL: the pack resolved no playable file. A source that returns
+only links needs pstream.embed, and a source that returns nothing never searched.
+
+FAIL  3 problem(s) named above.
+```
+
+The checks it runs, in order:
+
+| Check | Fails when |
+|---|---|
+| pack | an entry is missing `id`, `name`, `version`, `hosts` or `code`, or the code has no `pstream.resolve` |
+| manifest | `apiVersion` is not `1.1`, `pstream` is undeclared, or a host is private or paid |
+| resolve | the package throws, times out, or returns a malformed object |
+| rows | a URL is not public HTTPS, sits outside `mediaOrigins`, names a kind the manifest does not declare, or a caption URL is outside `mediaOrigins` |
+| embed | resolve returned a link but the package defines no `pstream.embed` |
+| coverage | the whole pack produced no playable file |
+
 ## 11. Next slice
 
 Sideload install is complete for this build. Slice 1 of the pstream runner is
