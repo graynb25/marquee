@@ -11,6 +11,28 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
+## Unreleased
+
+### Fixed
+
+- Fork registry import found no usable host for any entry in a real provider
+  bundle, so every source came back `Needs review: missing hosts` and nothing
+  from the registry was installable. Providers declare no `hosts` field; the
+  origin lives in a module level binding such as `const baseUrl$c =
+  "https://api.whvx.net"` that the block only mentions by identifier. The
+  importer now reads those bindings once per bundle and grants a block the
+  origins of the identifiers it references, after the hosts it declared and
+  before any origin written inside it. Nothing outside those tiers is granted
+  and every result still reaches the permission sheet.
+- Against the published `@movie-web/providers@2.4.13` this takes installable
+  entries from 0 of 22 to 10 of 22 and drops from 44 to 34. The remaining 12
+  either derive their URL from a value handed to them at runtime, so they have
+  no host of their own, or are marked `disabled` upstream.
+- Generated bridge code is unchanged and is still a starting point rather than
+  a working port: it scans an origin page for media links and does not search
+  by title, use `tmdbId` or define `pstream.embed`. Recorded in
+  `docs/EXTENSION-API.md` 10.2 and 10.3.
+
 ## 0.106.0 - 2026-11-23
 
 ### Added

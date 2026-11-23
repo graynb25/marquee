@@ -12,7 +12,7 @@
 // text markers. Preview guidance names the npm bundle and explains the
 // deployed /scrape base URL. Preview never calls a deployed endpoint.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -1780,6 +1780,129 @@ fn normalize_maker_id(raw: &str) -> Option<String> {
     }
 }
 
+// Upstream providers declare no `hosts` field anywhere. The origin a source
+// talks to lives in a module level binding that its block then references by
+// identifier, for example `const baseUrl$c = "https://api.whvx.net"` used as
+// `baseUrl$c` inside `scrape`. This reads those bindings so a block can be
+// mapped to the hosts it actually uses. Every host still reaches the permission
+// sheet for review before anything is installed.
+fn collect_https_bindings(text: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while from < bytes.len() {
+        let Some(rel) = text[from..].find("https://") else {
+            break;
+        };
+        let at = from + rel;
+        // Walk back to the quote that opened this string. Only used to find
+        // the `=` before it, never sliced at, so a UTF-8 byte is harmless.
+        let mut quote_at = at;
+        while quote_at > 0 && bytes[quote_at - 1] != b'"' && bytes[quote_at - 1] != b'\'' {
+            quote_at -= 1;
+        }
+        if quote_at == 0 {
+            from = at + 8;
+            continue;
+        }
+        let mut eq = quote_at - 1;
+        while eq > 0 && bytes[eq - 1].is_ascii_whitespace() {
+            eq -= 1;
+        }
+        if eq == 0 || bytes[eq - 1] != b'=' {
+            from = at + 8;
+            continue;
+        }
+        let mut assign = eq - 1;
+        while assign > 0 && bytes[assign - 1].is_ascii_whitespace() {
+            assign -= 1;
+        }
+        // Identifier chars are all single byte, so this stops on the first
+        // non-ASCII byte and both ends stay on a char boundary.
+        let mut start = assign;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'$')
+        {
+            start -= 1;
+        }
+        if start == assign {
+            from = at + 8;
+            continue;
+        }
+        let ident = text[start..assign].to_string();
+        let value_end = text[at..]
+            .find(['"', '\''])
+            .map(|p| at + p)
+            .unwrap_or(bytes.len());
+        let value = text[at..value_end].to_string();
+        let slot = out.entry(ident).or_default();
+        if !slot.contains(&value) {
+            slot.push(value);
+        }
+        from = value_end.max(at + 8);
+    }
+    out
+}
+
+// Every identifier a block mentions, in order, without duplicates. Short
+// generic tokens such as `ctx` are harmless: only identifiers that appear in
+// the binding map are ever used.
+fn identifier_tokens(block: &str) -> Vec<String> {
+    let bytes = block.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            if i - start >= 2 {
+                let token = &block[start..i];
+                if !out.iter().any(|seen| seen == token) {
+                    out.push(token.to_string());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+// Shared tail of host inference: turn candidate strings into origins, keeping
+// the torrent refusal and the 16 origin cap.
+fn origins_from_candidates(candidates: &[String]) -> Result<Vec<String>, String> {
+    let mut inferred: Vec<String> = Vec::new();
+    for candidate in candidates {
+        if let Some(origin) = origin_from_pattern(candidate) {
+            if !inferred.contains(&origin) {
+                inferred.push(origin);
+            }
+            continue;
+        }
+        for found in find_https_candidates(candidate) {
+            if let Some(origin) = origin_from_pattern(&found) {
+                if !inferred.contains(&origin) {
+                    inferred.push(origin);
+                }
+            } else if found.to_ascii_lowercase().contains("torrent") {
+                return Err("Torrents are not supported.".to_string());
+            }
+        }
+        if inferred.len() >= 16 {
+            break;
+        }
+    }
+    inferred.truncate(16);
+    Ok(inferred)
+}
+
 fn origin_from_pattern(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1895,10 +2018,15 @@ fn validate_declared_host(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-fn maker_media_origins(block: &str, declared: &[String]) -> Result<Vec<String>, String> {
+fn maker_media_origins(
+    block: &str,
+    declared: &[String],
+    bindings: &HashMap<String, Vec<String>>,
+) -> Result<Vec<String>, String> {
     if let Some(reason) = maker_block_reject_reason(block) {
         return Err(reason);
     }
+    // Tier A: hosts the registry entry declared itself.
     let mut hosts: Vec<String> = Vec::new();
     for raw in declared {
         let kept = validate_declared_host(raw)?;
@@ -1944,32 +2072,46 @@ fn maker_media_origins(block: &str, declared: &[String]) -> Result<Vec<String>, 
             candidates.extend(list);
         }
     }
-    let mut inferred: Vec<String> = Vec::new();
-    for candidate in candidates {
-        if let Some(origin) = origin_from_pattern(&candidate) {
-            if !inferred.contains(&origin) {
-                inferred.push(origin);
-            }
+    // Tier B: a literal URL written under a URL shaped key in the block.
+    let tier_b = origins_from_candidates(&candidates)?;
+    if !tier_b.is_empty() {
+        return Ok(tier_b);
+    }
+    // Tier C: module level bindings this block references. This is where a
+    // real provider keeps its origin, since no provider declares `hosts`.
+    let mut from_bindings: Vec<String> = Vec::new();
+    for token in identifier_tokens(block) {
+        let Some(values) = bindings.get(&token) else {
             continue;
-        }
-        for found in find_https_candidates(&candidate) {
-            if let Some(origin) = origin_from_pattern(&found) {
-                if !inferred.contains(&origin) {
-                    inferred.push(origin);
+        };
+        for value in values {
+            if let Some(origin) = origin_from_pattern(value) {
+                if !from_bindings.contains(&origin) {
+                    from_bindings.push(origin);
                 }
-            } else if found.to_ascii_lowercase().contains("torrent") {
-                return Err("Torrents are not supported.".to_string());
+            }
+            if from_bindings.len() >= 16 {
+                break;
             }
         }
-        if inferred.len() >= 16 {
+        if from_bindings.len() >= 16 {
             break;
         }
     }
-    inferred.truncate(16);
-    Ok(inferred)
+    if !from_bindings.is_empty() {
+        from_bindings.truncate(16);
+        return Ok(from_bindings);
+    }
+    // Tier D: any https origin written anywhere in the block itself, which
+    // covers a scraper that spells its host out inside `scrape`.
+    let inline = find_https_candidates(block);
+    origins_from_candidates(&inline)
 }
 
-fn synthesize_maker_entry(entry: &RegistryEntry) -> Result<(RegistryEntry, bool), String> {
+fn synthesize_maker_entry(
+    entry: &RegistryEntry,
+    bindings: &HashMap<String, Vec<String>>,
+) -> Result<(RegistryEntry, bool), String> {
     if entry
         .code
         .as_deref()
@@ -1980,7 +2122,7 @@ fn synthesize_maker_entry(entry: &RegistryEntry) -> Result<(RegistryEntry, bool)
     if entry.id.trim().is_empty() || entry.name.trim().is_empty() {
         return Err("Missing id or name.".to_string());
     }
-    let hosts = maker_media_origins(&entry.raw, &entry.hosts)?;
+    let hosts = maker_media_origins(&entry.raw, &entry.hosts, bindings)?;
     if hosts.is_empty() {
         return Err("Needs review: missing hosts. No hosts were invented.".to_string());
     }
@@ -2059,6 +2201,9 @@ pub async fn load_registry(
 fn build_preview(resolved: &ResolvedRegistry) -> AppResult<(ForkRegistryPreview, Vec<ValidEntry>)> {
     let (listed, mut dropped, mut warnings) =
         parse_registry_text(&resolved.text, &resolved.version);
+    // Origins are declared once for the whole bundle and referenced from each
+    // block, so read them before any entry is mapped.
+    let bindings = collect_https_bindings(&resolved.text);
     if listed.is_empty() && dropped == 0 {
         return Err(AppError::fork_no_source_list());
     }
@@ -2083,7 +2228,7 @@ fn build_preview(resolved: &ResolvedRegistry) -> AppResult<(ForkRegistryPreview,
             });
             continue;
         }
-        let (candidate, generated) = match synthesize_maker_entry(entry) {
+        let (candidate, generated) = match synthesize_maker_entry(entry, &bindings) {
             Ok((made, was_made)) => (made, was_made),
             Err(note) => {
                 dropped += 1;
@@ -2683,6 +2828,137 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("missing hosts"));
+    }
+
+    // Shaped like the published @movie-web/providers bundle: the origin lives
+    // in a module level binding and the block only mentions the identifier.
+    fn provider_bundle_fixture() -> String {
+        [
+            r#"const baseUrl$1 = "https://mp4hydra.org/";"#,
+            r#"const headers$4 = { Origin: "https://www.vidbinge.com" };"#,
+            r#"const mp4hydraScraper = makeSourcerer({
+  id: "mp4hydra",
+  name: "Mp4Hydra",
+  rank: 35,
+  flags: [flags.CORS_ALLOWED],
+  async scrapeMovie(ctx) {
+    const page = await ctx.fetcher(`${baseUrl$1}/search?query=${encodeURIComponent(ctx.url)}`);
+    return { embeds: [], stream: [] };
+  }
+});"#,
+            r#"const streamtapeScraper = makeEmbed({
+  id: "streamtape",
+  name: "Streamtape",
+  rank: 160,
+  async scrape(ctx) {
+    const html = await ctx.fetcher(ctx.url);
+    return { stream: [] };
+  }
+});"#,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn module_level_bindings_supply_the_hosts_a_block_only_references() {
+        let bindings = collect_https_bindings(&provider_bundle_fixture());
+        assert_eq!(
+            bindings.get("baseUrl$1"),
+            Some(&vec!["https://mp4hydra.org/".to_string()])
+        );
+        assert!(
+            !bindings.contains_key("headers$4"),
+            "only scalar bindings are read; a URL inside an object literal is \
+             not attributed to the object it sits in"
+        );
+        assert!(!bindings.contains_key("ctx"));
+
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text: provider_bundle_fixture(),
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (preview, valid) = build_preview(&resolved).expect("preview");
+        let installable: Vec<&str> = preview
+            .sources
+            .iter()
+            .filter(|s| s.installable)
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            installable,
+            vec!["app.marquee.fork-mp4hydra"],
+            "the block that references baseUrl$1 resolves its host"
+        );
+        assert_eq!(valid.len(), 1);
+        assert_eq!(
+            valid[0].hosts,
+            vec!["https://mp4hydra.org".to_string()],
+            "the trailing slash is dropped and only the referenced host is allowed"
+        );
+        assert!(valid[0].code.contains("pstream.resolve"));
+        assert!(
+            !valid[0]
+                .hosts
+                .contains(&"https://www.vidbinge.com".to_string()),
+            "a binding the block never mentions is not granted"
+        );
+
+        // An embed that only rewrites a URL handed to it has no host of its
+        // own, so it stays a review note rather than a guessed install.
+        let rejected = preview
+            .sources
+            .iter()
+            .find(|s| s.id == "app.marquee.fork-streamtape")
+            .expect("streamtape listed");
+        assert!(!rejected.installable);
+        assert!(rejected
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing hosts"));
+    }
+
+    #[test]
+    fn a_declared_host_still_wins_over_a_binding() {
+        let text = format!(
+            "const baseUrl$1 = \"https://mp4hydra.org/\";\n{}",
+            maker_without_code(
+                "app.marquee.fork-declared",
+                "makeSourcerer",
+                "hosts: [\"https://media.example.com\"]"
+            )
+        );
+        let resolved = ResolvedRegistry {
+            label: "npm:@movie-web/providers@2.4.13".to_string(),
+            file_url: "https://cdn.jsdelivr.net/npm/@movie-web/providers@2.4.13/lib/index.js"
+                .to_string(),
+            text,
+            version: "2.4.13".to_string(),
+            guidance: Vec::new(),
+        };
+        let (_, valid) = build_preview(&resolved).expect("preview");
+        assert_eq!(
+            valid[0].hosts,
+            vec!["https://media.example.com".to_string()],
+            "an explicit declaration is the strongest signal and is not widened"
+        );
+    }
+
+    #[test]
+    fn identifier_tokens_keep_dollar_names_and_skip_short_words() {
+        let tokens = identifier_tokens("await ctx.fetcher(`${baseUrl$1}/x`); flags.CORS_ALLOWED");
+        assert!(tokens.contains(&"baseUrl$1".to_string()));
+        assert!(tokens.contains(&"CORS_ALLOWED".to_string()));
+        assert!(tokens.contains(&"fetcher".to_string()));
+        assert!(
+            !tokens.iter().any(|t| t.as_str() == "x"),
+            "single letter names are skipped"
+        );
+        assert!(!tokens.iter().any(|t| t.as_str() == "ctxx"));
     }
 
     #[test]

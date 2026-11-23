@@ -625,6 +625,32 @@ validation drops the row with `url is not in the manifest media origins`. The
 fork importer refuses to invent them: an entry with no hosts is marked
 `Needs review: missing hosts. No hosts were invented.`
 
+For a bundle it does not guess, it reads. A provider keeps its origin in a
+module level binding and the block only mentions the identifier:
+
+```js
+const baseUrl$c = "https://api.whvx.net";
+const novaScraper = makeEmbed({
+  id: "nova",
+  async scrape(ctx) {
+    const page = await ctx.fetcher(`${baseUrl$c}/search?query=${ctx.url}`);
+    // ...
+  }
+});
+```
+
+So the importer reads every `name = "https://..."` assignment in the bundle
+once, then gives a block the origins of the identifiers it references. Hosts
+are granted in confidence order and the first tier that yields anything wins:
+hosts the entry declared, literal URL fields in the block, bindings the block
+references, then any https origin written inside the block. Nothing outside
+those tiers is granted, and every result still reaches the permission sheet.
+
+Against the published `@movie-web/providers@2.4.13` that takes installable
+entries from 0 of 22 to 10 of 22. The remaining 12 either derive their URL from
+a value handed to them at runtime, so they have no host of their own, or are
+marked `disabled` upstream.
+
 **2. `needsProxy` only reflects headers today.** Upstream decides with
 `requiresProxy(stream)` = the stream lacks `cors-allowed`, **or** it has
 headers. Marquee sets `needsProxy` from headers alone, which is enough for a
@@ -636,12 +662,17 @@ through the loopback proxy, or its host must send CORS headers itself.
 ### What Marquee does not do
 
 The fork importer reads `makeSourcerer` and `makeEmbed` blocks as **text**, pulls
-out `id`, `name`, `rank` and `hosts`, and, when hosts exist, writes generic
-bridge code that fetches an origin page and scans it for `.mp4` and `.m3u8`
-links. It does not execute the upstream scraper and does not translate
-`playlist`, `qualities` or `flags`. That generated row is marked
+out `id`, `name`, `rank` and the hosts it can derive, and, when hosts exist,
+writes generic bridge code that fetches an origin page and scans it for `.mp4`
+and `.m3u8` links. It does not execute the upstream scraper and does not
+translate `playlist`, `qualities` or `flags`. That generated row is marked
 `Generated bridge code. Review hosts before enabling.` and is a starting point,
 not a working port.
+
+Getting the hosts right does not change that. A real source searches by title,
+follows pages and extracts tokens; a homepage scan cannot do that, and the
+generated code does not use `tmdbId` for anything beyond a validity check. It
+also does not define `pstream.embed`, so it cannot take the second stage.
 
 A source that has to actually scrape has to be hand-written into
 `pstream.resolve` and `pstream.embed` using the table above. That is the
