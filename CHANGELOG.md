@@ -26,6 +26,13 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   selected pill keeps its dark raised tile and white mark, and goes light only
   while it is hovered or focused. The Manage pill no longer forces cream text
   on hover.
+- The Detail "Where to watch" tiles had the same problem without a hover to
+  blame for it: they kept original logo colours on a dark tile permanently, so
+  Apple TV+ was invisible and HBO's wordmark barely showed. They now invert to
+  white at rest like the source strip, and lift onto a light tile on hover and
+  keyboard focus to reveal the original colours. The best tile keeps its ember
+  border, in the deeper tone that reads on cream, and the external-link icon
+  follows the tile.
 - Fork registry import found no usable host for any entry in a real provider
   bundle, so every source came back `Needs review: missing hosts` and nothing
   from the registry was installable. Providers declare no `hosts` field; the

@@ -1489,21 +1489,36 @@
     border: 1px solid var(--line);
     border-radius: 10px;
     background: var(--panel);
-    --provider-filter: none;
-    --provider-opacity: 1;
+    /* The resting tile inverts the mark to white, exactly like the source
+       strip: a dark original such as Apple TV+ is unreadable on the dark tile.
+       Hover and keyboard focus lift onto a light tile and show the original
+       colours instead. */
+    --provider-filter: brightness(0) invert(1);
+    --provider-opacity: 0.92;
     --provider-label: var(--ink-2);
     transition:
       border-color 150ms ease-out,
       background-color 150ms ease-out;
   }
 
-  .watch-tile:not(:disabled):hover .watch-box {
-    border-color: var(--ink-2);
-    background: rgb(247 239 227 / 0.05);
+  .watch-tile:not(:disabled):hover .watch-box,
+  .watch-tile:not(:disabled):focus-within .watch-box {
+    border-color: #ddd0bb;
+    background: #f7efe3;
+    --provider-filter: none;
+    --provider-opacity: 1;
+    --provider-label: #171209;
   }
 
   .watch-tile.best .watch-box {
     border-color: var(--ember);
+  }
+
+  /* The best tile keeps its ember border on the light hover tile, in the
+     deeper tone that still reads on cream. */
+  .watch-tile.best:not(:disabled):hover .watch-box,
+  .watch-tile.best:not(:disabled):focus-within .watch-box {
+    border-color: var(--ember-deep);
   }
 
   .watch-open {
@@ -1515,8 +1530,9 @@
     color: var(--muted);
   }
 
-  .watch-tile:not(:disabled):hover .watch-open {
-    color: var(--ink);
+  .watch-tile:not(:disabled):hover .watch-open,
+  .watch-tile:not(:disabled):focus-within .watch-open {
+    color: #171209;
   }
 
   .watch-label {
