@@ -159,10 +159,13 @@ fn main() -> ExitCode {
         };
 
         for (label, args) in [
-            ("resolve film ", json!({ "tmdbId": 1726, "type": "movie" })),
+            (
+                "resolve film ",
+                json!({ "tmdbId": 1726, "type": "movie", "title": "The Great Train Robbery", "year": 1903 }),
+            ),
             (
                 "resolve episode",
-                json!({ "tmdbId": 1396, "type": "series", "season": 1, "episode": 1 }),
+                json!({ "tmdbId": 1396, "type": "series", "season": 1, "episode": 1, "title": "Breaking Bad", "year": 2008 }),
             ),
         ] {
             let Some(stage) = check(

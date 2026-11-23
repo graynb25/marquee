@@ -905,6 +905,7 @@ export interface PstreamPickerGroup {
   extensionName: string;
   streams: PstreamPickerStream[];
   embeds: string[];
+  embedResolvers: (string | null)[];
 }
 
 export interface ExtensionPstreamInput {
@@ -963,6 +964,7 @@ export interface ExtensionRunResult {
   stream: ExtensionStream | null;
   pstreams: PstreamStream[];
   embeds: string[];
+  embedResolvers: (string | null)[];
   health: ExtensionHealth | null;
   dropped: number;
 }
@@ -1387,6 +1389,7 @@ function previewExtensionRun(
     stream: null,
     pstreams: [],
     embeds: [],
+    embedResolvers: [],
     health: null,
     dropped: 0,
   };

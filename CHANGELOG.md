@@ -15,6 +15,10 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Added
 
+- P-Stream sources can now pair a discovered embed link with an installed
+  embed package by index. Rust owns the target selection and link, so the page
+  still sends neither a URL nor a package id. The resolver receives the local
+  catalogue title and year, not page-provided values, for its own-host search.
 - `extensions/template-source-pack.json`, a complete worked example of the
   source contract that imports and plays. It shows both stages, season and
   episode handling, a header that routes through the loopback proxy, two

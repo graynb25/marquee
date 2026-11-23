@@ -103,6 +103,10 @@ pub struct PstreamResult {
     pub streams: Vec<PstreamStream>,
     #[serde(default)]
     pub embeds: Vec<String>,
+    /// Optional package ids paired by index with `embeds`. Rust, not the
+    /// WebView, chooses that package when resolving the selected link.
+    #[serde(default)]
+    pub embed_resolvers: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -252,6 +256,7 @@ pub fn validate_pstream(
         value: PstreamResult {
             streams: Vec::new(),
             embeds: Vec::new(),
+            embed_resolvers: Vec::new(),
         },
         dropped: 0,
         warnings: Vec::new(),
@@ -287,6 +292,18 @@ pub fn validate_pstream(
             "pstream embeds were truncated to {MAX_PSTREAM_EMBEDS} rows."
         ));
     }
+    let resolver_ids = match value.get("embedResolvers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(list) => list
+            .as_array()
+            .ok_or_else(|| AppError::extension_invalid("pstream embedResolvers must be an array."))?
+            .clone(),
+    };
+    if resolver_ids.len() > embeds.len() {
+        return Err(AppError::extension_invalid(
+            "pstream embedResolvers cannot outnumber embeds.",
+        ));
+    }
     for (index, raw) in embeds.iter().take(MAX_PSTREAM_EMBEDS).enumerate() {
         match raw.as_str() {
             Some(url) => {
@@ -299,7 +316,20 @@ pub fn validate_pstream(
                     ));
                     continue;
                 }
+                let resolver = match resolver_ids.get(index) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(id)) if valid_embed_resolver_id(id) => Some(id.clone()),
+                    Some(_) => {
+                        result.dropped += 1;
+                        result.warnings.push(format!(
+                            "dropped pstream embed {}: its resolver id is not valid.",
+                            index + 1
+                        ));
+                        continue;
+                    }
+                };
                 result.value.embeds.push(trimmed.to_string());
+                result.value.embed_resolvers.push(resolver);
             }
             None => {
                 result.dropped += 1;
@@ -311,6 +341,18 @@ pub fn validate_pstream(
         }
     }
     Ok(result)
+}
+
+fn valid_embed_resolver_id(raw: &str) -> bool {
+    let id = raw.trim();
+    id.len() >= 3
+        && id.len() <= 128
+        && id.contains('.')
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
 fn validate_pstream_row(package: &ExtPackage, row: &Value) -> Result<PstreamStream, String> {
@@ -770,6 +812,36 @@ mod tests {
             "EXT_INVALID"
         );
         assert!(validate_pstream(&package, &json!({})).is_err());
+    }
+
+    #[test]
+    fn pstream_pairs_an_embed_with_a_valid_installed_resolver_id() {
+        let package = sample();
+        let value = json!({
+            "streams": [],
+            "embeds": ["https://media.w3.org/2010/05/sintel/"],
+            "embedResolvers": ["app.marquee.fork-nova"]
+        });
+        let result = validate_pstream(&package, &value).expect("pstream");
+        assert_eq!(result.value.embeds.len(), 1);
+        assert_eq!(
+            result.value.embed_resolvers,
+            vec![Some("app.marquee.fork-nova".to_string())]
+        );
+    }
+
+    #[test]
+    fn pstream_drops_an_embed_with_an_unsafe_resolver_id() {
+        let package = sample();
+        let value = json!({
+            "streams": [],
+            "embeds": ["https://media.w3.org/2010/05/sintel/"],
+            "embedResolvers": ["../arbitrary-package"]
+        });
+        let result = validate_pstream(&package, &value).expect("pstream");
+        assert!(result.value.embeds.is_empty());
+        assert_eq!(result.dropped, 1);
+        assert!(result.warnings[0].contains("resolver id"));
     }
 
     #[test]

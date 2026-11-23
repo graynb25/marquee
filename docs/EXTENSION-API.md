@@ -495,11 +495,17 @@ Required:
 
 ```js
 globalThis.marquee = {
-  "pstream.resolve"(args) { /* { tmdbId, type, season?, episode?, imdbId? } */ }
+  "pstream.resolve"(args) {
+    /* { tmdbId, type, season?, episode?, imdbId?, title?, year? } */
+  }
 };
 ```
 
 `pstream.resolve` returns `{ streams, embeds }`.
+
+When Marquee resolves a locally known title, Rust adds `title` and `year` from
+SQLite before code runs. The WebView does not provide either field, and any
+page-provided copy is discarded. A source may use them to search its own host.
 
 **A source that only finds embed links also has to define `pstream.embed`.**
 This is the piece most P-Stream family sources are missing. A sourcerer
@@ -535,6 +541,26 @@ after it fails.
 A link is only ever handed to `pstream.embed` by index. The page sends
 `embedIndex`; Rust reloads the resolve result and reads the URL itself.
 `extension_run` refuses `pstream.embed` outright.
+
+### Source to embed package routing
+
+An upstream sourcerer and its embed resolver may be installed as separate
+packages. A source can pair each link with an installed package id through an
+optional `embedResolvers` array:
+
+```js
+return {
+  streams: [],
+  embeds: ["https://source.example/embed/abc"],
+  embedResolvers: ["app.marquee.fork-example-embed"]
+};
+```
+
+The arrays are paired by index. A resolver id must be a valid package id. Rust
+reads it from the source result, reloads the source link by `embedIndex`, and
+calls that stored package. The page cannot name either a URL or an embed
+package. If `embedResolvers` is absent, Marquee keeps the original same-package
+`pstream.embed` behavior.
 
 
 ### Committed examples

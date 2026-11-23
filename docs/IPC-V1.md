@@ -1120,6 +1120,7 @@ type ExtensionRunResult = {
   stream: ExtensionStream | null;
   pstreams: PstreamStream[];
   embeds: string[];
+  embedResolvers: (string | null)[];
   health: ExtensionHealth | null;
   dropped: number;
 };
@@ -1141,8 +1142,9 @@ type ExtensionLogEntry = {
 failure, so the page can show the last check. An unknown, disabled or untrusted
 package returns the matching typed command error. `extension_run` accepts only
 the operations in `ExtensionOp`, requires the declared capability, and accepts
-no URL, code, path or manifest from the WebView. `pstream.resolve` takes only
-TMDB and IMDb ids. `pstream.embed` is parsed but refused on this command: its
+no URL, code, path or manifest from the WebView. `pstream.resolve` takes TMDB
+and IMDb ids; Rust supplements a locally known title with its stored title and
+year before package code runs. `pstream.embed` is parsed but refused on this command: its
 link comes from the package's own resolve output, which Rust reads, so only
 `extension_plan` can reach it. Built-in and community packages run through
 the same host; `verified` and `local` have no install path and are refused with
@@ -1197,8 +1199,10 @@ type PstreamPlanInput = {
 a public HTTPS MP4 or HLS URL inside `mediaOrigins`, and returns a
 `PlaybackPlan`. When the input carries `embedIndex`, Rust instead takes that
 `embeds` row from the resolve output and reloads the package's optional
-`pstream.embed` with it, then picks `streamIndex` from the streams that stage
-returned. The page sends an index only; it never names a URL. An index that is
+`pstream.embed` with it. If the paired `embedResolvers` row names an installed
+package, Rust calls that stored package instead. It then picks `streamIndex`
+from the returned streams. The page sends an index only; it never names a URL
+or resolver package. An index that is
 out of range returns `VALIDATION`. `extension_run` refuses `pstream.embed`
 outright, so the second stage is reachable through `extension_plan` alone.
 Streams with headers return a loopback proxy URL. The WebView never sends

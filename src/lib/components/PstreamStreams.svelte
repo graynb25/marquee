@@ -51,7 +51,10 @@
         embedIndex,
         extensionId: group.extensionId,
         extensionName: group.extensionName,
-        canPlay: extensionMeta[group.extensionId]?.embedResolver ?? false,
+        canPlay: (() => {
+          const resolver = extensionMeta[group.embedResolvers[embedIndex] ?? group.extensionId];
+          return resolver?.enabled === true && resolver.embedResolver;
+        })(),
       })),
     ),
   );
@@ -143,6 +146,7 @@
             extensionName: extension.name,
             streams: mapped,
             embeds: result.embeds ?? [],
+            embedResolvers: result.embedResolvers ?? [],
           });
         } catch (caught) {
           if (isOfflineError(caught)) throw caught;

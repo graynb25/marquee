@@ -73,6 +73,7 @@ pub struct ExtensionRunResult {
     pub stream: Option<StreamItem>,
     pub pstreams: Vec<PstreamStream>,
     pub embeds: Vec<String>,
+    pub embed_resolvers: Vec<Option<String>>,
     pub health: Option<ExtensionHealth>,
     pub dropped: u32,
 }
@@ -469,6 +470,11 @@ impl ExtensionService {
             ));
         }
         let args = normalize_args(op, args)?;
+        let args = if matches!(op, ExtensionOp::PstreamResolve | ExtensionOp::PstreamEmbed) {
+            self.add_local_pstream_title(args).await?
+        } else {
+            args
+        };
 
         let id = extension_id.clone();
         let permit = self
@@ -484,6 +490,51 @@ impl ExtensionService {
             .map_err(|_| AppError::internal("The extension worker stopped unexpectedly."));
         drop(permit);
         result?
+    }
+
+    /// A page may identify a title, but only the local catalogue supplies the
+    /// display title and year that a source uses for its own-site search.
+    /// Ignore any page-provided copy of those fields.
+    async fn add_local_pstream_title(&self, mut args: Value) -> AppResult<Value> {
+        let tmdb_id = args.get("tmdbId").and_then(Value::as_u64).unwrap_or(0);
+        let media_type = args
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(object) = args.as_object_mut() {
+            object.remove("title");
+            object.remove("year");
+        }
+        if tmdb_id == 0 || (media_type != "movie" && media_type != "series") {
+            return Ok(args);
+        }
+        let kind = tmdb_kind_for(&media_type).to_string();
+        let tmdb_text = tmdb_id.to_string();
+        let details = self
+            .db
+            .run(move |conn| {
+                use rusqlite::OptionalExtension;
+                let internal: Option<i64> = conn
+                    .query_row(
+                        "SELECT title_id FROM external_ids
+                          WHERE source = 'tmdb' AND external_id = ?1 AND kind = ?2 LIMIT 1",
+                        rusqlite::params![tmdb_text, kind],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(internal) = internal else {
+                    return Ok::<_, AppError>(None);
+                };
+                let (title, year, _, _) = crate::db::stremio::title_meta(conn, internal)?;
+                Ok(Some((title, year)))
+            })
+            .await?;
+        if let Some((title, year)) = details {
+            args["title"] = serde_json::json!(title);
+            args["year"] = serde_json::json!(year);
+        }
+        Ok(args)
     }
 
     pub async fn open(
@@ -600,6 +651,8 @@ impl ExtensionService {
         let mut args = serde_json::json!({
             "tmdbId": tmdb_id,
             "type": media_type,
+            "title": title,
+            "year": year,
         });
         if media_type == "series" {
             args["season"] = serde_json::json!(season);
@@ -625,15 +678,17 @@ impl ExtensionService {
                     .embeds
                     .get(embed_index)
                     .ok_or_else(|| AppError::validation("That source link index is not valid."))?;
+                let resolver_id = run
+                    .embed_resolvers
+                    .get(embed_index)
+                    .and_then(|id| id.as_deref())
+                    .unwrap_or(&extension_id)
+                    .to_string();
                 let mut embed_args = args.clone();
                 embed_args["url"] = serde_json::json!(url);
                 Some(
-                    self.run(
-                        extension_id.clone(),
-                        "pstream.embed".to_string(),
-                        Some(embed_args),
-                    )
-                    .await?,
+                    self.run(resolver_id, "pstream.embed".to_string(), Some(embed_args))
+                        .await?,
                 )
             }
             None => None,
@@ -1155,6 +1210,7 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         stream: None,
         pstreams: Vec::new(),
         embeds: Vec::new(),
+        embed_resolvers: Vec::new(),
         health: None,
         dropped: 0,
     };
@@ -1182,6 +1238,7 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
             let validated = result::validate_pstream(&package, &output.value)?;
             run.pstreams = validated.value.streams;
             run.embeds = validated.value.embeds;
+            run.embed_resolvers = validated.value.embed_resolvers;
             run.dropped = validated.dropped as u32;
             log_warnings(&logger, &validated.warnings);
         }
@@ -1878,6 +1935,140 @@ globalThis.marquee = {
   }
 };
 "#;
+
+    const TITLE_AWARE_PSTREAM_CODE: &str = r#"
+globalThis.marquee = {
+  "pstream.resolve"(args) {
+    if (args && args.title === "Local title" && args.year === 2024) {
+      return { streams: [{ url: "https://example.com/video.mp4", kind: "mp4" }], embeds: [] };
+    }
+    return { streams: [], embeds: [] };
+  }
+};
+"#;
+
+    #[tokio::test]
+    async fn pstream_search_gets_title_and_year_from_the_local_catalogue() {
+        let service = service();
+        service
+            .db
+            .with_conn(|conn| {
+                let now = crate::db::now_secs();
+                conn.execute(
+                    "INSERT INTO titles
+                       (kind, title, sort_title, year, fetched_at, updated_at)
+                     VALUES ('movie', 'Local title', 'local title', 2024, ?1, ?1)",
+                    [now],
+                )?;
+                let title_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                       (title_id, source, external_id, kind, is_primary, confidence, season_offset,
+                        episode_offset, updated_at)
+                     VALUES (?1, 'tmdb', '550', 'movie', 1, 1.0, 0, 0, ?2)",
+                    rusqlite::params![title_id, now],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .expect("seed title");
+        let file = TempPackage::new(&package_zip(
+            &pstream_manifest(),
+            TITLE_AWARE_PSTREAM_CODE,
+            &[],
+        ));
+        let installed = install_current(&service, &file).await;
+        let run = service
+            .run(
+                installed.id,
+                "pstream.resolve".to_string(),
+                Some(serde_json::json!({
+                    "tmdbId": 550,
+                    "type": "movie",
+                    "title": "Forged page title",
+                    "year": 1900
+                })),
+            )
+            .await
+            .expect("run");
+        assert_eq!(run.pstreams.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pstream_plan_routes_a_source_link_to_its_stored_embed_package() {
+        let service = service();
+        service
+            .db
+            .with_conn(|conn| {
+                let now = crate::db::now_secs();
+                conn.execute(
+                    "INSERT INTO titles
+                       (kind, title, sort_title, year, fetched_at, updated_at)
+                     VALUES ('movie', 'Local title', 'local title', 2024, ?1, ?1)",
+                    [now],
+                )?;
+                let title_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                       (title_id, source, external_id, kind, is_primary, confidence, season_offset,
+                        episode_offset, updated_at)
+                     VALUES (?1, 'tmdb', '550', 'movie', 1, 1.0, 0, 0, ?2)",
+                    rusqlite::params![title_id, now],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .expect("seed title");
+
+        let source_code = r#"
+globalThis.marquee = {
+  "pstream.resolve"(args) {
+    if (!args || args.title !== "Local title") return { streams: [], embeds: [] };
+    return {
+      streams: [],
+      embeds: ["https://example.com/embed/1"],
+      embedResolvers: ["app.marquee.pstream-embed-target"]
+    };
+  }
+};
+"#;
+        let target_code = r#"
+globalThis.marquee = {
+  "pstream.resolve"() { return { streams: [], embeds: [] }; },
+  "pstream.embed"(args) {
+    if (!args || args.url !== "https://example.com/embed/1" || args.title !== "Local title") {
+      return { streams: [], embeds: [] };
+    }
+    return { streams: [{ url: "https://example.com/target.mp4", kind: "mp4" }], embeds: [] };
+  }
+};
+"#;
+        let source_manifest = pstream_manifest();
+        let mut target_manifest = pstream_manifest();
+        target_manifest.id = "app.marquee.pstream-embed-target".to_string();
+        target_manifest.name = "Pstream Embed Target".to_string();
+        let source = TempPackage::new(&package_zip(&source_manifest, source_code, &[]));
+        let target = TempPackage::new(&package_zip(&target_manifest, target_code, &[]));
+        let installed_source = install_current(&service, &source).await;
+        install_current(&service, &target).await;
+
+        let plan = service
+            .plan(
+                Arc::new(PstreamProxy::new()),
+                PstreamPlanInput {
+                    extension_id: installed_source.id,
+                    tmdb_id: 550,
+                    media_type: "movie".to_string(),
+                    season: None,
+                    episode: None,
+                    stream_index: Some(0),
+                    embed_index: Some(0),
+                    start_position_sec: None,
+                },
+            )
+            .await
+            .expect("two-package plan");
+        assert_eq!(plan.url, "https://example.com/target.mp4");
+        assert_eq!(plan.source_page, "https://example.com/embed/1");
+    }
 
     #[tokio::test]
     async fn pstream_args_are_validated_without_running_code() {
