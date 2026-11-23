@@ -3,12 +3,139 @@
 All notable changes to Marquee. The private build uses
 `0.<commit-count>.0`, where the release commit is included in the count.
 
-`0.91.0` is the 91st commit. It contains the Plex image subtitle burn-in commit
-below plus this release commit. The 0.89.0 section records Plex sign-in and the
-transcode fallback, 0.86.0 Plex text subtitles and search, 0.83.0 the Plex JSON
-metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback, 0.72.0
-the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0 the
-sideload flow, and 0.55.0 the 54 commits before the first release.
+`0.106.0` is the 106th commit. It contains the Stremio, P-Stream and Aether
+source work below, the `pstream.embed` stage and this release commit. The
+0.91.0 section records the Plex image subtitle burn-in, 0.89.0 Plex sign-in and
+the transcode fallback, 0.86.0 Plex text subtitles and search, 0.83.0 the Plex
+JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
+0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
+the sideload flow, and 0.55.0 the 54 commits before the first release.
+
+## 0.106.0 - 2026-11-23
+
+### Added
+
+- Stremio addon adapter, UI slice and playback through Rust with an opener
+  handoff. Catalogue-only addons work with a meta fallback.
+- P-Stream style runner: `pstream.resolve` on `apiVersion 1.1`, Rust row
+  validation, `extension_plan` and `extension_progress`, and a loopback proxy
+  that carries stream headers and turns captions into WebVTT.
+- P-Stream playback UI: a source block on the title detail with per-stream
+  Play, quality and proxy tags, and the player branch that resolves a pending
+  selection.
+- Aether pack import: a pasted public HTTPS pack URL or a pack `.json` file,
+  mapped one entry per disabled community `pstream` package with the entry
+  hosts as `mediaOrigins`.
+- Fork registry import from a `providers` `all.ts` or an npm `providers`
+  bundle, generating installable bridge code from `makeSourcerer` and
+  `makeEmbed` blocks when hosts exist, and a needs-review note when they do not.
+- CloudStream `plugins.json` import mapping through the same path.
+
+### Added in this change
+
+- `pstream.embed`, the optional second stage that turns an embed link from
+  `pstream.resolve` into playable streams. A source that only finds an embed
+  page could not play in Marquee before this; it could only hand off to the
+  browser.
+- `extension_plan` takes `embedIndex`. The page sends an index and Rust reads
+  the link from its own resolve output, so no URL crosses from the WebView.
+  `extension_run` refuses `pstream.embed`.
+- `extension_list` reports `embedResolver` per package, so the source picker
+  can say whether a link will play before you press Play.
+- Source rows for a link-only package now offer Play alongside Open link when
+  the package defines `pstream.embed`.
+- `docs/EXTENSION-API.md` section 10.2, the source contract: every field a pack
+  entry needs, the code it must define, the two paths that play, and what is
+  dropped by design.
+- Committed `extensions/embed-aether-pack.json`, a working example of the
+  link-then-stream path with public-domain hosts only.
+
+### Fixed
+
+- `docs/DECISIONS.md` D-11 and the non-negotiable boundaries said Stremio,
+  P-Stream and Aether compatibility was rejected, while the build shipped it.
+  The decision now records the supported shape: user-installed packs, no
+  bundled list, no hardcoded host, no torrent, no DRM, no paid-service host.
+- `ARCHITECTURE.md` listed scrapers and arbitrary stream resolvers as
+  unsupported and did not name the new `ext` modules. Both corrected.
+
+### Verified
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test` (347 passed, 1 ignored live TMDB smoke test), `pnpm check`
+  (0 errors, 0 warnings) and `pnpm build`.
+- New tests cover the `pstream.embed` operation and its capability, the resolve
+  deadline, a full two-stage resolve then embed run, the public HTTPS rule on
+  an embed link, `embedResolver` reporting, the bounded `embedIndex` input, and
+  both committed packs parsing and mapping to a valid manifest.
+- Browser preview at 1440 by 900: Home, the Extensions page with its pack
+  import, and a title detail with the P-Stream and Aether block render with 0
+  console errors. The Extensions page also renders at 1100 by 720 with no
+  horizontal overflow. Captures under `C:\Users\bbush\AppData\Local\Temp\opencode\`:
+  `src-home-1440x900.png`, `src-extensions-1440x900.png`,
+  `src-detail-1440x900.png`, `src-extensions-1100x720.png`.
+- The P-Stream block is desktop only, so the preview shows its desktop-only
+  note. The Play path through `pstream.embed` runs in the desktop app and is
+  covered by the Rust tests, not by the preview.
+
+### Verified in the desktop app
+
+`pnpm tauri dev` built and launched against live data (`demo_mode=false`,
+schema 7, TMDB key present). The WebView was driven over CDP so the real UI and
+the real Rust commands were exercised, not a mock:
+
+- `aether_pack_import` on `extensions/embed-aether-pack.json` returned
+  `installed: ["app.marquee.aether-embed-sample"]`, `dropped: 0`, no warnings.
+- `extension_list` reported the row as `trust: community`,
+  `apiVersion: 1.1`, `capabilities: ["pstream"]`,
+  **`embedResolver: true`** and `legalKind: third-party-explicit`.
+- The Extensions page showed the row and no console errors.
+- On `#/detail/tmdb:movie:1726` the source block read
+  `0 streams · 0 via proxy · 0 with subtitles · 1 source link`, then
+  **`1 of 1 source link plays in Marquee`**, with a Play button labelled
+  `Two-stage embed sample · Aether` and `Plays in Marquee`.
+- Pressing Play routed to `#/watch/tmdb%3Amovie%3A1726`. The video reached
+  `readyState 4`, `paused: false`, `error: null`, `currentTime` advanced from
+  0.55 s to 5.57 s across five seconds, `duration` 5717 s, and `currentSrc`
+  was the archive.org Night of the Living Dead MP4 returned by `pstream.embed`.
+- The player header read `app.marquee.aether-embed-sample · 2008 · MP4`.
+- 0 console errors across the whole run.
+
+That is the complete chain: pack import, `embedResolver` reporting, the new
+Play action, `extension_plan` with `embedIndex`, Rust reading the link from its
+own resolve output, `pstream.embed` returning the file, and playback advancing
+in the Ember player.
+
+### Not done
+
+- The `needsProxy` flag only reflects stream headers today. Upstream also
+  proxies a stream that lacks `cors-allowed`. Until that widens, a source whose
+  streams carry no CORS flag should set a harmless header so the row routes
+  through the loopback proxy. Recorded in `docs/EXTENSION-API.md` 10.3.
+- The fork importer reads `makeSourcerer` and `makeEmbed` blocks as text and
+  writes generic bridge code. It does not translate `playlist`, `qualities` or
+  `flags`. Such a row is marked `Generated bridge code. Review hosts before
+  enabling.` and is a starting point, not a working port.
+
+### Commit trail
+
+The 14 commits from the 0.91.0 release to this release, oldest first. The
+release commit adds this section and the version and README changes.
+
+- `a8452f0` Add Stremio addon adapter backend slice
+- `fe5bcea` Add Stremio addon UI slice
+- `e6437db` Wire Stremio playback through Rust with opener handoff
+- `deca96b` Add P-Stream style runner backend slice 1
+- `d6a7581` Add P-Stream playback UI and proxy plan
+- `2f49cbe` Add Aether pack import with pstream runner reuse
+- `2a045f6` Allow catalog only Stremio addons with meta fallback
+- `6a768d8` feat: add fork registry import from providers all.ts
+- `577de7a` feat: handle providers-api fallback in fork importer
+- `99734fc` fix: handle npm pinned fallback and bundled maker parsing in fork importer
+- `9d35433` Generate installable bridge code from npm maker blocks in fork importer
+- `ecf0481` Add CloudStream plugins.json import mapping
+- `79eb9bf` feat: resolve pstream embed links in Marquee
+- `bf1d55b` docs: record the source contract and correct the Aether decisions
 
 ## 0.91.0 - 2026-11-21
 

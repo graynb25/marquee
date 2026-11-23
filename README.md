@@ -45,7 +45,7 @@ Current build: **0.91.0**. See [VERSION](VERSION) and [CHANGELOG.md](CHANGELOG.m
 - **Watch legal public-domain film.** Night of the Living Dead (1968) streams from the Internet Archive in the same player.
 - **Choose the quality.** Default quality in Settings and a player menu with position-preserving switches.
 - **Read the room.** Color-coded star ratings: green 8.0+, yellow 7.0+, orange 6.0+, red below 6.0.
-- **Extend.** A built-in Public Domain provider and unsigned `.mqx` sideloading. Every package runs in the QuickJS sandbox and goes through an inspect step and an explicit permission sheet.
+- **Extend.** A built-in Public Domain provider and unsigned `.mqx` sideloading. Every package runs in the QuickJS sandbox and goes through an inspect step and an explicit permission sheet. Stremio addon, P-Stream and Aether sources arrive as a pasted pack or a registry import, install disabled, and show their hosts before you consent.
 - **Keep artwork close.** TMDB posters, backdrops, stills and provider marks are cached on disk as WebP, served through a scoped asset protocol and pruned at 512 MB or after 30 days unused.
 - **Stay local.** SQLite is the source of truth. TMDB and Jellyfin tokens live in Windows Credential Manager. No telemetry.
 
@@ -59,6 +59,7 @@ Playable in Marquee:
 - Plex direct streams in the same containers, or a Plex HLS transcode when the file falls outside that matrix. Plex text subtitle tracks work on both paths.
 - Public-domain films from the Internet Archive.
 - The built-in browser samples used for player checks.
+- Streams from a `pstream` package you installed yourself: a Stremio addon, or a P-Stream or Aether style source. Marquee bundles no source list and hardcodes no source host. A source returns a file directly, or returns an embed link and also defines `pstream.embed` to turn it into one. Torrents, magnets, DRM and paid-service hosts are dropped.
 
 A Jellyfin file that needs transcoding shows a clear "This file needs transcoding" panel with an **Open in Jellyfin** action. There is no fake Play button. If Plex cannot start a transcode or return a playable playlist, the player shows the same honest handoff with **Open in Plex**. hls.js loads only when a Plex transcode plays, so it does not weigh on startup.
 
@@ -70,7 +71,7 @@ A Jellyfin file that needs transcoding shows a clear "This file needs transcodin
 - Bundled Fraunces and Inter. No runtime font fetch.
 - QuickJS through rquickjs with a frozen bridge, host allowlist, deadlines, memory cap and DPAPI storage.
 - Sideloaded `.mqx` packages with a native picker, in-memory inspection, a one-time pending token, a permission sheet and community trust.
-- Planned: Plex PIN/JWT sign-in and search, Jellyfin transcoding, libmpv, AniList and Trakt sync and a signed registry.
+- Planned: Jellyfin transcoding, libmpv, AniList and Trakt sync and a signed registry.
 
 ## Run
 
@@ -105,9 +106,9 @@ The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo cata
 
 ## Status
 
-Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, and unsigned `.mqx` sideloading with a permission sheet.
+Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, unsigned `.mqx` sideloading with a permission sheet, and Stremio, P-Stream and Aether sources through user-installed packs.
 
-Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, image subtitle burn-in, search, resume, timeline, scrobble and stop. Plex sign-in with a short code is implemented. Still open: live Jellyfin verification, Plex next-up, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
+Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, image subtitle burn-in, search, resume, timeline, scrobble and stop. Plex sign-in with a short code is implemented. The source contract for a Stremio, P-Stream or Aether pack is in [Extension API](docs/EXTENSION-API.md). Still open: live Jellyfin verification, Plex next-up, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
 
 ## Docs
 
