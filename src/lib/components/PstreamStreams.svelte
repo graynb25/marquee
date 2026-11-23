@@ -44,7 +44,18 @@
 
   const desktop = $derived(isTauri());
   const streams = $derived(groups.flatMap((group) => group.streams));
-  const embeds = $derived(groups.flatMap((group) => group.embeds.map((url) => ({ url, extensionId: group.extensionId, extensionName: group.extensionName }))));
+  const embeds = $derived(
+    groups.flatMap((group) =>
+      group.embeds.map((url, embedIndex) => ({
+        url,
+        embedIndex,
+        extensionId: group.extensionId,
+        extensionName: group.extensionName,
+        canPlay: extensionMeta[group.extensionId]?.embedResolver ?? false,
+      })),
+    ),
+  );
+  const playableEmbeds = $derived(embeds.filter((item) => item.canPlay).length);
   const proxyCount = $derived(streams.filter((item) => item.needsProxy).length);
   const subtitleCount = $derived(streams.filter((item) => item.hasCaptions).length);
 
@@ -166,6 +177,31 @@
       season: mediaType === "series" ? (season ?? 0) : null,
       episode: mediaType === "series" ? (episode ?? 1) : null,
       streamIndex: item.streamIndex,
+      embedIndex: null,
+      titleId,
+    });
+    router.navigate(watchPath(titleId));
+  }
+
+  /**
+   * A source that only finds an embed link plays it in Marquee when the
+   * package also defines `pstream.embed`. The page sends the index of the link;
+   * Rust reloads the resolve result and reads the URL itself.
+   */
+  function playEmbed(item: {
+    extensionId: string;
+    embedIndex: number;
+    canPlay: boolean;
+  }): void {
+    if (!tmdbId || !item.canPlay) return;
+    setPendingPstreamSelection({
+      extensionId: item.extensionId,
+      tmdbId,
+      type: mediaType,
+      season: mediaType === "series" ? (season ?? 0) : null,
+      episode: mediaType === "series" ? (episode ?? 1) : null,
+      streamIndex: 0,
+      embedIndex: item.embedIndex,
       titleId,
     });
     router.navigate(watchPath(titleId));
@@ -220,7 +256,7 @@
       <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
       <div>
         <h4>No P-Stream results for this title</h4>
-        <p>Enabled API 1.1 pstream packages returned no playable file or source link. Add a P-Stream extension or an Aether pack in Sources, or use an official handoff below.</p>
+        <p>Enabled API 1.1 pstream packages returned no playable file and no source link. A package plays in Marquee when <code>pstream.resolve</code> returns a file, or returns a link and also defines <code>pstream.embed</code>. Add a package in Sources, or use an official handoff below.</p>
       </div>
     </div>
   {:else}
@@ -266,7 +302,13 @@
       </ul>
     {/if}
     {#if embeds.length > 0}
-      <p class="pstream-sub">Source links open in your browser.</p>
+      <p class="pstream-sub">
+        {#if playableEmbeds > 0}
+          {playableEmbeds} of {embeds.length} source {embeds.length === 1 ? "link plays" : "links play"} in Marquee. The rest open in your browser.
+        {:else}
+          Source links open in your browser. These packages find a link but do not define <code>pstream.embed</code>, so Marquee cannot turn one into a file.
+        {/if}
+      </p>
       <ul class="pstream-list">
         {#each embeds as embed (embed.extensionId + embed.url)}
           <li class="pstream-row">
@@ -275,20 +317,39 @@
               <span class="pstream-addon">{embed.extensionName} · {groupSourceLabel(embed.extensionId)}</span>
               <span class="pstream-tags">
                 <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
-                <span class="tag handoff-note">Opens in browser</span>
+                {#if embed.canPlay}
+                  <span class="tag handoff-note">Plays in Marquee</span>
+                {:else}
+                  <span class="tag handoff-note">Opens in browser</span>
+                {/if}
               </span>
             </div>
-            <button
-              class="button-line pstream-open"
-              type="button"
-              onclick={() => void openEmbed(embed.extensionId, embed.url)}
-              disabled={openingId !== null}
-              aria-label={`Open source link from ${embed.extensionName} in your browser`}
-              title="Open the source link in your browser. It never plays inside Marquee."
-            >
-              <Icon name="external" size={14} />
-              <span>Open link</span>
-            </button>
+            <div class="pstream-actions">
+              {#if embed.canPlay}
+                <button
+                  class="button-line pstream-open"
+                  type="button"
+                  onclick={() => playEmbed(embed)}
+                  disabled={openingId !== null}
+                  aria-label={`Play the source link from ${embed.extensionName} in Marquee`}
+                  title="Resolve this source link and play it in Marquee. The page sends the index, never the URL."
+                >
+                  <Icon name="play" size={14} />
+                  <span>Play</span>
+                </button>
+              {/if}
+              <button
+                class="button-line pstream-open"
+                type="button"
+                onclick={() => void openEmbed(embed.extensionId, embed.url)}
+                disabled={openingId !== null}
+                aria-label={`Open source link from ${embed.extensionName} in your browser`}
+                title="Open the source link in your browser. It never plays inside Marquee."
+              >
+                <Icon name="external" size={14} />
+                <span>Open link</span>
+              </button>
+            </div>
           </li>
         {/each}
       </ul>
@@ -425,6 +486,13 @@
   .pstream-open {
     flex: none;
     min-height: 36px;
+  }
+
+  .pstream-actions {
+    display: flex;
+    flex: none;
+    gap: 8px;
+    align-items: center;
   }
 
   .pstream-open:disabled {

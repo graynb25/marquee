@@ -16,7 +16,7 @@ use crate::ext::install::{self, ExtensionInspect, PendingStore};
 use crate::ext::manifest::{ExtensionOp, Manifest};
 use crate::ext::package::{parse_package, ExtPackage};
 use crate::ext::pstream::{tmdb_kind_for, validate_plan_input, validate_progress_input};
-use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
+use crate::ext::pstream::{PlanKeys, PstreamPlanInput, PstreamProgressInput};
 use crate::ext::pstream_proxy::PstreamProxy;
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
 use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant};
@@ -45,6 +45,9 @@ pub struct ExtensionInfo {
     pub code_sha256: String,
     pub last_error: Option<String>,
     pub last_health: Option<ExtensionHealth>,
+    /// Whether the stored code defines `pstream.embed`. False means the package
+    /// can only hand a source link to the browser, never play it here.
+    pub embed_resolver: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aether: Option<crate::ext::manifest::AetherMeta>,
 }
@@ -520,8 +523,15 @@ impl ExtensionService {
         proxy: Arc<PstreamProxy>,
         input: PstreamPlanInput,
     ) -> AppResult<PlaybackPlan> {
-        let (extension_id, media_type, season, episode, index, start) =
-            validate_plan_input(&input)?;
+        let PlanKeys {
+            extension_id,
+            media_type,
+            season,
+            episode,
+            stream_index: index,
+            embed_index: embed,
+            start_position_sec: start,
+        } = validate_plan_input(&input)?;
         let tmdb_id = input.tmdb_id;
         let package = self
             .db
@@ -602,11 +612,37 @@ impl ExtensionService {
             .run(
                 extension_id.clone(),
                 "pstream.resolve".to_string(),
-                Some(args),
+                Some(args.clone()),
             )
             .await?;
-        let picked = run
-            .pstreams
+        // Second stage. A P-Stream family source usually returns embed links
+        // rather than a file, so an embed index resolves that link through the
+        // package's optional `pstream.embed`. The WebView sends an index; the
+        // URL comes from the resolve result Rust just read.
+        let embedded = match embed {
+            Some(embed_index) => {
+                let url = run
+                    .embeds
+                    .get(embed_index)
+                    .ok_or_else(|| AppError::validation("That source link index is not valid."))?;
+                let mut embed_args = args.clone();
+                embed_args["url"] = serde_json::json!(url);
+                Some(
+                    self.run(
+                        extension_id.clone(),
+                        "pstream.embed".to_string(),
+                        Some(embed_args),
+                    )
+                    .await?,
+                )
+            }
+            None => None,
+        };
+        let resolved: &[PstreamStream] = match &embedded {
+            Some(result) => &result.pstreams,
+            None => &run.pstreams,
+        };
+        let picked = resolved
             .get(index)
             .ok_or_else(|| AppError::validation("That stream index is not valid."))?;
         let parsed = reqwest::Url::parse(&picked.url)
@@ -725,7 +761,10 @@ impl ExtensionService {
             height: None,
             bitrate: None,
         };
-        let source_page = run.embeds.first().cloned().unwrap_or_default();
+        let source_page = match embed {
+            Some(embed_index) => run.embeds.get(embed_index).cloned().unwrap_or_default(),
+            None => run.embeds.first().cloned().unwrap_or_default(),
+        };
         let item_id = format!("pstream:{tmdb_id}:{media_type}:{season}:{episode}:{index}");
         Ok(PlaybackPlan {
             title_id: boundary,
@@ -841,6 +880,26 @@ fn normalize_args(op: ExtensionOp, args: Option<Value>) -> AppResult<Value> {
         ExtensionOp::PstreamResolve => {
             normalize_pstream_args(&args)?;
         }
+        ExtensionOp::PstreamEmbed => {
+            // `extension_plan` builds this from the package's own resolve
+            // output. The page cannot reach this op, but the URL is still
+            // checked here so a bug upstream cannot pass an arbitrary target
+            // to the scraper.
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if url.is_empty()
+                || url.len() > 2048
+                || crate::ext::net::public_https_url(url).is_none()
+            {
+                return Err(AppError::validation(
+                    "A source link must be a public https URL.",
+                ));
+            }
+            normalize_pstream_args(&args)?;
+        }
         _ => {}
     }
     Ok(args)
@@ -945,6 +1004,7 @@ fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
         updated_at: row.updated_at,
         code_sha256: row.code_sha256.clone(),
         last_error: row.last_error.clone(),
+        embed_resolver: defines_embed_resolver(&row.code),
         last_health: row.last_health_at.map(|checked_at| ExtensionHealth {
             extension_id: row.id.clone(),
             ok: row.last_health_ok.unwrap_or(false),
@@ -959,6 +1019,15 @@ fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
             .as_ref()
             .and_then(|manifest| manifest.aether.clone()),
     }
+}
+
+/// Whether stored package code defines the optional second stage. The host
+/// dispatches by name, so a literal key in `globalThis.marquee` is the only
+/// signal that exists before a call runs.
+fn defines_embed_resolver(code: &[u8]) -> bool {
+    std::str::from_utf8(code)
+        .map(|text| text.contains("pstream.embed"))
+        .unwrap_or(false)
 }
 
 fn log_from_row(row: ExtensionLogRow) -> ExtensionLogEntry {
@@ -1113,6 +1182,15 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
             let validated = result::validate_pstream(&package, &output.value)?;
             run.pstreams = validated.value.streams;
             run.embeds = validated.value.embeds;
+            run.dropped = validated.dropped as u32;
+            log_warnings(&logger, &validated.warnings);
+        }
+        ExtensionOp::PstreamEmbed => {
+            // The second stage returns playable files for one embed link. The
+            // same row validation applies: public https, inside the declared
+            // media origins, mp4 or hls.
+            let validated = result::validate_pstream(&package, &output.value)?;
+            run.pstreams = validated.value.streams;
             run.dropped = validated.dropped as u32;
             log_warnings(&logger, &validated.warnings);
         }
@@ -1849,6 +1927,101 @@ globalThis.marquee = {
         assert!(logs
             .iter()
             .any(|entry| entry.message.contains("dropped pstream")));
+    }
+
+    const PSTREAM_EMBED_CODE: &str = r#"
+globalThis.marquee = {
+  "pstream.resolve"(args) {
+    return {
+      streams: [{ url: "https://example.com/direct.mp4", kind: "mp4" }],
+      embeds: ["https://example.com/embed/1", "http://bad.example/"]
+    };
+  },
+  "pstream.embed"(args) {
+    if (!args || typeof args.url !== "string") return { streams: [], embeds: [] };
+    return {
+      streams: [
+        { url: "https://example.com/embedded.mp4", kind: "mp4" },
+        { url: "http://192.168.1.20/leak.mp4", kind: "mp4" }
+      ],
+      embeds: []
+    };
+  }
+};
+"#;
+
+    #[tokio::test]
+    async fn pstream_embed_resolves_a_link_into_playable_streams() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_EMBED_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        assert!(
+            installed.embed_resolver,
+            "the stored code defines pstream.embed"
+        );
+
+        let run = service
+            .run(
+                installed.id.clone(),
+                "pstream.embed".to_string(),
+                Some(serde_json::json!({
+                    "url": "https://example.com/embed/1",
+                    "tmdbId": 550,
+                    "type": "movie"
+                })),
+            )
+            .await
+            .expect("embed run");
+
+        assert_eq!(run.pstreams.len(), 1, "the private row must be dropped");
+        assert_eq!(run.pstreams[0].url, "https://example.com/embedded.mp4");
+        assert_eq!(run.pstreams[0].kind, crate::ext::manifest::StreamKind::Mp4);
+    }
+
+    #[tokio::test]
+    async fn pstream_embed_refuses_a_link_that_is_not_public_https() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_EMBED_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        for url in [
+            "",
+            "http://example.com/embed/1",
+            "https://192.168.1.20/embed/1",
+            "https://user:secret@example.com/embed/1",
+        ] {
+            let error = service
+                .run(
+                    installed.id.clone(),
+                    "pstream.embed".to_string(),
+                    Some(serde_json::json!({
+                        "url": url,
+                        "tmdbId": 550,
+                        "type": "movie"
+                    })),
+                )
+                .await
+                .expect_err("bad link");
+            assert_eq!(error.code.as_str(), "VALIDATION", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_without_an_embed_resolver_is_reported_honestly() {
+        let service = service();
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        assert!(
+            !installed.embed_resolver,
+            "resolve only is not an embed resolver"
+        );
+        assert!(
+            defines_embed_resolver(b"globalThis.marquee = { \"pstream.embed\"() {} };"),
+            "a literal pstream.embed key counts as a resolver"
+        );
+        assert!(
+            !defines_embed_resolver(b"globalThis.marquee = {};"),
+            "code without the key is not a resolver"
+        );
     }
 
     #[tokio::test]

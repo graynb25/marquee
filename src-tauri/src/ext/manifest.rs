@@ -85,6 +85,7 @@ pub enum ExtensionOp {
     AvailabilityList,
     StreamResolve,
     PstreamResolve,
+    PstreamEmbed,
 }
 
 impl ExtensionOp {
@@ -97,6 +98,7 @@ impl ExtensionOp {
             "availability.list" => Some(Self::AvailabilityList),
             "stream.resolve" => Some(Self::StreamResolve),
             "pstream.resolve" => Some(Self::PstreamResolve),
+            "pstream.embed" => Some(Self::PstreamEmbed),
             _ => None,
         }
     }
@@ -110,6 +112,7 @@ impl ExtensionOp {
             Self::AvailabilityList => "availability.list",
             Self::StreamResolve => "stream.resolve",
             Self::PstreamResolve => "pstream.resolve",
+            Self::PstreamEmbed => "pstream.embed",
         }
     }
 
@@ -120,15 +123,22 @@ impl ExtensionOp {
             Self::MetadataGet => Some(Capability::Metadata),
             Self::AvailabilityList => Some(Capability::Availability),
             Self::StreamResolve => Some(Capability::Stream),
-            Self::PstreamResolve => Some(Capability::Pstream),
+            Self::PstreamResolve | Self::PstreamEmbed => Some(Capability::Pstream),
         }
     }
 
     pub fn is_resolve(self) -> bool {
-        matches!(self, Self::StreamResolve | Self::PstreamResolve)
+        matches!(
+            self,
+            Self::StreamResolve | Self::PstreamResolve | Self::PstreamEmbed
+        )
     }
 }
 
+/// The operations a package must define for its declared capabilities to count
+/// as healthy. `pstream.embed` is deliberately absent: it is an optional second
+/// stage, so a package that only finds embeds still passes health and stays
+/// usable through the browser handoff.
 pub fn ops_for_capability(capability: Capability) -> &'static [&'static str] {
     match capability {
         Capability::Catalog => &["catalog.list", "catalog.search"],
@@ -612,6 +622,21 @@ mod tests {
         assert!(ExtensionOp::parse("catalog.list").is_some());
         assert!(ExtensionOp::parse("pstream.resolve").is_some());
         assert!(ExtensionOp::parse("shell.exec").is_none());
+    }
+
+    #[test]
+    fn pstream_embed_is_an_optional_pstream_operation() {
+        let op = ExtensionOp::parse("pstream.embed").expect("pstream.embed");
+        assert_eq!(op.as_str(), "pstream.embed");
+        assert_eq!(op.required_capability(), Some(Capability::Pstream));
+        assert!(
+            op.is_resolve(),
+            "an embed resolve gets the resolve deadline"
+        );
+        assert!(
+            !ops_for_capability(Capability::Pstream).contains(&"pstream.embed"),
+            "health must not demand an optional embed resolver"
+        );
     }
 
     #[test]

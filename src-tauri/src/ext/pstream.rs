@@ -15,6 +15,11 @@ pub struct PstreamPlanInput {
     pub episode: Option<i64>,
     #[serde(default)]
     pub stream_index: Option<i64>,
+    /// Which `embeds` row from `pstream.resolve` to resolve through
+    /// `pstream.embed`. The WebView sends an index, never a URL: Rust reloads
+    /// the resolve result and picks the URL itself.
+    #[serde(default)]
+    pub embed_index: Option<i64>,
     #[serde(default)]
     pub start_position_sec: Option<i64>,
 }
@@ -37,9 +42,19 @@ pub struct PstreamProgressInput {
     pub paused: bool,
 }
 
-pub fn validate_plan_input(
-    input: &PstreamPlanInput,
-) -> AppResult<(String, String, i64, i64, usize, Option<i64>)> {
+/// What one `extension_plan` call resolved to, before any package runs.
+#[derive(Debug)]
+pub struct PlanKeys {
+    pub extension_id: String,
+    pub media_type: String,
+    pub season: i64,
+    pub episode: i64,
+    pub stream_index: usize,
+    pub embed_index: Option<usize>,
+    pub start_position_sec: Option<i64>,
+}
+
+pub fn validate_plan_input(input: &PstreamPlanInput) -> AppResult<PlanKeys> {
     let extension_id = input.extension_id.trim().to_string();
     if extension_id.is_empty() || extension_id.len() > 128 {
         return Err(AppError::validation("That extension id is not valid."));
@@ -50,21 +65,31 @@ pub fn validate_plan_input(
         input.season,
         input.episode,
     )?;
-    let index = input.stream_index.unwrap_or(0);
-    if !(0..=200).contains(&index) {
+    let stream_index = input.stream_index.unwrap_or(0);
+    if !(0..=200).contains(&stream_index) {
         return Err(AppError::validation("That stream index is not valid."));
     }
-    let start = input
+    let embed_index = match input.embed_index {
+        None => None,
+        Some(value) => {
+            if !(0..=64).contains(&value) {
+                return Err(AppError::validation("That source link index is not valid."));
+            }
+            Some(value as usize)
+        }
+    };
+    let start_position_sec = input
         .start_position_sec
         .map(|value| value.clamp(0, 100 * 60 * 60));
-    Ok((
+    Ok(PlanKeys {
         extension_id,
         media_type,
         season,
         episode,
-        index as usize,
-        start,
-    ))
+        stream_index: stream_index as usize,
+        embed_index,
+        start_position_sec,
+    })
 }
 
 pub fn validate_progress_input(
@@ -160,6 +185,7 @@ mod tests {
             season: None,
             episode: None,
             stream_index: None,
+            embed_index: None,
             start_position_sec: None,
         };
         assert!(validate_plan_input(&bad).is_err());
@@ -174,14 +200,24 @@ mod tests {
             season: None,
             episode: None,
             stream_index: Some(0),
+            embed_index: None,
             start_position_sec: None,
         };
-        let (id, kind, season, episode, index, _) = validate_plan_input(&film).expect("film");
+        let PlanKeys {
+            extension_id: id,
+            media_type: kind,
+            season,
+            episode,
+            stream_index: index,
+            embed_index: embed,
+            ..
+        } = validate_plan_input(&film).expect("film");
         assert_eq!(id, "app.marquee.test");
         assert_eq!(kind, "movie");
         assert_eq!(season, 0);
         assert_eq!(episode, 0);
         assert_eq!(index, 0);
+        assert_eq!(embed, None);
 
         let series = PstreamPlanInput {
             extension_id: "app.marquee.test".to_string(),
@@ -190,15 +226,44 @@ mod tests {
             season: Some(1),
             episode: Some(2),
             stream_index: Some(1),
+            embed_index: Some(2),
             start_position_sec: Some(10),
         };
-        let (_, kind, season, episode, index, start) =
-            validate_plan_input(&series).expect("series");
+        let PlanKeys {
+            media_type: kind,
+            season,
+            episode,
+            stream_index: index,
+            embed_index: embed,
+            start_position_sec: start,
+            ..
+        } = validate_plan_input(&series).expect("series");
         assert_eq!(kind, "series");
         assert_eq!(season, 1);
         assert_eq!(episode, 2);
         assert_eq!(index, 1);
+        assert_eq!(embed, Some(2));
         assert_eq!(start, Some(10));
+    }
+
+    #[test]
+    fn embed_index_must_be_a_bounded_index() {
+        let mut input = PstreamPlanInput {
+            extension_id: "app.marquee.test".to_string(),
+            tmdb_id: 550,
+            media_type: "movie".to_string(),
+            season: None,
+            episode: None,
+            stream_index: Some(0),
+            embed_index: Some(65),
+            start_position_sec: None,
+        };
+        let error = validate_plan_input(&input).expect_err("65 embeds");
+        assert!(error.message.contains("source link index"), "{error:?}");
+        input.embed_index = Some(0);
+        assert!(validate_plan_input(&input).is_ok());
+        input.embed_index = Some(-1);
+        assert!(validate_plan_input(&input).is_err());
     }
 
     #[test]

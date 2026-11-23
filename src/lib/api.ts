@@ -686,7 +686,8 @@ export type ExtensionOp =
   | "metadata.get"
   | "availability.list"
   | "stream.resolve"
-  | "pstream.resolve";
+  | "pstream.resolve"
+  | "pstream.embed";
 export type ExtensionLegalKind =
   | "public-domain"
   | "creative-commons"
@@ -729,6 +730,11 @@ export interface ExtensionInfo {
   codeSha256: string;
   lastError: string | null;
   lastHealth: ExtensionHealth | null;
+  /**
+   * Whether the package defines `pstream.embed`. False means it can only hand
+   * a source link to the browser; Marquee cannot play that link itself.
+   */
+  embedResolver: boolean;
   aether?: AetherMeta | null;
 }
 
@@ -916,6 +922,12 @@ export interface ExtensionPlanInput {
   season?: number | null;
   episode?: number | null;
   streamIndex: number;
+  /**
+   * Which `embeds` row from `pstream.resolve` to resolve through the package's
+   * `pstream.embed`. The page sends an index, never a URL: Rust reloads the
+   * resolve result and picks the link itself.
+   */
+  embedIndex?: number | null;
   startPositionSec?: number | null;
 }
 
@@ -938,6 +950,7 @@ export interface PstreamPendingSelection {
   season: number | null;
   episode: number | null;
   streamIndex: number;
+  embedIndex: number | null;
   titleId: string;
 }
 
@@ -1259,6 +1272,7 @@ function previewExtensionInfo(extensionId: string): ExtensionInfo {
       codeSha256: "9f3c5ad1b7e24c0a8d6f1e3b5c7a9d2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c",
       lastError: null,
       lastHealth: previewExtensionHealth[PREVIEW_COMMUNITY_ID] ?? null,
+      embedResolver: false,
       aether: null,
     };
   }
@@ -1281,6 +1295,7 @@ function previewExtensionInfo(extensionId: string): ExtensionInfo {
     codeSha256: "preview-built-in",
     lastError: null,
     lastHealth: previewExtensionHealth[PREVIEW_EXTENSION_ID] ?? null,
+    embedResolver: false,
     aether: null,
   };
 }
@@ -2252,6 +2267,7 @@ export async function extensionPlan(input: ExtensionPlanInput): Promise<Playback
       season: input.season ?? null,
       episode: input.episode ?? null,
       streamIndex: input.streamIndex,
+      embedIndex: input.embedIndex ?? null,
       startPositionSec: input.startPositionSec ?? null,
     },
   });

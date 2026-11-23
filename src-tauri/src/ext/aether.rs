@@ -685,4 +685,74 @@ mod tests {
         assert!(next_redirect_url(&current, "https://192.168.1.20/other.json", 0).is_err());
         assert!(next_redirect_url(&current, "/other.json", 3).is_err());
     }
+
+    #[test]
+    fn the_legal_sample_pack_parses_and_maps_to_a_valid_manifest() {
+        let text = include_str!("../../../extensions/legal-aether-pack.json");
+        let (entries, dropped, warnings) = parse_pack(text).expect("legal sample pack");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(dropped, 0);
+        assert!(warnings.is_empty());
+
+        let (manifest, code) = entry_to_manifest(&entries[0]).expect("manifest");
+        assert_eq!(manifest.id, "app.marquee.aether-legal-sample");
+        assert_eq!(manifest.api_version, "1.1");
+        assert!(manifest.capabilities().contains(&"pstream"));
+        assert_eq!(
+            manifest.legal.kind,
+            crate::ext::manifest::LegalKind::ThirdPartyExplicit
+        );
+
+        let urls = [
+            "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
+            "https://media.w3.org/2010/05/sintel/trailer.mp4",
+            "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+        ];
+        for url in urls {
+            assert!(code.contains(url), "the resolver should return {url}");
+            assert!(
+                manifest.allows_media_url(url),
+                "the manifest should allow {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_embed_pack_declares_both_stages_a_link_source_needs() {
+        let text = include_str!("../../../extensions/embed-aether-pack.json");
+        let (entries, dropped, warnings) = parse_pack(text).expect("embed sample pack");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(dropped, 0);
+        assert!(warnings.is_empty());
+
+        let (manifest, code) = entry_to_manifest(&entries[0]).expect("manifest");
+        assert_eq!(manifest.id, "app.marquee.aether-embed-sample");
+        assert_eq!(manifest.api_version, "1.1");
+        assert!(manifest.capabilities().contains(&"pstream"));
+
+        // The contract a link-only source has to meet: a resolve stage that
+        // returns the link, and an embed stage that turns it into a file.
+        assert!(
+            code.contains("pstream.resolve"),
+            "a source must find a link"
+        );
+        assert!(
+            code.contains("pstream.embed"),
+            "a source that only finds a link must also resolve it"
+        );
+
+        let embed = "https://archive.org/details/night-of-the-living-dead-1968_202508";
+        assert!(code.contains(embed), "the resolver should return {embed}");
+
+        let stream =
+            "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4";
+        assert!(
+            code.contains(stream),
+            "the embed stage should return {stream}"
+        );
+        assert!(
+            manifest.allows_media_url(stream),
+            "the manifest should allow {stream}"
+        );
+    }
 }

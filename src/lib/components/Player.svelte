@@ -365,6 +365,7 @@
           season: pendingPstream.season,
           episode: pendingPstream.episode,
           streamIndex: pendingPstream.streamIndex,
+          embedIndex: pendingPstream.embedIndex,
           startPositionSec: options.startPositionSec ?? null,
         });
       } else {

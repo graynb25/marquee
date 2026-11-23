@@ -6,6 +6,7 @@ use crate::domain::ProgressSummary;
 use crate::error::{AppError, AppResult};
 use crate::ext::aether::AetherImportResult;
 use crate::ext::install::ExtensionInspect;
+use crate::ext::manifest::ExtensionOp;
 use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
 use crate::ext::service::{
     ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionOpenResult, ExtensionRunResult,
@@ -64,6 +65,14 @@ pub async fn extension_run(
     args: Option<Value>,
     state: State<'_, AppState>,
 ) -> AppResult<ExtensionRunResult> {
+    // An embed link is only ever a URL the package itself returned from
+    // `pstream.resolve`, which Rust reads. A page must not name one, so the
+    // second stage is reachable through `extension_plan` alone.
+    if ExtensionOp::parse(&op) == Some(ExtensionOp::PstreamEmbed) {
+        return Err(AppError::validation(
+            "Use extension_plan to resolve a source link. The page never names a URL.",
+        ));
+    }
     state.extensions.run(extension_id, op, args).await
 }
 
