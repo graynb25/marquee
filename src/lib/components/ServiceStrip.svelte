@@ -220,30 +220,32 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-art);
     background: var(--panel);
-    color: var(--muted);
+    /* One ink variable drives the label, the icon and the SUB badge, so a
+       hover that changes the tile changes every piece of text with it. */
+    --pill-ink: var(--muted);
+    --pill-muted: var(--muted);
+    --pill-hover-bg: #f7efe3;
+    --pill-hover-ink: #171209;
+    --pill-hover-muted: #5f5548;
+    --pill-hover-line: #ddd0bb;
+    color: var(--pill-ink);
     scroll-snap-align: start;
+    /* At rest every logo is inverted to white, which reads on the dark tile. */
     --provider-filter: brightness(0) invert(1);
     --provider-opacity: 0.82;
-    --provider-label: var(--muted);
+    --provider-label: var(--pill-ink);
     transition:
       border-color 150ms ease-out,
       background-color 150ms ease-out,
       color 150ms ease-out;
   }
 
-  .svc:hover,
-  .svc:focus-visible,
-  .svc[aria-pressed="true"] {
-    border-color: var(--line-strong);
-    background: var(--raised);
-    color: var(--ink);
-    --provider-filter: none;
-    --provider-opacity: 1;
-    --provider-label: var(--ink);
-  }
-
   .svc[aria-pressed="true"] {
     border-color: var(--ink-2);
+    background: var(--raised);
+    --pill-ink: var(--ink);
+    --pill-muted: var(--ink-2);
+    --provider-opacity: 1;
   }
 
   .svc.local {
@@ -257,32 +259,37 @@
     font-weight: 600;
   }
 
-  .svc.all[aria-pressed="true"] {
-    color: var(--ink);
-  }
-
   .svc.manage {
     min-width: 104px;
     gap: 6px;
     border-style: dashed;
-    color: var(--muted);
     font-size: 13px;
     font-weight: 600;
   }
 
-  .svc.manage:hover {
+  /* Hover lifts the pill onto a light tile. That is what makes a dark original
+     logo such as Apple TV+ readable: on the dark resting tile only the
+     inverted white version shows. Declared last so it also wins on a pill that
+     is already selected. */
+  .svc:hover,
+  .svc:focus-visible {
+    border-color: var(--pill-hover-line);
+    background: var(--pill-hover-bg);
+    --pill-ink: var(--pill-hover-ink);
+    --pill-muted: var(--pill-hover-muted);
+    --provider-filter: none;
+    --provider-opacity: 1;
+  }
+
+  .svc.manage:hover,
+  .svc.manage:focus-visible {
     border-style: solid;
-    color: var(--ink);
   }
 
   .st {
-    color: var(--muted);
+    color: var(--pill-muted);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
-  }
-
-  .svc[aria-pressed="true"] .st {
-    color: var(--ink-2);
   }
 </style>

@@ -1788,12 +1788,16 @@
       border-color 150ms ease-out;
   }
 
+  /* The same lift as the Home source strip: the resting tile inverts every
+     logo to white, and the hover tile goes light so the original colours of a
+     dark logo such as Apple TV+ are readable. */
   .source-row:hover .source-logo,
   .source-row:focus-within .source-logo {
-    border-color: var(--line-strong);
-    background: rgb(247 239 227 / 0.08);
+    border-color: #ddd0bb;
+    background: #f7efe3;
     --provider-filter: none;
     --provider-opacity: 1;
+    --provider-label: #171209;
   }
 
   .source-name {

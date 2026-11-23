@@ -15,6 +15,17 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Fixed
 
+- The Home source strip and the Settings source rows hid their own logos on
+  hover. The resting pill inverts every provider mark to white so it reads on
+  the dark tile, but hover swapped to the logo's original colours while the
+  tile only moved from `#171209` to `#1e1710`, so a dark original such as
+  Apple TV+ all but disappeared. Hover and keyboard focus now lift the pill
+  onto a light `#f7efe3` tile, which is what the original colours need.
+- One `--pill-ink` variable now drives the pill label, the icon and the SUB
+  badge, so the text follows the tile instead of staying cream on cream. The
+  selected pill keeps its dark raised tile and white mark, and goes light only
+  while it is hovered or focused. The Manage pill no longer forces cream text
+  on hover.
 - Fork registry import found no usable host for any entry in a real provider
   bundle, so every source came back `Needs review: missing hosts` and nothing
   from the registry was installable. Providers declare no `hosts` field; the
