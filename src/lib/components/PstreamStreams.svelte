@@ -34,9 +34,24 @@
     imdbId?: string | null;
   } = $props();
 
+  type PackFailure = {
+    extensionId: string;
+    extensionName: string;
+    message: string;
+  };
+
+  type PackSlot = {
+    extension: ExtensionInfo;
+    group: PstreamPickerGroup | null;
+    failure: PackFailure | null;
+    settled: boolean;
+  };
+
   let status = $state<"loading" | "ready" | "error">("loading");
   let groups = $state<PstreamPickerGroup[]>([]);
   let extensionMeta = $state<Record<string, ExtensionInfo>>({});
+  let packages = $state<string[]>([]);
+  let failures = $state<PackFailure[]>([]);
   let error = $state("");
   let offline = $state(false);
   let openingId = $state<string | null>(null);
@@ -61,6 +76,44 @@
   const playableEmbeds = $derived(embeds.filter((item) => item.canPlay).length);
   const proxyCount = $derived(streams.filter((item) => item.needsProxy).length);
   const subtitleCount = $derived(streams.filter((item) => item.hasCaptions).length);
+  // extension_list has no separate provider count field. A pack can state its
+  // internal count in its name (the Youplex pack does: "Youplex sources
+  // (5 providers)"), so the loading line names the pack and the detail line
+  // counts the enabled packages being asked.
+  const packageLabel = $derived(joinNames(packages));
+  const failureLabel = $derived(joinNames(failures.map((item) => item.extensionName)));
+  const firstFailure = $derived(failures[0] ?? null);
+  const errorTitle = $derived.by(() => {
+    if (offline) return "You are offline";
+    if (failures.length === 1) {
+      return `${firstFailure?.extensionName ?? "A package"} could not be checked`;
+    }
+    if (failures.length > 1) return "P-Stream packages could not be checked";
+    return "P-Stream sources could not load";
+  });
+  const errorBody = $derived.by(() => {
+    if (offline) {
+      return error.length > 0
+        ? error
+        : "The network is offline, so no package could be asked for this title.";
+    }
+    if (failures.length > 0) {
+      const reason =
+        error.length > 0 ? error : (firstFailure?.message ?? "The package did not answer.");
+      if (failures.length === 1) {
+        return `${reason} A source can be down while the rest of the app works. Try again in a moment.`;
+      }
+      return `${failureLabel} did not answer. ${reason} A source can be down while the rest of the app works. Try again in a moment.`;
+    }
+    return error;
+  });
+
+  function joinNames(names: string[]): string {
+    if (names.length === 0) return "";
+    if (names.length === 1) return names[0] ?? "";
+    if (names.length === 2) return `${names[0] ?? ""} and ${names[1] ?? ""}`;
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1] ?? ""}`;
+  }
 
   function groupSourceLabel(extensionId: string): string {
     const info = extensionMeta[extensionId];
@@ -90,6 +143,8 @@
     error = "";
     offline = false;
     groups = [];
+    packages = [];
+    failures = [];
     if (!desktop) {
       status = "ready";
       return;
@@ -110,58 +165,130 @@
       const meta: Record<string, ExtensionInfo> = {};
       for (const entry of installed) meta[entry.id] = entry;
       extensionMeta = meta;
+      packages = pstreamExtensions.map((entry) => entry.name);
       if (pstreamExtensions.length === 0) {
         if (current !== seq) return;
         groups = [];
         status = "ready";
         return;
       }
-      const collected: PstreamPickerGroup[] = [];
-      for (const extension of pstreamExtensions) {
-        try {
-          const result = await extensionRunPstream(extension.id, {
-            tmdbId: tmdb,
-            type,
-            season: type === "series" ? (seasonValue ?? 0) : null,
-            episode: type === "series" ? (episodeValue ?? 1) : null,
-            imdbId: imdb,
-          });
-          const mapped: PstreamPickerStream[] = result.pstreams.map((stream, index) => ({
-            url: stream.url,
-            kind: stream.kind,
-            needsProxy: stream.needsProxy,
-            hasCaptions: stream.captions.length > 0,
-            captions: stream.captions.map((caption) => ({
-              url: caption.url,
-              lang: caption.lang,
-              label: caption.label,
-            })),
-            sourceLabel: extension.name,
-            extensionId: extension.id,
-            extensionName: extension.name,
-            streamIndex: index,
-          }));
-          collected.push({
-            extensionId: extension.id,
-            extensionName: extension.name,
-            streams: mapped,
-            embeds: result.embeds ?? [],
-            embedResolvers: result.embedResolvers ?? [],
-          });
-        } catch (caught) {
-          if (isOfflineError(caught)) throw caught;
-          // One bad package never blocks the rest. The log keeps the reason.
-        }
+      const slots: PackSlot[] = pstreamExtensions.map((extension) => ({
+        extension,
+        group: null,
+        failure: null,
+        settled: false,
+      }));
+      // The host allows four concurrent calls and one call per extension id,
+      // so both packages are queried at once. Each slot fills as its package
+      // settles and the shared view is rebuilt from the slots.
+      for (const slot of slots) {
+        void runPackage(current, slot, tmdb, type, seasonValue, episodeValue, imdb, slots);
       }
-      if (current !== seq) return;
-      groups = collected;
-      status = "ready";
     } catch (caught) {
       if (current !== seq) return;
       error = describeApiError(caught);
       offline = isOfflineError(caught);
       status = "error";
     }
+  }
+
+  async function runPackage(
+    current: number,
+    slot: PackSlot,
+    tmdb: number,
+    type: "movie" | "series",
+    seasonValue: number | null,
+    episodeValue: number | null,
+    imdb: string | null,
+    slots: PackSlot[],
+  ): Promise<void> {
+    const extension = slot.extension;
+    try {
+      const result = await extensionRunPstream(extension.id, {
+        tmdbId: tmdb,
+        type,
+        season: type === "series" ? (seasonValue ?? 0) : null,
+        episode: type === "series" ? (episodeValue ?? 1) : null,
+        imdbId: imdb,
+      });
+      if (current !== seq) return;
+      const mapped: PstreamPickerStream[] = result.pstreams.map((stream, index) => ({
+        url: stream.url,
+        kind: stream.kind,
+        needsProxy: stream.needsProxy,
+        hasCaptions: stream.captions.length > 0,
+        captions: stream.captions.map((caption) => ({
+          url: caption.url,
+          lang: caption.lang,
+          label: caption.label,
+        })),
+        sourceLabel: extension.name,
+        extensionId: extension.id,
+        extensionName: extension.name,
+        streamIndex: index,
+      }));
+      slot.group = {
+        extensionId: extension.id,
+        extensionName: extension.name,
+        streams: mapped,
+        embeds: result.embeds ?? [],
+        embedResolvers: result.embedResolvers ?? [],
+      };
+    } catch (caught) {
+      if (current !== seq) return;
+      if (isOfflineError(caught)) {
+        // Offline is global, not one package's problem. Invalidate the other
+        // in-flight package so a late success cannot replace this state.
+        error = describeApiError(caught);
+        offline = true;
+        status = "error";
+        seq += 1;
+        return;
+      }
+      // One bad package never blocks the rest. Keep the reason so the group
+      // can say which package failed and why.
+      slot.failure = {
+        extensionId: extension.id,
+        extensionName: extension.name,
+        message: describeApiError(caught),
+      };
+    } finally {
+      if (current !== seq) return;
+      slot.settled = true;
+      applySlots(current, slots);
+    }
+  }
+
+  /**
+   * Rebuild the visible groups and failures from the package slots. Rows show
+   * as soon as one settled package has a file or a link, while the other slot
+   * is still pending. The empty and error states wait until every slot has
+   * settled, so a slow package never turns into a false empty answer.
+   */
+  function applySlots(current: number, slots: PackSlot[]): void {
+    if (current !== seq) return;
+    const nextGroups: PstreamPickerGroup[] = [];
+    const nextFailures: PackFailure[] = [];
+    for (const slot of slots) {
+      if (slot.group) nextGroups.push(slot.group);
+      if (slot.failure) nextFailures.push(slot.failure);
+    }
+    groups = nextGroups;
+    failures = nextFailures;
+    // streams, embeds, playableEmbeds, proxyCount and subtitleCount are
+    // derived from groups, so this assignment rebuilds all of them in the
+    // same reactive update.
+    const pending = slots.some((slot) => !slot.settled);
+    const hasRows = nextGroups.some(
+      (group) => group.streams.length > 0 || group.embeds.length > 0,
+    );
+    if (pending && !hasRows) return;
+    if (!pending && nextGroups.length === 0 && nextFailures.length > 0) {
+      error = nextFailures[0]?.message ?? "The package did not answer.";
+      status = "error";
+      return;
+    }
+    status = "ready";
   }
 
   function retry(): void {
@@ -236,14 +363,30 @@
   {#if !desktop}
     <p class="pstream-note">P-Stream and Aether run in the desktop app. This preview keeps a desktop only note.</p>
   {:else if status === "loading"}
-    <p class="pstream-note" role="status">Reading enabled P-Stream and Aether extensions.</p>
-    <div class="pstream-loading" aria-hidden="true">
-      <span></span><span></span>
+    <div class="pstream-state" role="status">
+      <span class="pstream-spinner" aria-hidden="true"></span>
+      <div class="pstream-state-copy">
+        <p class="pstream-state-title">
+          {#if packages.length > 0}
+            Checking {packageLabel}
+          {:else}
+            Checking P-Stream and Aether sources
+          {/if}
+        </p>
+        <p class="pstream-state-detail">
+          {#if packages.length > 0}
+            {packages.length} enabled {packages.length === 1 ? "package" : "packages"}. Each searches its own providers, so this can take a few seconds.
+          {:else}
+            Reading the enabled packages.
+          {/if}
+        </p>
+      </div>
     </div>
   {:else if status === "error"}
     <DataNotice
-      title={offline ? "You are offline" : "P-Stream results could not load"}
-      body={error}
+      title={errorTitle}
+      body={errorBody}
+      tone={offline ? "warning" : "error"}
       actionLabel="Try again"
       onAction={retry}
     />
@@ -251,22 +394,37 @@
     <div class="pstream-empty">
       <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
       <div>
-        <h4>No P-Stream match for this title</h4>
-        <p>This title has no TMDB id yet, so no P-Stream or Aether package can be queried.</p>
+        <h4>No TMDB id for this title</h4>
+        <p>P-Stream packages search by TMDB id. This title has none yet, so no package can be queried.</p>
       </div>
     </div>
   {:else if streams.length === 0 && embeds.length === 0}
     <div class="pstream-empty">
-      <span class="empty-icon" aria-hidden="true"><Icon name="info" size={18} /></span>
+      <span class="empty-icon" aria-hidden="true"><Icon name={packages.length === 0 ? "info" : "search"} size={18} /></span>
       <div>
-        <h4>No P-Stream results for this title</h4>
-        <p>Enabled API 1.1 pstream packages returned no playable file and no source link. A package plays in Marquee when <code>pstream.resolve</code> returns a file, or returns a link and also defines <code>pstream.embed</code>. Add a package in Sources, or use an official handoff below.</p>
+        {#if packages.length === 0}
+          <h4>No P-Stream package enabled</h4>
+          <p>Enable a P-Stream or Aether package in Sources to check this title. Disabled packages are never queried.</p>
+        {:else}
+          <h4>No sources found this title</h4>
+          <p>{packages.length} enabled {packages.length === 1 ? "package checked its" : "packages checked their"} providers and found no playable file or source link for this title. A source can miss a new, regional or niche release. Try another episode, or use an official handoff below.</p>
+          {#if failures.length > 0}
+            <p class="pstream-empty-warn">{failureLabel} did not answer: {firstFailure?.message ?? "The package did not answer."}</p>
+          {/if}
+        {/if}
       </div>
     </div>
   {:else}
     <p class="pstream-meta num">
-      {streams.length} {streams.length === 1 ? "stream" : "streams"} · {proxyCount} via proxy · {subtitleCount} with subtitles · {embeds.length} source {embeds.length === 1 ? "link" : "links"}
+      <strong class="pstream-total">{streams.length}</strong>
+      {streams.length === 1 ? "stream" : "streams"} · {proxyCount} via proxy · {subtitleCount} with subtitles · {embeds.length} source {embeds.length === 1 ? "link" : "links"}
     </p>
+    {#each failures as failure (failure.extensionId)}
+      <p class="pstream-warning" role="status">
+        <span class="warning-icon" aria-hidden="true"><Icon name="alert" size={14} /></span>
+        <span><b>{failure.extensionName}</b> did not answer. {failure.message} Results below come from the packages that did.</span>
+      </p>
+    {/each}
     {#if streams.length > 0}
       <ul class="pstream-list">
         {#each streams as item (streamKey(item))}
@@ -372,24 +530,81 @@
     font-size: 13px;
   }
 
-  .pstream-loading {
+  .pstream-state {
     display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .pstream-loading span {
-    display: block;
-    height: 56px;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 14px;
     border: 1px solid var(--line);
     border-radius: 12px;
     background: var(--panel);
   }
 
+  .pstream-spinner {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--ember);
+    border-radius: 50%;
+    animation: pstream-spin 900ms linear infinite;
+  }
+
+  .pstream-state-copy {
+    min-width: 0;
+  }
+
+  .pstream-state-title {
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .pstream-state-detail {
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
   .pstream-meta {
     color: var(--muted);
     font-size: 12px;
+  }
+
+  .pstream-total {
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .pstream-warning {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin-top: 10px;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--champagne);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .pstream-warning b {
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+
+  .warning-icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    margin-top: 1px;
+    color: var(--champagne);
   }
 
   .pstream-sub {
@@ -544,7 +759,24 @@
     line-height: 1.55;
   }
 
+  .pstream-empty .pstream-empty-warn {
+    margin-top: 6px;
+    color: var(--champagne);
+    font-size: 12px;
+  }
+
+  @keyframes pstream-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
+    .pstream-spinner {
+      animation: none;
+      border-top-color: var(--muted);
+    }
+
     .pstream-row,
     .pstream-open {
       transition: none;
