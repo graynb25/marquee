@@ -334,6 +334,9 @@ pub struct HistoryEntryDto {
     pub duration_sec: i64,
     pub completed: bool,
     pub origin: String,
+    /// Display name when a history row names an installed extension package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +437,9 @@ pub struct ContinueEntryDto {
     pub next_episode: Option<NextUpDto>,
     pub total_episodes: i64,
     pub last_source: String,
+    /// Display name when the last source names an installed extension package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     pub updated_at: i64,
 }
 

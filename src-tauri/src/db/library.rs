@@ -136,6 +136,28 @@ pub fn library_list(
     Ok(entries)
 }
 
+/// Extension ids are opaque package ids. The extensions table holds the name
+/// a card can show, so resolve it here rather than over IPC.
+fn extension_source_labels(conn: &Connection) -> AppResult<HashMap<String, String>> {
+    let mut statement = conn.prepare("SELECT id, name FROM extensions")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut labels = HashMap::new();
+    for row in rows {
+        let (id, name) = row?;
+        labels.insert(id, name);
+    }
+    Ok(labels)
+}
+
+fn extension_source_label(
+    labels: &HashMap<String, String>,
+    source: Option<&str>,
+) -> Option<String> {
+    source.and_then(|source| labels.get(source).cloned())
+}
+
 pub fn continue_list(
     conn: &Connection,
     settings: &AppSettings,
@@ -143,10 +165,15 @@ pub fn continue_list(
 ) -> AppResult<Vec<ContinueEntryDto>> {
     let include_completed = input.include_completed.unwrap_or(false);
     let limit = input.limit.unwrap_or(20).clamp(1, 20) as usize;
+    let labels = extension_source_labels(conn)?;
 
     let mut statement = conn.prepare(
-        "SELECT l.title_id, t.kind, l.status, ps.episode_id, ps.position_sec, ps.duration_sec,
-                ps.completed, ps.origin, ps.updated_at, e.season_number, e.episode_number
+        "SELECT ps.title_id, t.kind, l.status, ps.episode_id, ps.position_sec, ps.duration_sec,
+                ps.completed, ps.origin, ps.updated_at, e.season_number, e.episode_number,
+                (SELECT h.source_id FROM history h
+                  WHERE h.title_id = ps.title_id AND h.episode_id = ps.episode_id
+                    AND h.deleted_at IS NULL
+                  ORDER BY h.watched_at DESC LIMIT 1) AS source_id
          FROM (
            SELECT title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at,
                   ROW_NUMBER() OVER (
@@ -154,11 +181,11 @@ pub fn continue_list(
                   ) AS rn
            FROM playback_state
          ) ps
-         JOIN library l ON l.title_id = ps.title_id
+         LEFT JOIN library l ON l.title_id = ps.title_id
          JOIN titles t ON t.id = ps.title_id
          LEFT JOIN episodes e ON e.id = ps.episode_id
          WHERE ps.rn = 1
-         ORDER BY ps.updated_at DESC, l.title_id ASC",
+         ORDER BY ps.updated_at DESC, ps.title_id ASC",
     )?;
 
     let rows = statement
@@ -166,7 +193,7 @@ pub fn continue_list(
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
@@ -175,6 +202,7 @@ pub fn continue_list(
                 row.get::<_, i64>(8)?,
                 row.get::<_, Option<i64>>(9)?,
                 row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -197,12 +225,13 @@ pub fn continue_list(
         updated_at,
         season,
         number,
+        source_id,
     ) in rows
     {
         if entries.len() >= limit {
             break;
         }
-        if !include_completed && status == "completed" {
+        if !include_completed && status.as_deref() == Some("completed") {
             continue;
         }
         let Some(title) = summary_map.get(&title_id).cloned() else {
@@ -225,6 +254,7 @@ pub fn continue_list(
             .episode_count
             .unwrap_or(0)
             .max(count_episodes(conn, title_id)?);
+        let source_label = extension_source_label(&labels, source_id.as_deref());
         entries.push(ContinueEntryDto {
             title,
             progress: Some(ProgressSummary {
@@ -239,6 +269,7 @@ pub fn continue_list(
             next_episode,
             total_episodes,
             last_source: origin,
+            source_label,
             updated_at,
         });
     }
@@ -442,9 +473,10 @@ pub fn history_list(
     input: HistoryListInput,
 ) -> AppResult<Vec<HistoryEntryDto>> {
     let limit = input.limit.unwrap_or(50).clamp(1, 200) as i64;
+    let labels = extension_source_labels(conn)?;
     let mut sql = String::from(
         "SELECT h.id, h.title_id, h.episode_id, h.watched_at, h.position_sec, h.duration_sec,
-                h.completed, h.origin, e.season_number, e.episode_number, e.name
+                h.completed, h.origin, e.season_number, e.episode_number, e.name, h.source_id
          FROM history h
          LEFT JOIN episodes e ON e.id = h.episode_id
          WHERE h.deleted_at IS NULL",
@@ -472,6 +504,7 @@ pub fn history_list(
                 row.get::<_, Option<i64>>(8)?,
                 row.get::<_, Option<i64>>(9)?,
                 row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -497,6 +530,7 @@ pub fn history_list(
                 season,
                 number,
                 name,
+                source_id,
             )| {
                 let title = summary_map.get(&title_id)?.clone();
                 let episode = match (season, number) {
@@ -519,6 +553,7 @@ pub fn history_list(
                     duration_sec,
                     completed,
                     origin,
+                    source_label: extension_source_label(&labels, source_id.as_deref()),
                 })
             },
         )
@@ -675,6 +710,31 @@ mod tests {
         .expect("progress test");
     }
 
+    #[test]
+    fn history_resolves_extension_source_label() {
+        let db = Db::open_in_memory().expect("db");
+        let (id, _boundary) = seed(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            seed_extension(conn, "app.marquee.youplex", "Youplex sources")?;
+            conn.execute(
+                "INSERT INTO history
+                   (title_id, episode_id, watched_at, position_sec, duration_sec, completed,
+                    origin, source_id, deleted_at)
+                 VALUES (?1, 0, ?2, 100, 100, 1, 'player', 'app.marquee.youplex', NULL)",
+                rusqlite::params![id, now_secs()],
+            )?;
+
+            let entries = history_list(conn, &settings, HistoryListInput::default())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].origin, "player");
+            assert_eq!(entries[0].source_label.as_deref(), Some("Youplex sources"));
+            Ok(())
+        })
+        .expect("history label test");
+    }
+
     fn seed_series(db: &Db) -> (i64, String) {
         db.with_conn(|conn| {
             let now = now_secs();
@@ -825,6 +885,141 @@ mod tests {
             Ok(())
         })
         .expect("completion test");
+    }
+
+    fn seed_extension(conn: &Connection, id: &str, name: &str) -> AppResult<()> {
+        let now = now_secs();
+        conn.execute(
+            "INSERT INTO extensions
+               (id, name, version, api_version, manifest_json, code, code_sha256,
+                trust, enabled, installed_at, updated_at)
+             VALUES (?1, ?2, '1.0.0', '1', '{}', X'', 'sha256', 'community', 1, ?3, ?3)",
+            rusqlite::params![id, name, now],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn continue_list_includes_playback_without_library_row_and_resolves_source() {
+        let db = Db::open_in_memory().expect("db");
+        let (id, boundary) = seed_series(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            seed_extension(conn, "app.marquee.youplex", "Youplex sources")?;
+            let library_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM library", [], |row| row.get(0))?;
+            assert_eq!(library_count, 0);
+            let episode_id: i64 = conn.query_row(
+                "SELECT id FROM episodes WHERE title_id = ?1 ORDER BY season_number, episode_number LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )?;
+            let now = now_secs();
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, ?2, 30, 100, 0, 'player', ?3)",
+                rusqlite::params![id, episode_id, now],
+            )?;
+            conn.execute(
+                "INSERT INTO history
+                   (title_id, episode_id, watched_at, position_sec, duration_sec, completed,
+                    origin, source_id, deleted_at)
+                 VALUES (?1, ?2, ?3, 30, 100, 0, 'player', 'app.marquee.youplex', NULL)",
+                rusqlite::params![id, episode_id, now],
+            )?;
+
+            let entries = continue_list(conn, &settings, ContinueListInput::default())?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].title.id, boundary);
+            assert_eq!(entries[0].last_source, "player");
+            assert_eq!(entries[0].source_label.as_deref(), Some("Youplex sources"));
+            assert!(entries[0].next_episode.is_some());
+            Ok(())
+        })
+        .expect("no-library continue test");
+    }
+
+    #[test]
+    fn continue_list_excludes_completed_title_without_library_row() {
+        let db = Db::open_in_memory().expect("db");
+        let (id, boundary) = seed(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, 0, 100, 100, 1, 'player', ?2)",
+                rusqlite::params![id, now_secs()],
+            )?;
+
+            assert!(continue_list(conn, &settings, ContinueListInput::default())?.is_empty());
+            let included = continue_list(
+                conn,
+                &settings,
+                ContinueListInput {
+                    include_completed: Some(true),
+                    limit: None,
+                },
+            )?;
+            assert_eq!(included.len(), 1);
+            assert_eq!(included[0].title.id, boundary);
+            assert_eq!(included[0].source_label, None);
+            Ok(())
+        })
+        .expect("completed without library test");
+    }
+
+    #[test]
+    fn up_next_includes_in_progress_series_without_a_library_row() {
+        let db = Db::open_in_memory().expect("db");
+        let (id, boundary) = seed_series(&db);
+        let settings = AppSettings::default();
+
+        db.with_conn(|conn| {
+            seed_extension(conn, "app.marquee.youplex.aether", "Youplex Aether")?;
+            let episodes = conn
+                .prepare(
+                    "SELECT id FROM episodes WHERE title_id = ?1 ORDER BY season_number, episode_number",
+                )?
+                .query_map([id], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(episodes.len(), 2);
+
+            let now = now_secs();
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, ?2, 100, 100, 1, 'player', ?3)",
+                rusqlite::params![id, episodes[0], now + 2],
+            )?;
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, ?2, 25, 100, 0, 'player', ?3)",
+                rusqlite::params![id, episodes[1], now + 1],
+            )?;
+            conn.execute(
+                "INSERT INTO history
+                   (title_id, episode_id, watched_at, position_sec, duration_sec, completed,
+                    origin, source_id, deleted_at)
+                 VALUES (?1, ?2, ?3, 100, 100, 1, 'player', 'app.marquee.youplex.aether', NULL)",
+                rusqlite::params![id, episodes[0], now + 2],
+            )?;
+
+            let entries = continue_list(conn, &settings, ContinueListInput::default())?;
+            assert_eq!(entries.len(), 1, "one card per title");
+            assert_eq!(entries[0].title.id, boundary);
+            assert_eq!(
+                entries[0].next_episode.as_ref().map(|next| next.episode),
+                Some(2)
+            );
+            assert_eq!(entries[0].source_label.as_deref(), Some("Youplex Aether"));
+            Ok(())
+        })
+        .expect("up next test");
     }
 
     #[test]
