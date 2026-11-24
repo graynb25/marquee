@@ -24,6 +24,9 @@ const MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
+/// Enough of the body to recognise a `#EXTM3U` playlist even when the host
+/// serves it as text/html or text/plain.
+const PLAYLIST_PEEK_BYTES: usize = 64;
 
 const FORWARDED_HEADERS: &[&str] = &[
     "content-type",
@@ -202,7 +205,7 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
     let is_playlist_hint = entry.url.path().to_ascii_lowercase().ends_with(".m3u8");
     let mut upstream = entry.url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = match send_upstream(
+        let mut response = match send_upstream(
             &state.client,
             &upstream,
             &entry.headers,
@@ -235,7 +238,7 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
             continue;
         }
         if head {
-            return forward_response(response, head, permit).await;
+            return forward_response(response, head, permit, Vec::new()).await;
         }
         let content_type = response
             .headers()
@@ -243,11 +246,16 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        // A youplex style proxy hides the .m3u8 suffix behind /proxy?url= and
+        // some file hosts label their playlists as text/html. Read a small
+        // prefix so the body can decide what it is before anything is streamed.
+        let prefix = take_prefix(&mut response, PLAYLIST_PEEK_BYTES).await;
         let looks_playlist = is_playlist_hint
             || content_type.contains("mpegurl")
-            || upstream.path().to_ascii_lowercase().ends_with(".m3u8");
+            || upstream.path().to_ascii_lowercase().ends_with(".m3u8")
+            || playlist_prefix(&prefix);
         if looks_playlist && response.status().is_success() {
-            return forward_playlist(response, permit, &state, &entry, &upstream).await;
+            return forward_playlist(response, permit, &state, &entry, &upstream, prefix).await;
         }
         let looks_subtitle = entry.url.path().to_ascii_lowercase().ends_with(".vtt")
             || entry.url.path().to_ascii_lowercase().ends_with(".srt")
@@ -255,9 +263,9 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
             || content_type.contains("srt")
             || content_type.contains("text/plain");
         if looks_subtitle && response.status().is_success() {
-            return forward_subtitle(response, permit).await;
+            return forward_subtitle(response, permit, prefix).await;
         }
-        return forward_response(response, head, permit).await;
+        return forward_response(response, head, permit, prefix).await;
     }
     plain(
         StatusCode::BAD_GATEWAY,
@@ -368,6 +376,30 @@ async fn send_upstream(
     request.send().await
 }
 
+/// Pull a small prefix off the front of a response. The caller carries it into
+/// the buffered or streaming forwarder so no byte is lost.
+async fn take_prefix(response: &mut reqwest::Response, want: usize) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(want);
+    while prefix.len() < want {
+        match response.chunk().await {
+            Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    prefix
+}
+
+/// A BOM and leading blank lines are legal before the first HLS tag.
+fn playlist_prefix(prefix: &[u8]) -> bool {
+    let body = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    let body = body
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map(|index| &body[index..])
+        .unwrap_or(body);
+    body.starts_with(b"#EXTM3U")
+}
+
 fn forwarded_headers(response: &reqwest::Response) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in FORWARDED_HEADERS.iter().copied() {
@@ -391,6 +423,7 @@ async fn forward_response(
     response: reqwest::Response,
     head: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
+    prefix: Vec<u8>,
 ) -> Response {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -405,21 +438,25 @@ async fn forward_response(
     if head {
         return build_response(status, headers, Body::empty());
     }
-    let stream = response.bytes_stream();
+    let stream = response
+        .bytes_stream()
+        .map(|item| item.map(|bytes| bytes.to_vec()));
     let limited = futures_util::stream::try_unfold(
-        (stream, cap, permit),
-        |(mut stream, remaining, permit)| async move {
-            match stream.next().await {
-                None => Ok(None),
-                Some(Err(_)) => Err(std::io::Error::other("upstream stream failed")),
-                Some(Ok(bytes)) => {
-                    if bytes.len() as u64 > remaining {
-                        return Err(std::io::Error::other("upstream body exceeded the cap"));
-                    }
-                    let left = remaining - bytes.len() as u64;
-                    Ok(Some((bytes, (stream, left, permit))))
-                }
+        (stream, cap, permit, Some(prefix)),
+        |(mut stream, remaining, permit, first)| async move {
+            let bytes = match first {
+                Some(bytes) => bytes,
+                None => match stream.next().await {
+                    None => return Ok(None),
+                    Some(Err(_)) => return Err(std::io::Error::other("upstream stream failed")),
+                    Some(Ok(bytes)) => bytes,
+                },
+            };
+            if bytes.len() as u64 > remaining {
+                return Err(std::io::Error::other("upstream body exceeded the cap"));
             }
+            let left = remaining - bytes.len() as u64;
+            Ok(Some((bytes, (stream, left, permit, None))))
         },
     );
     build_response(status, headers, Body::from_stream(limited))
@@ -428,6 +465,7 @@ async fn forward_response(
 async fn forward_subtitle(
     response: reqwest::Response,
     permit: tokio::sync::OwnedSemaphorePermit,
+    prefix: Vec<u8>,
 ) -> Response {
     let _permit = permit;
     let status =
@@ -450,10 +488,13 @@ async fn forward_subtitle(
             "The extension subtitle is too large.",
         );
     }
-    let bytes = match response.bytes().await {
+    let rest = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(_) => return plain(StatusCode::BAD_GATEWAY, "The subtitle request failed."),
     };
+    let mut bytes = Vec::with_capacity(prefix.len() + rest.len());
+    bytes.extend_from_slice(&prefix);
+    bytes.extend_from_slice(&rest);
     if bytes.len() as u64 > MAX_SUBTITLE_BYTES {
         return plain(
             StatusCode::BAD_GATEWAY,
@@ -487,6 +528,7 @@ async fn forward_playlist(
     state: &ProxyState,
     entry: &ProxyEntry,
     upstream: &Url,
+    prefix: Vec<u8>,
 ) -> Response {
     let _permit = permit;
     let status =
@@ -501,17 +543,20 @@ async fn forward_playlist(
             "The extension playlist is too large.",
         );
     }
-    let bytes = match response.bytes().await {
+    let rest = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
     };
+    let mut bytes = Vec::with_capacity(prefix.len() + rest.len());
+    bytes.extend_from_slice(&prefix);
+    bytes.extend_from_slice(&rest);
     if bytes.len() as u64 > MAX_PLAYLIST_BYTES {
         return plain(
             StatusCode::BAD_GATEWAY,
             "The extension playlist is too large.",
         );
     }
-    let text = match String::from_utf8(bytes.to_vec()) {
+    let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
             return plain(
@@ -541,7 +586,13 @@ async fn forward_playlist(
     if let Ok(length) = HeaderValue::from_str(&rewritten.len().to_string()) {
         headers.insert(CONTENT_LENGTH, length);
     }
-    if !headers.contains_key(CONTENT_TYPE) {
+    // A host that serves a playlist as text/html would otherwise hand the
+    // player a rewritten manifest with a lying content type.
+    let is_mpegurl = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("mpegurl"));
+    if !is_mpegurl {
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/vnd.apple.mpegurl"),
@@ -622,9 +673,14 @@ async fn register_rewritten_url(
     entries: &Arc<Mutex<HashMap<String, ProxyEntry>>>,
     headers: &[(String, String)],
 ) -> Result<String, ()> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(raw.to_string());
+    }
+    // `./720.m3u8` is a sibling reference, not an escape. Strip the leading
+    // dot segments before the checks below; `../` is still rejected.
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("data:") || lower.starts_with("skd:") {
@@ -1049,5 +1105,230 @@ mod tests {
             srt_to_vtt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n").expect("webvtt");
         assert_eq!(passthrough, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n");
         assert!(srt_to_vtt("plain text").is_none());
+    }
+
+    /// The live oneshows master is served as `text/html` and names its variants
+    /// with `./720.m3u8` style relative paths. A playlist must be recognised by
+    /// its `#EXTM3U` body even when the content type lies, and a leading `./`
+    /// is a normal sibling reference, not a path escape.
+    #[tokio::test]
+    async fn pstream_proxy_rewrites_html_typed_master_with_relative_variants() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let master_target = "https://media.example.com/hls/master.m3u8";
+        let mock = MockJellyfin::start(move |request| {
+            let target = youplex_param(&request.path, "url").unwrap_or_default();
+            if target == master_target {
+                Reply::bytes_with_headers(
+                    200,
+                    "text/html; charset=UTF-8",
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n./720.m3u8\n"
+                        .to_vec(),
+                    vec![],
+                )
+            } else if request.path.starts_with("/720.m3u8") {
+                Reply::bytes_with_headers(
+                    200,
+                    "text/html; charset=UTF-8",
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.000,\nseg0.ts\n".to_vec(),
+                    vec![],
+                )
+            } else if request.path.contains("seg0.ts") {
+                Reply::bytes(200, "video/mp2t", vec![9, 8, 7, 6])
+            } else {
+                Reply::status(404)
+            }
+        });
+        let playlist_url = Url::parse(&format!(
+            "{}/proxy?{}",
+            mock.base_url().as_str().trim_end_matches('/'),
+            youplex_query(master_target)
+        ))
+        .expect("playlist url");
+        let proxy = PstreamProxy::new();
+        let id = proxy.register(
+            playlist_url,
+            vec![("referer".to_string(), REFERER.to_string())],
+        );
+        let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
+
+        let client = reqwest::Client::new();
+        let response = client.get(&loopback).send().await.expect("master fetch");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.expect("master body");
+        assert!(
+            body.starts_with("#EXTM3U") && body.contains("/pstream/"),
+            "html typed master was not rewritten: {body}"
+        );
+        let variant = body
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("http://127.0.0.1"))
+            .expect("rewritten relative variant");
+        let variant_response = client.get(variant).send().await.expect("variant fetch");
+        assert_eq!(variant_response.status(), reqwest::StatusCode::OK);
+        let variant_body = variant_response.text().await.expect("variant body");
+        let segment = variant_body
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("http://127.0.0.1"))
+            .expect("rewritten segment");
+        let bytes = client
+            .get(segment)
+            .send()
+            .await
+            .expect("segment fetch")
+            .bytes()
+            .await
+            .expect("segment bytes");
+        assert_eq!(bytes.as_ref(), &[9, 8, 7, 6]);
+    }
+
+    /// A media playlist can carry an init map, an AES key URI, byte ranges and
+    /// discontinuity markers. The URI attributes must be rewritten with the
+    /// same nested query rule as plain segment lines, and the loopback must
+    /// keep Range and 206 forwarding for the segment fetch.
+    #[tokio::test]
+    async fn pstream_proxy_rewrites_map_key_and_ranges_with_nested_queries() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let map = "https://media.example.com/hls/init.mp4";
+        let key = "https://media.example.com/hls/key.bin";
+        let target = "https://media.example.com/hls/master.m3u8";
+        let mock = MockJellyfin::start(move |request| {
+            let wanted = youplex_param(&request.path, "url").unwrap_or_default();
+            if wanted == target {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MAP:URI=\"proxy?{}\"\n\
+                     #EXT-X-KEY:METHOD=AES-128,URI=\"proxy?{}\"\n\
+                     #EXT-X-DISCONTINUITY\n#EXTINF:4.000,\n#EXT-X-BYTERANGE:512@0\nproxy?{}\n",
+                    youplex_query(map),
+                    youplex_query(key),
+                    youplex_query("https://media.example.com/hls/seg0.ts")
+                );
+                Reply::bytes(200, "application/vnd.apple.mpegurl", body.into_bytes())
+            } else if wanted == map {
+                Reply::bytes(200, "video/mp4", vec![1, 2, 3, 4])
+            } else if wanted == key {
+                Reply::bytes(200, "application/octet-stream", vec![5, 6, 7, 8])
+            } else if request.headers.get("range").map(String::as_str) == Some("bytes=0-1") {
+                Reply::bytes_with_headers(
+                    206,
+                    "video/mp2t",
+                    vec![9, 9],
+                    vec![
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                        ("Content-Range".to_string(), "bytes 0-1/4".to_string()),
+                    ],
+                )
+            } else {
+                Reply::bytes_with_headers(
+                    200,
+                    "video/mp2t",
+                    vec![9, 9, 9, 9],
+                    vec![("Accept-Ranges".to_string(), "bytes".to_string())],
+                )
+            }
+        });
+        let playlist_url = Url::parse(&format!(
+            "{}/proxy?{}",
+            mock.base_url().as_str().trim_end_matches('/'),
+            youplex_query(target)
+        ))
+        .expect("playlist url");
+        let proxy = PstreamProxy::new();
+        let id = proxy.register(
+            playlist_url,
+            vec![("referer".to_string(), REFERER.to_string())],
+        );
+        let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
+        let client = reqwest::Client::new();
+        let body = client
+            .get(&loopback)
+            .send()
+            .await
+            .expect("playlist fetch")
+            .text()
+            .await
+            .expect("playlist body");
+        assert!(
+            body.contains("#EXT-X-MAP:URI=\"http://127.0.0.1"),
+            "map: {body}"
+        );
+        assert!(
+            body.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1"),
+            "key: {body}"
+        );
+        assert!(
+            body.contains("#EXT-X-BYTERANGE:512@0"),
+            "byterange lost: {body}"
+        );
+        assert!(
+            body.contains("#EXT-X-DISCONTINUITY"),
+            "discontinuity lost: {body}"
+        );
+        assert_eq!(
+            body.matches("/pstream/").count(),
+            3,
+            "map, key and segment must all rewrite: {body}"
+        );
+        let rewritten: Vec<String> = body
+            .match_indices("http://127.0.0.1")
+            .map(|(start, _)| {
+                let rest = &body[start..];
+                let end = rest
+                    .find(|c: char| c == '"' || c.is_whitespace())
+                    .unwrap_or(rest.len());
+                rest[..end].to_string()
+            })
+            .collect();
+        assert_eq!(rewritten.len(), 3, "map, key and segment urls: {body}");
+        for url in &rewritten {
+            let status = client.get(url).send().await.expect("uri fetch").status();
+            assert_eq!(status, reqwest::StatusCode::OK);
+        }
+        let segment = rewritten[2].clone();
+        let ranged = client
+            .get(&segment)
+            .header(reqwest::header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .expect("ranged fetch");
+        assert_eq!(ranged.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            ranged.headers().get("content-range").unwrap(),
+            "bytes 0-1/4"
+        );
+    }
+
+    /// The rewrite must keep rejecting escapes and foreign hosts.
+    #[tokio::test]
+    async fn playlist_rewrite_rejects_escape_and_foreign_host() {
+        let entries = Arc::new(Mutex::new(HashMap::new()));
+        let playlist = Url::parse("https://api.example.com/hls/master.m3u8").expect("playlist");
+        for raw in ["../secret.m3u8", "a/../../secret.m3u8", "./../secret.m3u8"] {
+            assert!(
+                register_rewritten_url(raw, &playlist, "http://127.0.0.1:9/token", &entries, &[])
+                    .await
+                    .is_err(),
+                "escape was accepted: {raw}"
+            );
+        }
+        assert!(
+            register_rewritten_url(
+                "https://evil.example.com/seg.ts",
+                &playlist,
+                "http://127.0.0.1:9/token",
+                &entries,
+                &[]
+            )
+            .await
+            .is_err(),
+            "foreign host was accepted"
+        );
+        assert!(
+            entries.lock().await.is_empty(),
+            "a rejected url was registered"
+        );
     }
 }

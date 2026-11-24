@@ -73,9 +73,28 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   One season per title is attempted per process, and a slow or failed fetch
   never delays or fails playback. Cached episodes let Up next resolve the next
   episode of an in-progress extension series.
+- Episode rows on a series detail page have a Play button for that exact season
+  and episode. The source pickers re-query for the row, the first playable source
+  is planned through `extension_plan` and opened in the player, and the row shows
+  a busy state or "No source has this episode yet" when nothing is found. A
+  requested episode stays until the season chip changes, so the picker asks for
+  what plays. Included offer tiles put the logo on a light chip and fall back to
+  a monogram when the image is missing or fails, so a tile can never show a blank
+  box.
 
 ### Fixed
 
+- HLS rows from the youplex proxy now rewrite in the loopback proxy. A master
+  served as `text/html` behind a `/proxy?url=` wrapper is recognised by its
+  `#EXTM3U` body, so its variants and segments become loopback URLs instead of
+  leaking relative paths. `#EXT-X-MAP` and `#EXT-X-KEY` URI attributes take the
+  same nested query rewrite, byte ranges and discontinuity markers survive, and
+  a leading `./` in a relative path is accepted while `..` escapes, foreign
+  hosts and the path token rule stay rejected. Range and 206 still pass through.
+  Mock tests cover each shape end to end through the loopback. A source HLS row
+  that attaches but never yields a frame now reaches the source failure panel
+  after the same 30 second window as Plex, and hls.js fatal errors use source
+  neutral copy. The real Plex transcode panel keeps its Plex wording.
 - The P-Stream loopback proxy stays up for the whole playback session. Its
   shutdown sender was dropped as soon as the server started, so the graceful
   shutdown signal resolved at once and the loopback port closed before the first

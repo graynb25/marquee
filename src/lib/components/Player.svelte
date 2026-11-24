@@ -543,6 +543,9 @@
       backBufferLength: 90,
     });
     hlsInstance = instance;
+    // The HLS path is shared with Plex. Keep the Plex wording in the Plex
+    // panel and give a source failure its own honest copy.
+    const pstream = pstreamPlanSource(activePlan) !== null;
     let networkRecovered = false;
     let mediaRecovered = false;
     instance.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -562,17 +565,24 @@
       }
       showTranscodeFallback(
         activePlan,
-        "The Plex transcode stopped before playback could start. Open the item in Plex instead.",
+        pstream
+          ? "This source stopped before playback could start. Try another source or go back to the item."
+          : "The Plex transcode stopped before playback could start. Open the item in Plex instead.",
       );
     });
     instance.loadSource(url);
     instance.attachMedia(video);
+    // The same 30 second no-segment fallback Plex uses covers pstream HLS.
+    // A playlist that attaches but never yields a frame lands in the source
+    // failure panel instead of spinning at 0:00 forever.
     hlsStartTimer = window.setTimeout(() => {
       hlsStartTimer = null;
       if (video.currentTime > 0.5 || video.readyState >= 3) return;
       showTranscodeFallback(
         activePlan,
-        "The Plex transcode did not start. Open the item in Plex instead.",
+        pstream
+          ? "This source did not start in time. Try another source or go back to the item."
+          : "The Plex transcode did not start. Open the item in Plex instead.",
       );
     }, 30000);
   }
