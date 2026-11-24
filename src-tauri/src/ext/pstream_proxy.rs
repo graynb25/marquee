@@ -28,6 +28,9 @@ const MAX_REDIRECTS: usize = 3;
 /// Enough of the body to recognise a `#EXTM3U` playlist even when the host
 /// serves it as text/html or text/plain.
 const PLAYLIST_PEEK_BYTES: usize = 64;
+/// A direct probe asks for media the same way a browser video element does.
+/// Some hosts reject the proxy's own Marquee user agent with a 403.
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 const FORWARDED_HEADERS: &[&str] = &[
     "content-type",
@@ -56,9 +59,19 @@ pub enum ProbeKind {
     Mp4,
 }
 
+/// A probe has three answers, not two. A row that was not answered in time or
+/// was never started is unknown, never dead. Only a definitive status, a
+/// connection error or a body that is not media proves a row dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeState {
+    Alive,
+    Unknown,
+    Dead,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeOutcome {
-    pub alive: bool,
+    pub state: ProbeState,
     /// One safe word or a status number. Never a URL, header or upstream body.
     pub detail: Option<String>,
 }
@@ -66,16 +79,27 @@ pub struct ProbeOutcome {
 impl ProbeOutcome {
     fn alive() -> Self {
         Self {
-            alive: true,
+            state: ProbeState::Alive,
             detail: None,
         }
     }
 
-    fn dead(detail: impl Into<String>) -> Self {
+    pub(crate) fn unknown(detail: impl Into<String>) -> Self {
         Self {
-            alive: false,
+            state: ProbeState::Unknown,
             detail: Some(detail.into()),
         }
+    }
+
+    pub(crate) fn dead(detail: impl Into<String>) -> Self {
+        Self {
+            state: ProbeState::Dead,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.state == ProbeState::Alive
     }
 }
 
@@ -183,7 +207,7 @@ impl PstreamProxy {
 
     /// Probe one validated source row. The URL and headers come from Rust's
     /// resolve result, never from the page. A probe that runs past its budget
-    /// reports dead with `timeout` and produces no log line.
+    /// leaves the row unknown: it was slow, not proven dead.
     pub async fn probe(
         &self,
         url: &Url,
@@ -195,7 +219,7 @@ impl PstreamProxy {
         match tokio::time::timeout(timeout, self.probe_fetch(url, headers, needs_proxy, kind)).await
         {
             Ok(outcome) => outcome,
-            Err(_) => ProbeOutcome::dead("timeout"),
+            Err(_) => ProbeOutcome::unknown("timeout"),
         }
     }
 
@@ -206,29 +230,38 @@ impl PstreamProxy {
         needs_proxy: bool,
         kind: ProbeKind,
     ) -> ProbeOutcome {
-        let fetch_url = if needs_proxy || !headers.is_empty() {
+        let (fetch_url, direct) = if needs_proxy || !headers.is_empty() {
             let id = self.register(url.clone(), headers.to_vec());
             match self.proxy_url_for(&id).await {
-                Ok(fetch_url) => fetch_url,
-                Err(_) => return ProbeOutcome::dead("proxy unavailable"),
+                Ok(fetch_url) => (fetch_url, false),
+                Err(_) => return ProbeOutcome::unknown("unprobed"),
             }
         } else {
-            url.to_string()
+            (url.to_string(), true)
         };
-        let mut request = self
-            .client
-            .get(&fetch_url)
-            .header(ACCEPT_ENCODING, "identity");
-        if kind == ProbeKind::Mp4 {
-            request = request.header(RANGE, "bytes=0-0");
-        }
-        let mut response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => return ProbeOutcome::dead("request failed"),
+        // A fresh builder per attempt keeps the second GET independent of the
+        // ranged one. Direct probes look like a browser; proxies already carry
+        // the row's stored headers on the upstream fetch.
+        let request = |range: bool| {
+            let mut request = self
+                .client
+                .get(&fetch_url)
+                .header(ACCEPT_ENCODING, "identity");
+            if direct {
+                request = request.header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT);
+            }
+            if range {
+                request = request.header(RANGE, "bytes=0-0");
+            }
+            request
         };
-        let status = response.status();
         match kind {
             ProbeKind::Hls => {
+                let mut response = match request(false).send().await {
+                    Ok(response) => response,
+                    Err(_) => return ProbeOutcome::dead("request failed"),
+                };
+                let status = response.status();
                 if status != reqwest::StatusCode::OK {
                     return ProbeOutcome::dead(format!("status {}", status.as_u16()));
                 }
@@ -242,9 +275,25 @@ impl PstreamProxy {
                 }
             }
             ProbeKind::Mp4 => {
-                if status != reqwest::StatusCode::OK
-                    && status != reqwest::StatusCode::PARTIAL_CONTENT
-                {
+                let mut response = match request(true).send().await {
+                    Ok(response) => response,
+                    Err(_) => return ProbeOutcome::dead("request failed"),
+                };
+                let ranged_status = response.status();
+                // Some file hosts reject a one byte Range with 403, 416 or a
+                // gateway error while serving the same file to a plain GET.
+                // A range rejection says nothing about whether the file plays.
+                let retry_plain = ranged_status == reqwest::StatusCode::FORBIDDEN
+                    || ranged_status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                    || ranged_status.is_server_error();
+                if retry_plain {
+                    response = match request(false).send().await {
+                        Ok(response) => response,
+                        Err(_) => return ProbeOutcome::dead("request failed"),
+                    };
+                }
+                let status = response.status();
+                if !status.is_success() {
                     return ProbeOutcome::dead(format!("status {}", status.as_u16()));
                 }
                 let content_type = response
@@ -257,6 +306,8 @@ impl PstreamProxy {
                     || content_type.contains("application/octet-stream")
                     || content_type.contains("mp4")
                     || content_type.contains("webm");
+                // One byte is enough. Dropping the response here aborts the
+                // rest of the download, exactly as a player seek would.
                 let prefix = take_prefix(&mut response, 1).await;
                 if video_ish || !prefix.is_empty() {
                     ProbeOutcome::alive()

@@ -59,6 +59,8 @@
     type PlaybackPlan,
     type PlaybackSubtitle,
     type PstreamPendingSelection,
+    type PstreamVerifyState,
+    verifyRowState,
   } from "../api";
   import { formatRuntime } from "../format";
   import { parseJellyfinItemId } from "../jellyfin";
@@ -83,7 +85,7 @@
     kind: "mp4" | "hls";
     needsProxy: boolean;
     captionCount: number;
-    verifyState: "checking" | "alive" | "dead";
+    verifyState: "checking" | PstreamVerifyState;
   }
 
   interface SwitchContext {
@@ -915,6 +917,14 @@
     items[next]?.focus();
   }
 
+  /** Alive first, then rows still checking, then unknown. Dead rows are hidden. */
+  function sourceRank(state: PstreamMenuRow["verifyState"]): number {
+    if (state === "alive") return 0;
+    if (state === "checking") return 1;
+    if (state === "unknown") return 2;
+    return 3;
+  }
+
   async function loadPstreamRows(): Promise<void> {
     const selection = pstreamSelection;
     if (!selection) {
@@ -958,15 +968,22 @@
           imdbId: pstreamImdbId,
         });
         if (cancelled || generation !== pstreamRowsGeneration) return;
-        const alive = new Set(
-          verified.results.filter((row) => row.alive).map((row) => row.index),
+        const states = new Map<number, PstreamVerifyState>(
+          verified.results.map((row) => [row.index, verifyRowState(row)]),
         );
-        pstreamRows = resolved.filter((row) => alive.has(row.streamIndex));
+        const settled = resolved.map((row) => ({
+          ...row,
+          verifyState: states.get(row.streamIndex) ?? "unknown",
+        }));
+        pstreamRows = settled
+          .filter((row) => row.verifyState !== "dead")
+          .sort((a, b) => sourceRank(a.verifyState) - sourceRank(b.verifyState));
         pstreamUnavailable = resolved.length - pstreamRows.length;
       } catch {
         if (cancelled || generation !== pstreamRowsGeneration) return;
-        pstreamRows = [];
-        pstreamUnavailable = resolved.length;
+        // No answer is not proof of death. Keep the rows playable as unknown.
+        pstreamRows = resolved.map((row) => ({ ...row, verifyState: "unknown" }));
+        pstreamUnavailable = 0;
       }
       pstreamRowsStatus = "ready";
     } catch {
@@ -2682,6 +2699,8 @@
                             {pstreamRowLabel(row)}
                             {#if row.verifyState === "checking"}
                               <span class="source-checking" role="status">Checking</span>
+                            {:else if row.verifyState === "unknown"}
+                              <span class="source-maywork" title="Not verified in time. It may still play.">May work</span>
                             {/if}
                           </span>
                           <span class="source-line2">
@@ -2689,6 +2708,9 @@
                               ? `Subtitles (${row.captionCount})`
                               : "No subtitles"}
                           </span>
+                          {#if row.verifyState === "unknown"}
+                            <span class="source-line3">Not verified in time. It may still play.</span>
+                          {/if}
                         </span>
                       </button>
                     {/each}
@@ -3280,6 +3302,19 @@
     font-size: 10px;
     font-weight: 600;
     animation: source-checking-pulse 1400ms ease-in-out infinite;
+  }
+
+  .source-maywork {
+    margin-left: 6px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .source-line3 {
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.4;
   }
 
   .menu-unavailable {

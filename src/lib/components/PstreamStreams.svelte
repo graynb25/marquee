@@ -11,6 +11,8 @@
     type ExtensionVerifyResult,
     type PstreamPickerGroup,
     type PstreamPickerStream,
+    type PstreamVerifyState,
+    verifyRowState,
   } from "../api";
   import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
@@ -96,8 +98,22 @@
 
   const desktop = $derived(isTauri());
   const visibleStreams = $derived(
-    groups.flatMap((group) =>
-      group.streams.filter((item) => item.verifyState !== "dead"),
+    groups
+      .flatMap((group) => group.streams.filter((item) => item.verifyState !== "dead"))
+      .sort((a, b) => verifyRank(a.verifyState) - verifyRank(b.verifyState)),
+  );
+  const aliveCount = $derived(
+    groups.reduce(
+      (total, group) =>
+        total + group.streams.filter((item) => item.verifyState === "alive").length,
+      0,
+    ),
+  );
+  const unknownCount = $derived(
+    groups.reduce(
+      (total, group) =>
+        total + group.streams.filter((item) => item.verifyState === "unknown").length,
+      0,
     ),
   );
   const deadCount = $derived(
@@ -157,6 +173,14 @@
 
   function rowTitle(item: PstreamPickerStream): string {
     return item.qualityLabel?.trim() || pstreamQualityLabel(item);
+  }
+
+  /** Alive first, then rows still checking, then unknown. Dead rows are hidden. */
+  function verifyRank(state: PstreamPickerStream["verifyState"]): number {
+    if (state === "alive") return 0;
+    if (state === "checking") return 1;
+    if (state === "unknown") return 2;
+    return 3;
   }
 
   function embedsFrom(list: PstreamPickerGroup[]): PlayableEmbed[] {
@@ -276,13 +300,17 @@
     await Promise.all(checking.map((slot) => verifySlot(current, slot)));
   }
 
-  function applyVerification(extensionId: string, alive: Set<number>): void {
+  function applyVerification(
+    extensionId: string,
+    states: Map<number, PstreamVerifyState>,
+  ): void {
     // Update the live state group, not the slot's pre-state object. The page
     // renders this array, so the badge and the hidden rows follow it.
     const live = groups.find((group) => group.extensionId === extensionId);
     if (!live) return;
     for (const stream of live.streams) {
-      stream.verifyState = alive.has(stream.streamIndex) ? "alive" : "dead";
+      // No answer means not proven. Such a row stays visible as unknown.
+      stream.verifyState = states.get(stream.streamIndex) ?? "unknown";
     }
   }
 
@@ -301,12 +329,13 @@
       if (current !== seq) return;
       applyVerification(
         group.extensionId,
-        new Set(result.results.filter((row) => row.alive).map((row) => row.index)),
+        new Map(result.results.map((row) => [row.index, verifyRowState(row)])),
       );
     } catch {
-      // Without an answer a row cannot be proven to work, so it is not served.
+      // No answer is not proof of death. Keep the rows as unknown so an
+      // unverified source can still be tried instead of being hidden.
       if (current !== seq) return;
-      applyVerification(group.extensionId, new Set());
+      applyVerification(group.extensionId, new Map());
     } finally {
       if (current !== seq) return;
       slot.verify = "done";
@@ -425,9 +454,14 @@
   }
 
   function firstPlayableRow(resolved: ResolveSnapshot): PlayableRow | null {
-    const stream = resolved.groups
-      .flatMap((group) => group.streams)
-      .find((item) => item.verifyState !== "dead");
+    const streams = resolved.groups.flatMap((group) => group.streams);
+    // An alive row was proved. When none is alive, an unknown row may still
+    // play, so try it before giving up. The player's fallback covers a dead
+    // one. A checking row is only a safety net; settle waits for all probes.
+    const stream =
+      streams.find((item) => item.verifyState === "alive") ??
+      streams.find((item) => item.verifyState === "unknown") ??
+      streams.find((item) => item.verifyState === "checking");
     if (stream) return { kind: "stream", item: stream };
     const embed = resolved.embeds.find((item) => item.canPlay);
     return embed ? { kind: "embed", item: embed } : null;
@@ -462,7 +496,9 @@
   }
 
   function groupStreams(group: PstreamPickerGroup): PstreamPickerStream[] {
-    return group.streams.filter((item) => item.verifyState !== "dead");
+    return group.streams
+      .filter((item) => item.verifyState !== "dead")
+      .sort((a, b) => verifyRank(a.verifyState) - verifyRank(b.verifyState));
   }
 
   function groupDead(group: PstreamPickerGroup): number {
@@ -471,7 +507,10 @@
 
   function groupSettled(group: PstreamPickerGroup): boolean {
     return group.streams.every(
-      (item) => item.verifyState === "alive" || item.verifyState === "dead",
+      (item) =>
+        item.verifyState === "alive" ||
+        item.verifyState === "unknown" ||
+        item.verifyState === "dead",
     );
   }
 
@@ -596,8 +635,8 @@
     </div>
   {:else}
     <p class="pstream-meta">
-      <strong class="pstream-total num">{visibleStreams.length}</strong>
-      {visibleStreams.length === 1 ? "stream" : "streams"} · <span class="num">{proxyCount}</span> via proxy · <span class="num">{subtitleCount}</span> with subtitles · <span class="num">{embeds.length}</span> source {embeds.length === 1 ? "link" : "links"}{#if deadCount > 0} · <span class="num">{deadCount}</span> unavailable{/if}
+      <strong class="pstream-total num">{aliveCount + unknownCount}</strong>
+      {aliveCount + unknownCount === 1 ? "stream" : "streams"} · <span class="num">{proxyCount}</span> via proxy · <span class="num">{subtitleCount}</span> with subtitles · <span class="num">{embeds.length}</span> source {embeds.length === 1 ? "link" : "links"} · <span class="num">{aliveCount}</span> verified · <span class="num">{unknownCount}</span> may work{#if deadCount > 0} · <span class="num">{deadCount}</span> unavailable{/if}
     </p>
     {#each failures as failure (failure.extensionId)}
       <p class="pstream-warning" role="status">
@@ -635,9 +674,14 @@
                     {/if}
                     {#if item.verifyState === "checking"}
                       <span class="tag checking" role="status">Checking</span>
+                    {:else if item.verifyState === "unknown"}
+                      <span class="tag may-work">May work</span>
                     {/if}
                     <span class="tag handoff-note">Plays in Marquee</span>
                   </span>
+                  {#if item.verifyState === "unknown"}
+                    <span class="pstream-unverified">Not verified in time. It may still play; the player falls back after 30 seconds if it does not.</span>
+                  {/if}
                 </div>
                 <button
                   class="button-line pstream-open"
@@ -647,7 +691,9 @@
                   aria-label={`Play ${rowTitle(item)} from ${item.sourceLabel} in Marquee`}
                   title={item.verifyState === "checking"
                     ? "This source is being checked. It plays once the check answers."
-                    : "Play this P-Stream file in Marquee. Proxy streams never expose headers to the page."}
+                    : item.verifyState === "unknown"
+                      ? "Not verified in time. Play it anyway. If it fails, the player falls back after 30 seconds."
+                      : "Play this P-Stream file in Marquee. Proxy streams never expose headers to the page."}
                 >
                   <Icon name="play" size={14} />
                   <span>Play</span>
@@ -659,8 +705,8 @@
           <div class="pstream-empty">
             <span class="empty-icon" aria-hidden="true"><Icon name="alert" size={18} /></span>
             <div>
-              <h4>{group.extensionName} sources did not answer</h4>
-              <p>Every file this package found for this title is unavailable right now. No source was served. Try another episode, or use an official handoff below.</p>
+              <h4>{group.extensionName} sources unavailable</h4>
+              <p>Every file this package found for this title failed its check. No source was served. Try another episode, or use an official handoff below.</p>
             </div>
           </div>
         {/if}
@@ -905,6 +951,21 @@
     border-color: var(--line-strong);
     color: var(--muted);
     animation: checking-pulse 1400ms ease-in-out infinite;
+  }
+
+  .tag.may-work {
+    border-color: var(--line-strong);
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
+  .pstream-unverified {
+    flex-basis: 100%;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.5;
   }
 
   .pstream-group + .pstream-group {

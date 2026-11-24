@@ -15,17 +15,22 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Added
 
-- Source verification serves only working P-Stream rows. `extension_verify`
-  takes ids only, re-runs the package resolve in Rust and probes every returned
-  file row server side. Headered and proxy rows go through the loopback proxy
-  so their headers and playlist rewrite apply, headerless HLS fetches direct
-  and MP4 asks for one byte. A row gets five seconds, four run at once and the
-  whole check ends inside twelve seconds. Results cache for 120 seconds and
-  clear when a package is removed. The picker and the player's Source menu show
-  a Checking badge while a row is probed, hide dead rows behind one
-  "sources unavailable right now" line, and name the package when all of its
-  sources fail. No URL, header or upstream body crosses the bridge or reaches a
-  log.
+- Source verification separates proved working rows from rows that were not
+  answered in time. `extension_verify` takes ids only, re-runs the package
+  resolve in Rust and probes every returned file row server side. Headered and
+  proxy rows go through the loopback proxy so their headers and playlist rewrite
+  apply, headerless HLS and MP4 fetch direct with a browser user agent. MP4 asks
+  for one byte first and retries as a plain GET when a host answers a Range with
+  403, 416 or 5xx. A row gets eight seconds, four run at once, and the twelve
+  second budget only stops new probes from starting. A timeout or an unprobed
+  row ends unknown, never dead, and is kept visible after the alive rows with a
+  May work badge and an honest note. Only a status, a connection error or a body
+  that is not media marks a row dead. The picker and the player's Source menu
+  share that ordering and the three states, count alive, may work and hidden
+  dead rows, and autoplay picks the first alive row or the first unknown one
+  when no alive row exists. Results cache for 120 seconds unless a row was
+  unknown, and clear when a package is removed. No URL, header or upstream body
+  crosses the bridge or reaches a log.
 
 - The player has a real quality menu for Jellyfin, Plex and P-Stream sources.
   Jellyfin and Plex list the plan variants and switch them client side. P-Stream
@@ -96,6 +101,17 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Fixed
 
+- Verification no longer hides working sources when the whole check passes its
+  twelve second budget. The old code collected all probes into one future and
+  threw the batch away when the budget fired, so rows that had already answered
+  alive were reported dead along with the ones still queued. Answers are now
+  written to the result as each probe settles, the budget only stops new probes
+  from starting, and slow or unprobed rows end unknown instead of dead. A
+  range-hostile MP4 host that answers a one byte Range with 403, 416 or 5xx but
+  serves a plain GET falls back and stays alive, and direct probes send a
+  browser user agent so a host does not reject them for looking like a bot. Mock
+  tests cover the slow probe, the Range fallback, a genuine 404, the budget
+  boundary and the alive-then-unknown autoplay pick.
 - Episode autoplay no longer plays a previous query's first row. Each autoplay
   token now owns the resolve it started and waits for that resolve to finish
   verification before choosing a row from a snapshot copied after the answer.

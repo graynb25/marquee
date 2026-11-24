@@ -30,12 +30,37 @@ const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_QUERY_BYTES: usize = 200;
 const MAX_ARG_ID_BYTES: usize = 2048;
 
-/// Source verification budgets. A row gets five seconds, four rows run at
-/// once and the whole call is done inside twelve seconds.
-const VERIFY_PER_ROW_TIMEOUT: Duration = Duration::from_secs(5);
+/// Source verification budgets. A row gets eight seconds and four run at once.
+/// The twelve second budget stops new probes from starting; it never turns a
+/// slow or unprobed row into a dead one.
+const VERIFY_PER_ROW_TIMEOUT: Duration = Duration::from_secs(8);
 const VERIFY_TOTAL_BUDGET: Duration = Duration::from_secs(12);
 const VERIFY_CONCURRENCY: usize = 4;
 const VERIFY_CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// The wire keeps `alive` plus a safe detail string. An unknown row is the one
+/// whose detail is exactly this token. Status numbers, connection errors and
+/// body sniff failures stay dead.
+const VERIFY_UNKNOWN_DETAIL: &str = "unverified";
+
+/// The three states the picker and the player share. An unknown row is kept and
+/// offered after the alive rows: it was not answered in time, not proven dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyState {
+    Alive,
+    Unknown,
+    Dead,
+}
+
+fn verify_state(row: &ExtVerifyRow) -> VerifyState {
+    if row.alive {
+        VerifyState::Alive
+    } else if row.detail.as_deref() == Some(VERIFY_UNKNOWN_DETAIL) {
+        VerifyState::Unknown
+    } else {
+        VerifyState::Dead
+    }
+}
 
 type VerifyKey = (String, i64, String, i64, i64);
 
@@ -1170,6 +1195,15 @@ async fn verify_targets(
     let result = probe_targets(proxy, targets, per_row, total, concurrency).await;
     let mut guard = cache.lock().await;
     guard.remove(&key);
+    // A row that was not verified in time must be tried again on the next
+    // open. Caching an unknown answer would keep it from ever being proven.
+    if result
+        .results
+        .iter()
+        .any(|row| verify_state(row) == VerifyState::Unknown)
+    {
+        return result;
+    }
     guard.insert(
         key,
         CachedVerify {
@@ -1180,9 +1214,11 @@ async fn verify_targets(
     result
 }
 
-/// Four probes at a time, five seconds each, twelve seconds overall. A row
-/// that never gets a result inside the overall budget reports dead with
-/// `timeout`, so the page can always finish its checking state.
+/// Four probes at a time, eight seconds each. The twelve second budget only
+/// stops new probes from starting: a row is checked as soon as a worker is
+/// free, and its answer is written to the result the moment it settles. Rows
+/// that never start are unknown, never dead. Completed answers are never
+/// discarded by a budget boundary.
 async fn probe_targets(
     proxy: &Arc<PstreamProxy>,
     targets: Vec<ProbeTarget>,
@@ -1194,53 +1230,46 @@ async fn probe_targets(
         .iter()
         .map(|target| (target.index, target.kind.clone()))
         .collect();
+    let started = Instant::now();
     let probes = targets.into_iter().map(|target| {
         let proxy = Arc::clone(proxy);
         async move {
-            let outcome = match target.url {
-                Some(url) => {
-                    proxy
-                        .probe(
-                            &url,
-                            &target.headers,
-                            target.needs_proxy,
-                            target.probe_kind,
-                            per_row,
-                        )
-                        .await
+            let outcome = if started.elapsed() >= total {
+                crate::ext::pstream_proxy::ProbeOutcome::unknown("budget")
+            } else {
+                match target.url {
+                    Some(url) => {
+                        proxy
+                            .probe(
+                                &url,
+                                &target.headers,
+                                target.needs_proxy,
+                                target.probe_kind,
+                                per_row,
+                            )
+                            .await
+                    }
+                    None => crate::ext::pstream_proxy::ProbeOutcome::dead("invalid row"),
                 }
-                None => crate::ext::pstream_proxy::ProbeOutcome {
-                    alive: false,
-                    detail: Some("invalid row".to_string()),
-                },
             };
             (target.index, outcome)
         }
     });
-    let running = futures_util::stream::iter(probes).buffer_unordered(concurrency);
-    let completed = tokio::time::timeout(total, running.collect::<Vec<_>>()).await;
+    let mut running = futures_util::stream::iter(probes).buffer_unordered(concurrency);
     let mut rows: Vec<ExtVerifyRow> = Vec::new();
-    let mut seen = HashSet::new();
-    if let Ok(done) = completed {
-        for (index, outcome) in done {
-            seen.insert(index);
-            rows.push(ExtVerifyRow {
-                index,
-                kind: kinds.get(&index).cloned().unwrap_or_default(),
-                alive: outcome.alive,
-                detail: outcome.detail,
-            });
-        }
-    }
-    for (index, kind) in kinds {
-        if !seen.contains(&index) {
-            rows.push(ExtVerifyRow {
-                index,
-                kind,
-                alive: false,
-                detail: Some("timeout".to_string()),
-            });
-        }
+    while let Some((index, outcome)) = running.next().await {
+        let alive = outcome.is_alive();
+        let detail = if outcome.state == crate::ext::pstream_proxy::ProbeState::Unknown {
+            Some(VERIFY_UNKNOWN_DETAIL.to_string())
+        } else {
+            outcome.detail
+        };
+        rows.push(ExtVerifyRow {
+            index,
+            kind: kinds.get(&index).cloned().unwrap_or_default(),
+            alive,
+            detail,
+        });
     }
     rows.sort_by_key(|row| row.index);
     ExtVerifyResult {
@@ -2883,12 +2912,12 @@ globalThis.marquee = {
             4,
         )
         .await;
-        assert!(!result.results[0].alive);
+        assert_eq!(verify_state(&result.results[0]), VerifyState::Dead);
         assert_eq!(result.results[0].detail.as_deref(), Some("status 404"));
     }
 
     #[tokio::test]
-    async fn verify_reports_a_slow_probe_dead_with_timeout() {
+    async fn verify_reports_a_slow_probe_unknown_not_dead() {
         use crate::jellyfin::mock::{MockJellyfin, Reply};
 
         let mock = MockJellyfin::start(|_| {
@@ -2918,8 +2947,50 @@ globalThis.marquee = {
             4,
         )
         .await;
-        assert!(!result.results[0].alive);
-        assert_eq!(result.results[0].detail.as_deref(), Some("timeout"));
+        assert_eq!(verify_state(&result.results[0]), VerifyState::Unknown);
+        assert_eq!(result.results[0].detail.as_deref(), Some("unverified"));
+    }
+
+    /// A host that rejects a one byte Range with 403 serves the same file to a
+    /// plain GET. The probe must fall back and keep the row alive.
+    #[tokio::test]
+    async fn verify_range_hostile_mp4_falls_back_to_a_plain_get() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|request| {
+            if request.headers.contains_key("range") {
+                Reply::status(403)
+            } else {
+                Reply::bytes(200, "video/mp4", vec![0, 1, 2, 3])
+            }
+        });
+        let target = verify_target(
+            0,
+            mock_url(&mock, "film.mp4"),
+            Vec::new(),
+            false,
+            ProbeKind::Mp4,
+        );
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            vec![target],
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            4,
+        )
+        .await;
+        assert_eq!(verify_state(&result.results[0]), VerifyState::Alive);
+        let requests = mock.requests();
+        assert!(requests.iter().any(|r| r.headers.contains_key("range")));
+        assert!(requests.iter().any(|r| !r.headers.contains_key("range")));
     }
 
     /// Eight slow rows with four workers: the peak in-flight count must stay
@@ -2975,15 +3046,15 @@ globalThis.marquee = {
         assert!(peak.load(Ordering::SeqCst) > 1, "probes did not overlap");
     }
 
-    /// The total budget wins over queued rows. Four rows finish, the next four
-    /// are reported dead with `timeout` when the twelve second path is scaled
-    /// down for the test.
+    /// The total budget stops new probes but keeps every answer it already
+    /// has. The first wave finishes alive; the queued wave reports unknown.
+    /// No row is flipped to dead by the budget boundary.
     #[tokio::test]
-    async fn verify_stops_queued_rows_at_the_total_budget() {
+    async fn verify_budget_never_flips_rows_to_dead() {
         use crate::jellyfin::mock::{MockJellyfin, Reply};
 
         let mock = MockJellyfin::start(|_| {
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(500));
             Reply::bytes(200, "video/mp4", vec![0, 1])
         });
         let targets = (0..8)
@@ -3009,19 +3080,56 @@ globalThis.marquee = {
             &Arc::new(PstreamProxy::new()),
             targets,
             Duration::from_secs(3),
-            Duration::from_millis(800),
+            Duration::from_millis(300),
             VERIFY_CONCURRENCY,
         )
         .await;
         assert_eq!(result.results.len(), 8);
-        let timed_out = result
+        let alive = result
             .results
             .iter()
-            .filter(|row| row.detail.as_deref() == Some("timeout"))
+            .filter(|row| verify_state(row) == VerifyState::Alive)
             .count();
-        assert!(
-            timed_out >= 1,
-            "the total budget never cut a queued row off"
+        let unknown = result
+            .results
+            .iter()
+            .filter(|row| verify_state(row) == VerifyState::Unknown)
+            .count();
+        let dead = result
+            .results
+            .iter()
+            .filter(|row| verify_state(row) == VerifyState::Dead)
+            .count();
+        assert_eq!(alive, 4, "the finished wave must stay alive");
+        assert_eq!(unknown, 4, "the queued wave must end unknown");
+        assert_eq!(dead, 0, "the budget must never prove a row dead");
+    }
+
+    /// Autoplay picks the first alive row, then the first unknown row. A dead
+    /// row is never chosen while either of the others exists.
+    #[cfg(test)]
+    fn first_playable(states: &[VerifyState]) -> Option<usize> {
+        states
+            .iter()
+            .position(|state| *state == VerifyState::Alive)
+            .or_else(|| {
+                states
+                    .iter()
+                    .position(|state| *state == VerifyState::Unknown)
+            })
+    }
+
+    #[test]
+    fn autoplay_pick_prefers_alive_then_unknown() {
+        assert_eq!(first_playable(&[]), None);
+        assert_eq!(first_playable(&[VerifyState::Dead]), None);
+        assert_eq!(
+            first_playable(&[VerifyState::Dead, VerifyState::Unknown, VerifyState::Alive,]),
+            Some(2)
+        );
+        assert_eq!(
+            first_playable(&[VerifyState::Dead, VerifyState::Unknown]),
+            Some(1)
         );
     }
 

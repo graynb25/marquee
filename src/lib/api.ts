@@ -902,8 +902,11 @@ export interface PstreamPickerStream {
   extensionId: string;
   extensionName: string;
   streamIndex: number;
-  /** Set once the server side probe answers. Dead rows are never served. */
-  verifyState?: "checking" | "alive" | "dead";
+  /**
+   * Checking until the probe answers, then alive, unknown or dead. Unknown
+   * rows stay visible after the alive rows; dead rows are hidden.
+   */
+  verifyState?: "checking" | PstreamVerifyState;
 }
 
 export interface PstreamPickerGroup {
@@ -947,6 +950,8 @@ export interface ExtensionVerifyInput {
   imdbId?: string | null;
 }
 
+export type PstreamVerifyState = "alive" | "unknown" | "dead";
+
 export interface ExtensionVerifyRow {
   index: number;
   kind: "mp4" | "hls";
@@ -957,6 +962,17 @@ export interface ExtensionVerifyRow {
 export interface ExtensionVerifyResult {
   results: ExtensionVerifyRow[];
   verifiedAt: number;
+}
+
+/**
+ * Rust stores an unanswered row as `unverified` detail with `alive: false`.
+ * A timeout and a row the total budget never started are both unknown: they
+ * stay visible and may still play. Only a status, a connection error or a body
+ * sniff failure is dead.
+ */
+export function verifyRowState(row: ExtensionVerifyRow): PstreamVerifyState {
+  if (row.alive) return "alive";
+  return row.detail === "unverified" ? "unknown" : "dead";
 }
 
 export interface ExtensionProgressInput {
