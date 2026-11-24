@@ -76,6 +76,18 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Fixed
 
+- The P-Stream loopback proxy stays up for the whole playback session. Its
+  shutdown sender was dropped as soon as the server started, so the graceful
+  shutdown signal resolved at once and the loopback port closed before the first
+  playlist or caption request. Proxied HLS rows failed the playlist probe and
+  caption fetches failed silently, which is why a row promising subtitles showed
+  "No subtitles for this source." The sender now lives as long as the proxy. A
+  mock-proxy test proves the full chain: a signed youplex-shaped playlist and its
+  variant, segment and caption URLs rewrite to loopback URLs, a GET reaches the
+  mock with the complete nested query target intact, the stored referer arrives
+  upstream on every fetch, and a proxied SRT comes back as WebVTT. Caption fetches
+  now run in parallel with `Promise.allSettled` and the CC control shows honest
+  loading and failed states while its menu lists the promised rows.
 - P-Stream HLS rows now route through the loopback proxy. The youplex pack sets
   a referer header on HLS rows, so the row needs the proxy and the playlist and
   its segments are rewritten server-side where CORS does not apply. MP4 rows

@@ -52,6 +52,7 @@ pub struct PstreamProxy {
     entries: Arc<Mutex<HashMap<String, ProxyEntry>>>,
     base: RwLock<Option<ProxyBase>>,
     permits: Arc<tokio::sync::Semaphore>,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl PstreamProxy {
@@ -68,6 +69,7 @@ impl PstreamProxy {
             entries: Arc::new(Mutex::new(HashMap::new())),
             base: RwLock::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
+            shutdown: Mutex::new(None),
         }
     }
 
@@ -130,7 +132,10 @@ impl PstreamProxy {
                 })
                 .await;
         });
-        let _ = shutdown;
+        // Keep the sender alive for the lifetime of the proxy. Dropping it
+        // here would resolve the graceful-shutdown signal at once and the
+        // loopback server would close before the first playlist request.
+        *self.shutdown.lock().await = Some(shutdown);
         {
             let mut guard = self.base.write().await;
             *guard = Some(ProxyBase {
@@ -827,6 +832,211 @@ mod tests {
         assert_eq!(cleaned.len(), 2);
         assert!(cleaned.iter().all(|(name, _)| name != "x-evil"));
         assert!(cleaned.iter().all(|(_, value)| !value.contains('\n')));
+    }
+
+    fn youplex_param(path: &str, name: &str) -> Option<String> {
+        let query = path.split_once('?')?.1;
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    fn encode_once(value: &str) -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    }
+
+    const REFERER: &str = "https://api.youplex.site/";
+
+    fn youplex_query(target: &str) -> String {
+        format!(
+            "url={}&ref=https%3A%2F%2Fyouplex.site%2F&direct=true&exp=1732384800&sig=a1b2c3d4",
+            encode_once(target)
+        )
+    }
+
+    /// A mock that answers the signed youplex proxy shape. The playlist it
+    /// returns names its variants and segments with relative `proxy?url=...`
+    /// URLs whose `url` value is a target carrying its own query string. The
+    /// target is already percent encoded once; embedding it in the outer `url`
+    /// parameter encodes it a second time, just like the live proxy.
+    #[tokio::test]
+    async fn pstream_proxy_rewrites_nested_queries_and_plays_hls_segments() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        // This target is itself a youplex proxy URL with a full query string.
+        // Its own values are encoded once, so the outer `url` carries %253A.
+        let inner = "https://api.youplex.site/proxy?url=https%3A%2F%2Fcs.cno.global%2Fhls%2Fseg0.ts&ref=https%3A%2F%2Fyouplex.site%2F&direct=true&exp=1732384800&sig=a1b2c3d4";
+        assert!(youplex_query(inner).contains("%253A"));
+
+        let mock = MockJellyfin::start(move |request| {
+            let target = youplex_param(&request.path, "url").unwrap_or_default();
+            if target.contains("master.m3u8") {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nproxy?{}\n",
+                    youplex_query("https://cs.cno.global/hls/720.m3u8")
+                );
+                Reply::bytes_with_headers(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    body.into_bytes(),
+                    vec![],
+                )
+            } else if target.contains("720.m3u8") {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.000,\nproxy?{}\n",
+                    youplex_query(inner)
+                );
+                Reply::bytes_with_headers(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    body.into_bytes(),
+                    vec![],
+                )
+            } else {
+                Reply::bytes(200, "video/mp2t", vec![0, 1, 2, 3])
+            }
+        });
+        let playlist_url = Url::parse(&format!(
+            "{}/proxy?{}",
+            mock.base_url().as_str().trim_end_matches('/'),
+            youplex_query("https://cs.cno.global/hls/master.m3u8")
+        ))
+        .expect("playlist url");
+        let proxy = PstreamProxy::new();
+        let id = proxy.register(
+            playlist_url,
+            vec![("referer".to_string(), REFERER.to_string())],
+        );
+        let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
+
+        let client = reqwest::Client::new();
+        let response = client.get(&loopback).send().await.expect("playlist fetch");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.expect("playlist body");
+        assert!(body.starts_with("#EXTM3U"), "playlist body: {body}");
+        assert!(
+            body.contains("/pstream/"),
+            "variant was not rewritten: {body}"
+        );
+        assert!(!body.contains("youplex.site"), "upstream leaked: {body}");
+        let rewritten_variant = body
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("http://127.0.0.1"))
+            .expect("rewritten variant url");
+        let variant_response = client
+            .get(rewritten_variant)
+            .send()
+            .await
+            .expect("variant fetch");
+        let variant_body = variant_response.text().await.expect("variant body");
+        assert!(variant_body.starts_with("#EXTM3U"));
+        assert!(
+            !variant_body.contains("youplex.site"),
+            "segment leaked: {variant_body}"
+        );
+        let rewritten_segment = variant_body
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("http://127.0.0.1"))
+            .expect("rewritten segment url");
+
+        let segment = client
+            .get(rewritten_segment)
+            .send()
+            .await
+            .expect("segment fetch")
+            .bytes()
+            .await
+            .expect("segment bytes");
+        assert_eq!(segment.as_ref(), &[0, 1, 2, 3]);
+
+        let requests = mock.requests();
+        let variant_request = requests
+            .iter()
+            .find(|request| {
+                youplex_param(&request.path, "url").as_deref()
+                    == Some("https://cs.cno.global/hls/720.m3u8")
+            })
+            .expect("upstream variant request carried the full target");
+        assert_eq!(
+            variant_request.headers.get("referer").map(String::as_str),
+            Some(REFERER),
+            "the stored referer must reach the upstream variant fetch"
+        );
+        let upstream = requests
+            .iter()
+            .find(|request| youplex_param(&request.path, "url").as_deref() == Some(inner))
+            .expect("upstream segment request carried the full target");
+        assert_eq!(
+            upstream.headers.get("referer").map(String::as_str),
+            Some(REFERER),
+            "the stored referer must reach the upstream segment fetch"
+        );
+        let playlist = requests
+            .iter()
+            .find(|request| {
+                youplex_param(&request.path, "url").as_deref()
+                    == Some("https://cs.cno.global/hls/master.m3u8")
+            })
+            .expect("upstream playlist request");
+        assert_eq!(
+            playlist.headers.get("referer").map(String::as_str),
+            Some(REFERER),
+            "the stored referer must reach the upstream playlist fetch"
+        );
+    }
+
+    /// The caption route shares the proxy. A proxied SRT with nested query
+    /// parameters must come back as WebVTT, and the upstream must see the full
+    /// target and the stored referer.
+    #[tokio::test]
+    async fn pstream_proxy_converts_caption_with_nested_query() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let srt_target = "https://api.youplex.site/proxy?url=https%3A%2F%2Fcdn.example.com%2Ffilm.srt&ref=https%3A%2F%2Fyouplex.site%2F&direct=true&exp=1732384800&sig=a1b2c3d4";
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let expected = srt_target.to_string();
+        let mock = MockJellyfin::start(move |request| {
+            assert_eq!(
+                youplex_param(&request.path, "url").as_deref(),
+                Some(expected.as_str())
+            );
+            Reply::bytes(200, "text/plain", srt.as_bytes().to_vec())
+        });
+        let caption_url = Url::parse(&format!(
+            "{}/proxy?{}",
+            mock.base_url().as_str().trim_end_matches('/'),
+            youplex_query(srt_target)
+        ))
+        .expect("caption url");
+        let proxy = PstreamProxy::new();
+        let id = proxy.register(
+            caption_url,
+            vec![("referer".to_string(), REFERER.to_string())],
+        );
+        let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
+
+        let response = reqwest::Client::new()
+            .get(&loopback)
+            .send()
+            .await
+            .expect("caption fetch");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.expect("caption body");
+        assert!(body.starts_with("WEBVTT"), "caption body: {body}");
+        assert!(body.contains("00:00:01.000 --> 00:00:02.000 line:85%"));
+
+        let requests = mock.requests();
+        let upstream = requests
+            .iter()
+            .find(|request| youplex_param(&request.path, "url").as_deref() == Some(srt_target))
+            .expect("upstream caption request carried the full target");
+        assert_eq!(
+            upstream.headers.get("referer").map(String::as_str),
+            Some(REFERER),
+            "the stored referer must reach the upstream caption fetch"
+        );
     }
 
     #[test]

@@ -132,6 +132,7 @@
   let subtitleMenuOpen = $state(false);
   let subtitleId = $state("off");
   let subtitleTracks = $state<PlaybackSubtitle[]>([]);
+  let subtitleStatus = $state<"idle" | "loading" | "ready" | "failed">("idle");
   let subtitleUrls: string[] = [];
   let subtitleGeneration = 0;
   let lastTextSubtitleId = $state("");
@@ -223,6 +224,15 @@
   );
   const totalTime = $derived(duration > 0 ? duration : (plan?.durationSec ?? 0));
   const hasSubtitles = $derived(subtitleTracks.length > 0);
+  const planPromisedCaptions = $derived((plan?.subtitles.length ?? 0) > 0);
+  const subtitlesInteractive = $derived(
+    subtitleStatus === "ready" && hasSubtitles,
+  );
+  const subtitleMenuRows = $derived(
+    subtitleStatus === "loading" && subtitleTracks.length === 0
+      ? (plan?.subtitles ?? [])
+      : subtitleTracks,
+  );
   const variants = $derived(plan?.variants ?? []);
   const activeVariant = $derived(
     variants.find((variant) => variant.id === activeVariantId) ??
@@ -307,6 +317,12 @@
     return (
       subtitleTracks.find((track) => track.id === subtitleId)?.label ?? "Off"
     );
+  });
+  const subtitleHint = $derived.by(() => {
+    if (subtitleStatus === "loading") return "Subtitles are loading.";
+    if (subtitlesInteractive) return `Subtitles: ${subtitleLabel}`;
+    if (planPromisedCaptions) return "Subtitles did not load for this source.";
+    return "No subtitles for this source.";
   });
   const volumeIcon = $derived(
     muted || volume === 0 ? "volume-muted" : "volume",
@@ -779,7 +795,7 @@
   }
 
   async function toggleSubtitleMenu(): Promise<void> {
-    if (!hasSubtitles) return;
+    if (!hasSubtitles && subtitleStatus !== "loading") return;
     if (subtitleMenuOpen) {
       subtitleMenuOpen = false;
       subtitleButtonEl?.focus();
@@ -1701,6 +1717,7 @@
     for (const url of subtitleUrls) URL.revokeObjectURL(url);
     subtitleUrls = [];
     subtitleTracks = [];
+    subtitleStatus = "idle";
     subtitleId = "off";
   }
 
@@ -1716,37 +1733,31 @@
     clearSubtitleTracks();
     if (subtitles.length === 0) return;
     const generation = subtitleGeneration;
-    const loaded: PlaybackSubtitle[] = [];
-    for (const subtitle of subtitles) {
-      if (generation !== subtitleGeneration) {
-        revokeSubtitleUrls(loaded);
-        return;
-      }
-      if (subtitle.burnIn) {
-        // The server renders image subtitles into the transcode. There is no
-        // URL to fetch and no <track> to attach.
-        loaded.push(subtitle);
-        continue;
-      }
-      if (!subtitle.url) continue;
-      try {
+    subtitleStatus = "loading";
+    const results = await Promise.allSettled(
+      subtitles.map(async (subtitle): Promise<PlaybackSubtitle | null> => {
+        if (generation !== subtitleGeneration) return null;
+        if (subtitle.burnIn) {
+          // The server renders image subtitles into the transcode. There is no
+          // URL to fetch and no <track> to attach.
+          return subtitle;
+        }
+        if (!subtitle.url) return null;
         const response = await fetch(subtitle.url, {
           headers: { Accept: "text/vtt, */*" },
         });
-        if (!response.ok) continue;
+        if (!response.ok) return null;
         const text = await response.text();
-        if (generation !== subtitleGeneration) {
-          revokeSubtitleUrls(loaded);
-          return;
-        }
+        if (generation !== subtitleGeneration) return null;
         const url = URL.createObjectURL(
           new Blob([text], { type: "text/vtt;charset=utf-8" }),
         );
-        loaded.push({ ...subtitle, url });
-      } catch {
-        // A missing subtitle never blocks playback.
-      }
-    }
+        return { ...subtitle, url };
+      }),
+    );
+    const loaded = results.flatMap((result) =>
+      result.status === "fulfilled" && result.value ? [result.value] : [],
+    );
     if (generation !== subtitleGeneration) {
       revokeSubtitleUrls(loaded);
       return;
@@ -1755,6 +1766,7 @@
       .filter((item) => !item.burnIn && item.url)
       .map((item) => item.url);
     subtitleTracks = loaded;
+    subtitleStatus = loaded.length > 0 ? "ready" : "failed";
   }
 
   function applySubtitleSelection(id: string): void {
@@ -1822,6 +1834,7 @@
   }
 
   async function setSubtitle(id: string): Promise<void> {
+    if (subtitleStatus === "loading") return;
     const wasOpen = subtitleMenuOpen;
     subtitleMenuOpen = false;
     qualityMenuOpen = false;
@@ -1874,8 +1887,12 @@
 
   function toggleCaptionsByKeyboard(): void {
     const textTracks = subtitleTracks.filter((track) => !track.burnIn);
+    if (subtitleStatus === "loading") {
+      app.announce("Subtitles are loading.");
+      return;
+    }
     if (subtitleTracks.length === 0) {
-      app.announce("No subtitles for this source.");
+      app.announce(subtitleHint);
       return;
     }
     if (textTracks.length === 0 || burnInIsActive()) {
@@ -2662,13 +2679,11 @@
             <button
               class="control cc-control"
               bind:this={subtitleButtonEl}
-              aria-label={`Subtitles: ${subtitleLabel}`}
-              title={hasSubtitles
-                ? `Subtitles: ${subtitleLabel}`
-                : "No subtitles for this source."}
+              aria-label={subtitleHint}
+              title={subtitleHint}
               aria-haspopup="menu"
               aria-expanded={subtitleMenuOpen}
-              aria-disabled={!hasSubtitles}
+              aria-disabled={!subtitlesInteractive}
               onclick={() => void toggleSubtitleMenu()}
             >
               <Icon name="subtitles" size={20} />
@@ -2676,7 +2691,7 @@
                 <span class="cc-dot" aria-hidden="true"></span>
               {/if}
             </button>
-            {#if subtitleMenuOpen && hasSubtitles}
+            {#if subtitleMenuOpen && (hasSubtitles || subtitleStatus === "loading")}
               <div
                 class="menu cc-menu"
                 bind:this={subtitleMenuEl}
@@ -2694,6 +2709,7 @@
                   type="button"
                   role="menuitemradio"
                   aria-checked={subtitleId === "off"}
+                  aria-disabled={subtitleStatus === "loading"}
                   onclick={() => void setSubtitle("off")}
                 >
                   <span class="option-label">Off</span>
@@ -2703,13 +2719,14 @@
                     </span>
                   {/if}
                 </button>
-                {#each subtitleTracks as subtitle (subtitle.id)}
+                {#each subtitleMenuRows as subtitle (subtitle.id)}
                   <button
                     class="menu-option"
                     class:active={subtitleId === subtitle.id}
                     type="button"
                     role="menuitemradio"
                     aria-checked={subtitleId === subtitle.id}
+                    aria-disabled={subtitleStatus === "loading"}
                     onclick={() => void setSubtitle(subtitle.id)}
                   >
                     <span class="option-label">{subtitle.label}</span>
