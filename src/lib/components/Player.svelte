@@ -1,12 +1,47 @@
+<script module lang="ts">
+  export interface PstreamPlaybackContext {
+    titleId: string;
+    tmdbId: number | null;
+    type: "movie" | "series";
+    season: number | null;
+    episode: number | null;
+    imdbId: string | null;
+  }
+
+  let pstreamPlaybackContext: PstreamPlaybackContext | null = null;
+
+  /**
+   * The detail page writes the ids it used to query a package. The player reads
+   * them back by title id, so a row list loaded during playback is asked for
+   * with the same season, episode and IMDb id as the picker.
+   */
+  export function rememberPstreamPlaybackContext(
+    context: PstreamPlaybackContext,
+  ): void {
+    pstreamPlaybackContext = context;
+  }
+
+  export function pstreamPlaybackContextFor(
+    titleId: string,
+  ): PstreamPlaybackContext | null {
+    return pstreamPlaybackContext?.titleId === titleId
+      ? pstreamPlaybackContext
+      : null;
+  }
+</script>
+
 <script lang="ts">
   import type HlsType from "hls.js";
   import { onMount, tick } from "svelte";
+  import { cubicOut } from "svelte/easing";
   import {
     ApiCallError,
     apiErrorCode,
     describeApiError,
     extensionPlan,
     extensionProgressSet,
+    extensionRunPstream,
+    isOfflineError,
     mediaPlaybackOpen,
     mediaProgressSet,
     mediaTranscodeStop,
@@ -22,6 +57,7 @@
     type MediaPlaybackPlanOptions,
     type PlaybackPlan,
     type PlaybackSubtitle,
+    type PstreamPendingSelection,
   } from "../api";
   import { formatRuntime } from "../format";
   import { parseJellyfinItemId } from "../jellyfin";
@@ -38,17 +74,47 @@
 
   let { id }: { id: string } = $props();
 
+  interface PstreamMenuRow {
+    streamIndex: number;
+    extensionId: string;
+    sourceLabel: string;
+    kind: "mp4" | "hls";
+    needsProxy: boolean;
+    captionCount: number;
+  }
+
+  interface SwitchContext {
+    token: number;
+    row: PstreamMenuRow;
+    position: number;
+    wasPlaying: boolean;
+    previousPlan: PlaybackPlan;
+    previousVariantId: string;
+    previousSubtitle: PlaybackSubtitle | null;
+    previousEmbedIndex: number | null;
+    applied: boolean;
+  }
+
+  type PstreamRowsStatus = "idle" | "loading" | "ready" | "error";
+
+  const SWITCH_PLAN_TIMEOUT = Symbol("switch-plan-timeout");
+  const SWITCH_FIRST_FRAME_TIMEOUT = Symbol("switch-first-frame-timeout");
+  const SWITCH_MEDIA_ERROR = Symbol("switch-media-error");
+
   let status = $state<"loading" | "ready" | "error">("loading");
   let plan = $state<PlaybackPlan | null>(null);
   let planError = $state("");
   let planErrorCode = $state("");
   let planExternalUrl = $state("");
   let mediaError = $state("");
+  let mediaErrorTitle = $state("Playback stopped");
 
   let rootEl = $state<HTMLDivElement>();
   let videoEl = $state<HTMLVideoElement>();
   let qualityMenuEl = $state<HTMLDivElement>();
   let qualityButtonEl = $state<HTMLButtonElement>();
+  let subtitleMenuEl = $state<HTMLDivElement>();
+  let subtitleButtonEl = $state<HTMLButtonElement>();
   let playing = $state(false);
   let buffering = $state(true);
   let ended = $state(false);
@@ -65,10 +131,23 @@
   let subtitleTracks = $state<PlaybackSubtitle[]>([]);
   let subtitleUrls: string[] = [];
   let subtitleGeneration = 0;
+  let lastTextSubtitleId = $state("");
   let qualityMenuOpen = $state(false);
   let activeVariantId = $state("");
   let qualityNote = $state("");
+  let qualityNoteSpinner = $state(false);
   let resumeNote = $state("");
+
+  let pstreamSelection = $state<PstreamPendingSelection | null>(null);
+  let pstreamRows = $state<PstreamMenuRow[]>([]);
+  let pstreamRowsStatus = $state<PstreamRowsStatus>("idle");
+  let pstreamEmbedIndex = $state<number | null>(null);
+  let pstreamImdbId = $state<string | null>(null);
+  let switchBusy = $state(false);
+  let switchChain = $state(false);
+  let switchBufferVisible = $state(false);
+  let switchFrameSeen = $state(false);
+  let suppressSurfaceClick = false;
 
   let cancelled = false;
   let idleTimer: number | null = null;
@@ -86,6 +165,13 @@
   let hlsStartTimer: number | null = null;
   let transcodeStopSent = false;
   let planToken = 0;
+  let pstreamRowsGeneration = 0;
+  let switchToken = 0;
+  let switchContext: SwitchContext | null = null;
+  let switchBufferTimer: number | null = null;
+  let switchFrameTimer: number | null = null;
+  let switchSetup = false;
+  let variantSwitchPending = false;
 
   const isMediaServerPlan = $derived(
     Boolean(plan?.serverId && plan?.itemId),
@@ -127,19 +213,144 @@
       null,
   );
   const activeVariantUrl = $derived(activeVariant?.url ?? plan?.url ?? "");
-  const qualityBadge = $derived(
-    activeVariant?.height
-      ? activeVariant.height >= 2160
-        ? "4K"
-        : `${activeVariant.height}p`
-      : plan?.kind === "hls"
-        ? "HLS"
-        : "Q",
+  const pstreamPlanIndex = $derived.by(() => {
+    if (!plan?.itemId) return -1;
+    const parsed = parsePstreamItemId(plan.itemId);
+    return parsed?.streamIndex ?? -1;
+  });
+  const pstreamActiveRow = $derived(
+    pstreamEmbedIndex !== null
+      ? null
+      : (pstreamRows.find(
+          (row) =>
+            row.streamIndex === pstreamPlanIndex && row.kind === plan?.kind,
+        ) ?? null),
   );
-  const qualityLabel = $derived(activeVariant?.label ?? "Auto");
+  const pstreamExtension = $derived(pstreamExtensionName(plan));
+  const pstreamCurrentLabel = $derived.by(() => {
+    if (pstreamActiveRow) return pstreamRowLabel(pstreamActiveRow);
+    return `${pstreamExtension} ${(plan?.kind ?? "mp4").toUpperCase()}`;
+  });
+  const qualityBadge = $derived.by(() => {
+    if (switchBusy) return "...";
+    if (isPstreamPlan) {
+      if (
+        pstreamRows.length > 0 &&
+        pstreamPlanIndex >= 0 &&
+        pstreamPlanIndex < pstreamRows.length
+      ) {
+        return `${pstreamPlanIndex + 1} of ${pstreamRows.length}`;
+      }
+      return "Q";
+    }
+    if (activeVariant?.height) {
+      return activeVariant.height >= 2160 ? "4K" : `${activeVariant.height}p`;
+    }
+    return plan?.kind === "hls" ? "HLS" : "Q";
+  });
+  const qualityLabel = $derived.by(() => {
+    if (isPstreamPlan) {
+      return (
+        (pstreamActiveRow
+          ? pstreamRowLabel(pstreamActiveRow)
+          : activeVariant?.label) ?? "Source"
+      );
+    }
+    return activeVariant?.label ?? "Quality";
+  });
+  const qualityOptionsUnavailable = $derived(
+    !isPstreamPlan && variants.length === 0,
+  );
+  const qualityHint = $derived.by(() => {
+    if (!isPstreamPlan) {
+      return variants.length === 1 ? "This source has one quality." : "";
+    }
+    if (pstreamSelection === null) {
+      return "This title opened without source details. Go back and press Play again.";
+    }
+    if (pstreamRowsStatus === "idle" || pstreamRowsStatus === "loading") {
+      return "Reading source options.";
+    }
+    if (pstreamRowsStatus === "error") {
+      return "Source options could not load. Go back and press Play again.";
+    }
+    if (pstreamRows.length === 0) {
+      return "This package finds links only. Open the source link from the detail page.";
+    }
+    if (pstreamRows.length === 1) return "This source has one option.";
+    return "";
+  });
+  const pstreamHasProxy = $derived(
+    pstreamRows.some((row) => row.needsProxy),
+  );
+  const subtitleLabel = $derived.by(() => {
+    if (subtitleId === "off") return "Off";
+    return (
+      subtitleTracks.find((track) => track.id === subtitleId)?.label ?? "Off"
+    );
+  });
   const volumeIcon = $derived(
     muted || volume === 0 ? "volume-muted" : "volume",
   );
+
+  function pstreamExtensionName(activePlan: PlaybackPlan | null): string {
+    const suffix = " Pstream stream";
+    const label = activePlan?.licenseLabel ?? "";
+    if (label.endsWith(suffix)) return label.slice(0, -suffix.length);
+    return activePlan?.sourceName ?? "P-Stream";
+  }
+
+  function pstreamRowToken(row: PstreamMenuRow): string {
+    // The picker fields in this build carry no height or quality token, so the
+    // row names its kind. A quality field would replace this first.
+    return row.kind.toUpperCase();
+  }
+
+  function pstreamRowLabel(row: PstreamMenuRow): string {
+    const token = pstreamRowToken(row);
+    return row.sourceLabel ? `${row.sourceLabel} ${token}` : token;
+  }
+
+  function menuTransition(
+    _node: HTMLElement,
+    duration: number,
+  ): {
+    duration: number;
+    easing: (value: number) => number;
+    css: (value: number) => string;
+  } {
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    return {
+      duration: reduce ? 0 : duration,
+      easing: cubicOut,
+      css: (value: number) =>
+        `opacity: ${value}; transform: translateY(${(1 - value) * 6}px);`,
+    };
+  }
+
+  function menuIn(node: HTMLElement) {
+    return menuTransition(node, 160);
+  }
+
+  function menuOut(node: HTMLElement) {
+    return menuTransition(node, 120);
+  }
+
+  function chipFade(_node: HTMLElement) {
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    return {
+      duration: reduce ? 0 : 200,
+      css: (value: number) => `opacity: ${value};`,
+    };
+  }
+
+  function bufferFade(_node: HTMLElement) {
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    return {
+      duration: reduce ? 0 : 150,
+      css: (value: number) => `opacity: ${value};`,
+    };
+  }
 
   function formatTime(value: number): string {
     if (!Number.isFinite(value) || value < 0) value = 0;
@@ -332,6 +543,7 @@
     planErrorCode = "";
     planExternalUrl = "";
     mediaError = "";
+    mediaErrorTitle = "Playback stopped";
     serverStopped = false;
     transcodeStopSent = false;
     const request: MediaPlaybackPlanOptions = {
@@ -349,6 +561,29 @@
       if (pstreamForThisTitle) {
         takePendingPstreamSelection();
       }
+      // A replay or retry has no pending row to read. The selection that opened
+      // playback stays on the component so the same package and indices are
+      // planned again without a new detail page visit. After a row switch the
+      // current plan index wins, and the embed origin is the current one.
+      const storedPstream =
+        pstreamSelection !== null && pstreamSelection.titleId === id
+          ? {
+              ...pstreamSelection,
+              streamIndex:
+                pstreamPlanIndex >= 0
+                  ? pstreamPlanIndex
+                  : pstreamSelection.streamIndex,
+              embedIndex: pstreamEmbedIndex,
+            }
+          : null;
+      const pstreamSource =
+        pstreamForThisTitle && pendingPstream !== null
+          ? pendingPstream
+          : storedPstream;
+      if (pstreamForThisTitle && pendingPstream !== null) {
+        pstreamSelection = pendingPstream;
+        pstreamEmbedIndex = pendingPstream.embedIndex;
+      }
       let fetched: PlaybackPlan;
       if (stremioForThisTitle && pendingStremio !== null) {
         fetched = await stremioAddonPlan({
@@ -357,15 +592,15 @@
           streamIndex: pendingStremio.streamIndex,
           startPositionSec: options.startPositionSec ?? null,
         });
-      } else if (pstreamForThisTitle && pendingPstream !== null) {
+      } else if (pstreamSource) {
         fetched = await extensionPlan({
-          extensionId: pendingPstream.extensionId,
-          tmdbId: pendingPstream.tmdbId,
-          type: pendingPstream.type,
-          season: pendingPstream.season,
-          episode: pendingPstream.episode,
-          streamIndex: pendingPstream.streamIndex,
-          embedIndex: pendingPstream.embedIndex,
+          extensionId: pstreamSource.extensionId,
+          tmdbId: pstreamSource.tmdbId,
+          type: pstreamSource.type,
+          season: pstreamSource.season,
+          episode: pstreamSource.episode,
+          streamIndex: pstreamSource.streamIndex,
+          embedIndex: pstreamSource.embedIndex,
           startPositionSec: options.startPositionSec ?? null,
         });
       } else {
@@ -432,6 +667,13 @@
         videoEl.volume = volume;
         videoEl.muted = muted;
       }
+      if (
+        fetched.itemId?.startsWith("pstream:") &&
+        pstreamSelection !== null &&
+        pstreamRowsStatus === "idle"
+      ) {
+        void loadPstreamRows();
+      }
     } catch (caught) {
       if (cancelled || token !== planToken) return;
       planError = describeApiError(caught);
@@ -451,28 +693,186 @@
       "";
   }
 
-  function showQualityNote(message: string): void {
+  function showChip(message: string, duration = 3000, spinner = false): void {
     qualityNote = message;
+    qualityNoteSpinner = spinner;
     if (qualityTimer !== null) window.clearTimeout(qualityTimer);
+    qualityTimer = null;
+    if (duration <= 0) return;
     qualityTimer = window.setTimeout(() => {
       qualityNote = "";
+      qualityNoteSpinner = false;
       qualityTimer = null;
-    }, 3000);
+    }, duration);
+  }
+
+  function focusMenuSelection(menu: HTMLDivElement | undefined): void {
+    if (!menu) return;
+    const checked = menu.querySelector<HTMLElement>(
+      "[role='menuitemradio'][aria-checked='true']:not([aria-disabled='true'])",
+    );
+    const first = menu.querySelector<HTMLElement>(
+      "[role='menuitemradio']:not([aria-disabled='true'])",
+    );
+    (checked ?? first ?? menu).focus();
   }
 
   async function toggleQualityMenu(): Promise<void> {
-    qualityMenuOpen = !qualityMenuOpen;
+    if (switchBusy) return;
     if (qualityMenuOpen) {
-      subtitleMenuOpen = false;
+      qualityMenuOpen = false;
+      qualityButtonEl?.focus();
       wake();
-      await tick();
-      qualityMenuEl
-        ?.querySelector<HTMLButtonElement>("[aria-checked='true']")
-        ?.focus();
       return;
     }
+    subtitleMenuOpen = false;
+    qualityMenuOpen = true;
+    if (
+      isPstreamPlan &&
+      pstreamSelection !== null &&
+      pstreamRowsStatus === "idle"
+    ) {
+      void loadPstreamRows();
+    }
     wake();
-    qualityButtonEl?.focus();
+    await tick();
+    focusMenuSelection(qualityMenuEl);
+  }
+
+  async function toggleSubtitleMenu(): Promise<void> {
+    if (subtitleMenuOpen) {
+      subtitleMenuOpen = false;
+      subtitleButtonEl?.focus();
+      wake();
+      return;
+    }
+    qualityMenuOpen = false;
+    subtitleMenuOpen = true;
+    wake();
+    await tick();
+    focusMenuSelection(subtitleMenuEl);
+  }
+
+  function closeMenus(focusButton: boolean): void {
+    const qualityWasOpen = qualityMenuOpen;
+    const subtitleWasOpen = subtitleMenuOpen;
+    qualityMenuOpen = false;
+    subtitleMenuOpen = false;
+    if (focusButton) {
+      if (qualityWasOpen) qualityButtonEl?.focus();
+      else if (subtitleWasOpen) subtitleButtonEl?.focus();
+    }
+    wake();
+  }
+
+  function onDocumentPointerDown(event: PointerEvent): void {
+    if (!qualityMenuOpen && !subtitleMenuOpen) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (qualityMenuOpen) {
+      if (
+        qualityMenuEl?.contains(target) ||
+        qualityButtonEl?.contains(target)
+      ) {
+        return;
+      }
+    } else if (subtitleMenuOpen) {
+      if (
+        subtitleMenuEl?.contains(target) ||
+        subtitleButtonEl?.contains(target)
+      ) {
+        return;
+      }
+    }
+    suppressSurfaceClick = true;
+    window.setTimeout(() => {
+      suppressSurfaceClick = false;
+    }, 0);
+    closeMenus(true);
+  }
+
+  function onMenuKeydown(
+    event: KeyboardEvent,
+    menu: "quality" | "subtitle",
+  ): void {
+    if (event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (menu === "quality") {
+        qualityMenuOpen = false;
+        qualityButtonEl?.focus();
+      } else {
+        subtitleMenuOpen = false;
+        subtitleButtonEl?.focus();
+      }
+      wake();
+      return;
+    }
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const container = event.currentTarget;
+    if (!(container instanceof HTMLElement)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const items = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        "[role='menuitemradio']:not([aria-disabled='true'])",
+      ),
+    );
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    let next = index < 0 ? 0 : index;
+    if (event.key === "ArrowDown") {
+      next = index < 0 ? 0 : Math.min(items.length - 1, index + 1);
+    } else if (event.key === "ArrowUp") {
+      next = index < 0 ? items.length - 1 : Math.max(0, index - 1);
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = items.length - 1;
+    }
+    items[next]?.focus();
+  }
+
+  async function loadPstreamRows(): Promise<void> {
+    const selection = pstreamSelection;
+    if (!selection) {
+      pstreamRows = [];
+      pstreamRowsStatus = "ready";
+      return;
+    }
+    const generation = ++pstreamRowsGeneration;
+    pstreamRowsStatus = "loading";
+    try {
+      const result = await extensionRunPstream(selection.extensionId, {
+        tmdbId: selection.tmdbId,
+        type: selection.type,
+        season: selection.season,
+        episode: selection.episode,
+        imdbId: pstreamImdbId,
+      });
+      if (cancelled || generation !== pstreamRowsGeneration) return;
+      const sourceLabel = pstreamExtensionName(plan);
+      pstreamRows = result.pstreams.map((stream, index) => ({
+        streamIndex: index,
+        extensionId: selection.extensionId,
+        sourceLabel,
+        kind: stream.kind,
+        needsProxy: stream.needsProxy,
+        captionCount: stream.captions.length,
+      }));
+      pstreamRowsStatus = "ready";
+    } catch {
+      if (cancelled || generation !== pstreamRowsGeneration) return;
+      pstreamRows = [];
+      pstreamRowsStatus = "error";
+    }
   }
 
   async function selectVariant(id: string): Promise<void> {
@@ -498,26 +898,324 @@
     if (position > 0) void persist(false);
 
     mediaError = "";
+    mediaErrorTitle = "Playback stopped";
+    variantSwitchPending = true;
     ended = false;
     buffering = true;
     pendingResumeSec = position > 1 ? position : null;
     resumePlayPending = wasPlaying;
     autoPlayPending = false;
     activeVariantId = id;
-    showQualityNote(`Switched to ${target.label}`);
+    showChip(`Switched to ${target.label}`);
     wake();
 
     await tick();
     if (plan.kind !== "hls" && videoEl) videoEl.load();
   }
 
-  function cycleVariant(): void {
-    if (!plan || variants.length < 2) return;
+  function cycleQuality(): void {
+    if (switchChain) {
+      showChip("Hold on. The new option is still opening.");
+      return;
+    }
+    if (!plan) return;
+    if (isPstreamPlan) {
+      if (!pstreamSelection) {
+        app.announce(
+          "This title opened without source details. Go back and press Play again.",
+        );
+        return;
+      }
+      if (pstreamRowsStatus === "loading" || pstreamRowsStatus === "idle") {
+        return;
+      }
+      if (pstreamRowsStatus === "error") {
+        showChip("Source options could not load. Go back and press Play again.");
+        return;
+      }
+      if (pstreamRows.length === 0) {
+        app.announce(
+          "This package finds links only. Open the source link from the detail page.",
+        );
+        return;
+      }
+      if (pstreamRows.length === 1) {
+        showChip("This source has one option.");
+        return;
+      }
+      const index =
+        pstreamActiveRow === null
+          ? -1
+          : pstreamRows.findIndex(
+              (row) => row.streamIndex === pstreamActiveRow.streamIndex,
+            );
+      const next = pstreamRows[(index + 1) % pstreamRows.length];
+      if (next) void switchPstreamRow(next);
+      return;
+    }
+    if (variants.length === 0) {
+      app.announce("No quality options for this source.");
+      return;
+    }
+    if (variants.length === 1) {
+      showChip("This source has one quality.");
+      return;
+    }
     const index = variants.findIndex(
       (variant) => variant.id === activeVariantId,
     );
     const next = variants[(index + 1) % variants.length];
     if (next) void selectVariant(next.id);
+  }
+
+  function planWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(
+        () => reject(SWITCH_PLAN_TIMEOUT),
+        ms,
+      );
+      promise.then(
+        (value) => {
+          window.clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          window.clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  function finishSwitch(): void {
+    if (switchBufferTimer !== null) {
+      window.clearTimeout(switchBufferTimer);
+      switchBufferTimer = null;
+    }
+    if (switchFrameTimer !== null) {
+      window.clearTimeout(switchFrameTimer);
+      switchFrameTimer = null;
+    }
+    switchContext = null;
+    switchBusy = false;
+    switchChain = false;
+    switchSetup = false;
+    switchBufferVisible = false;
+    switchFrameSeen = false;
+  }
+
+  function switchAnnouncement(reason: unknown): string {
+    if (
+      reason === SWITCH_PLAN_TIMEOUT ||
+      reason === SWITCH_FIRST_FRAME_TIMEOUT ||
+      apiErrorCode(reason) === "EXT_TIMEOUT"
+    ) {
+      return "That option timed out. Still playing current option.";
+    }
+    if (isOfflineError(reason)) {
+      return "You are offline. Still playing current option.";
+    }
+    const code = apiErrorCode(reason);
+    if (
+      code === "EXT_DENIED" ||
+      code === "EXT_DISABLED" ||
+      code === "EXT_UNTRUSTED" ||
+      code === "EXT_CONSENT_REQUIRED"
+    ) {
+      return "That option was refused. Still playing current option.";
+    }
+    if (code === "EXT_INVALID") {
+      const message = describeApiError(reason);
+      if (/stream index/i.test(message)) {
+        return "That option is no longer listed. Still playing current option. Reopen the title to refresh the list.";
+      }
+      return "That option has no playable file. Still playing current option.";
+    }
+    return "";
+  }
+
+  function showSwitchFailure(reason: unknown): void {
+    showChip(
+      `That option did not start. Still playing ${pstreamCurrentLabel}.`,
+      5000,
+    );
+    const typed = switchAnnouncement(reason);
+    if (typed) app.announce(typed);
+    qualityButtonEl?.focus();
+    wake();
+  }
+
+  async function failSwitch(
+    context: SwitchContext,
+    reason: unknown,
+  ): Promise<void> {
+    if (context.token !== switchToken) return;
+    switchToken += 1;
+    const applied = context.applied;
+    const previous = context.previousPlan;
+    const previousVariantId = context.previousVariantId;
+    const previousSubtitle = context.previousSubtitle;
+    const previousEmbedIndex = context.previousEmbedIndex;
+    const position = context.position;
+    const wasPlaying = context.wasPlaying;
+    finishSwitch();
+    if (!applied) {
+      buffering = false;
+      if (wasPlaying && videoEl) {
+        resumePlayPending = true;
+        void attemptPlay();
+      }
+      showSwitchFailure(reason);
+      return;
+    }
+    plan = previous;
+    activeVariantId = previousVariantId;
+    pstreamEmbedIndex = previousEmbedIndex;
+    duration = previous.durationSec;
+    mediaError = "";
+    ended = false;
+    buffering = true;
+    pendingResumeSec = position > 0.5 ? position : null;
+    resumePlayPending = wasPlaying;
+    autoPlayPending = false;
+    clearSubtitleTracks();
+    await loadSubtitleTracks(previous.subtitles);
+    await tick();
+    if (previousSubtitle) applySubtitleSelection(previousSubtitle.id);
+    if (previous.kind !== "hls" && videoEl) videoEl.load();
+    showSwitchFailure(reason);
+  }
+
+  async function switchPstreamRow(row: PstreamMenuRow): Promise<void> {
+    const selection = pstreamSelection;
+    qualityMenuOpen = false;
+    qualityButtonEl?.focus();
+    if (!selection) {
+      app.announce(
+        "This title opened without source details. Go back and press Play again.",
+      );
+      wake();
+      return;
+    }
+    if (!plan || !videoEl) {
+      wake();
+      return;
+    }
+    if (switchChain) {
+      showChip("Hold on. The new option is still opening.");
+      wake();
+      return;
+    }
+    if (pstreamEmbedIndex === null && pstreamActiveRow?.streamIndex === row.streamIndex) {
+      wake();
+      return;
+    }
+    const position = videoEl.currentTime;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    if (position > 1) void persist(false);
+    const total = duration > 0 ? duration : (plan.durationSec ?? 0);
+    const startPosition =
+      total > 0 && position >= total - 5
+        ? Math.max(0, position - 10)
+        : position;
+    const context: SwitchContext = {
+      token: ++switchToken,
+      row,
+      position,
+      wasPlaying,
+      previousPlan: plan,
+      previousVariantId: activeVariantId,
+      previousSubtitle: selectedSubtitleTrack(),
+      previousEmbedIndex: pstreamEmbedIndex,
+      applied: false,
+    };
+    switchContext = context;
+    switchBusy = true;
+    switchChain = true;
+    switchFrameSeen = false;
+    switchBufferVisible = false;
+    buffering = true;
+    videoEl.pause();
+    mediaError = "";
+    ended = false;
+    showChip(`Switching to ${pstreamRowLabel(row)}.`, 0, true);
+    if (switchBufferTimer !== null) window.clearTimeout(switchBufferTimer);
+    switchBufferTimer = window.setTimeout(() => {
+      switchBufferTimer = null;
+      if (switchChain) switchBufferVisible = true;
+    }, 800);
+    wake();
+    try {
+      const fetched = await planWithTimeout(
+        extensionPlan({
+          extensionId: selection.extensionId,
+          tmdbId: selection.tmdbId,
+          type: selection.type,
+          season: selection.season,
+          episode: selection.episode,
+          streamIndex: row.streamIndex,
+          // A file row plans from the resolve's file list. The embed index that
+          // opened this playback belongs to the link path and does not apply.
+          embedIndex: null,
+          startPositionSec: Math.round(startPosition),
+        }),
+        15000,
+      );
+      if (cancelled || context.token !== switchToken) return;
+      context.applied = true;
+      switchBusy = false;
+      switchSetup = true;
+      plan = fetched;
+      applyInitialVariant(fetched);
+      duration = fetched.durationSec;
+      pstreamEmbedIndex = null;
+      mediaError = "";
+      ended = false;
+      buffering = true;
+      pendingResumeSec = startPosition > 0.5 ? startPosition : null;
+      resumePlayPending = wasPlaying;
+      autoPlayPending = false;
+      const previousSubtitle = context.previousSubtitle;
+      clearSubtitleTracks();
+      await loadSubtitleTracks(fetched.subtitles);
+      if (cancelled || context.token !== switchToken) return;
+      await tick();
+      if (previousSubtitle) {
+        const carried = !previousSubtitle.burnIn
+          ? subtitleTracks.find(
+              (track) =>
+                !track.burnIn && track.language === previousSubtitle.language,
+            )
+          : undefined;
+        if (carried) {
+          applySubtitleSelection(carried.id);
+        } else {
+          applySubtitleSelection("off");
+          app.announce("Subtitles are not on this option.");
+        }
+      } else {
+        applySubtitleSelection("off");
+      }
+      showChip(`Switched to ${pstreamRowLabel(row)}.`, 3000);
+      switchSetup = false;
+      if (switchFrameSeen) {
+        finishSwitch();
+        return;
+      }
+      if (switchFrameTimer !== null) window.clearTimeout(switchFrameTimer);
+      switchFrameTimer = window.setTimeout(() => {
+        switchFrameTimer = null;
+        if (!switchChain || context !== switchContext) return;
+        if (wasPlaying && !switchFrameSeen) {
+          void failSwitch(context, SWITCH_FIRST_FRAME_TIMEOUT);
+          return;
+        }
+        finishSwitch();
+      }, 5000);
+    } catch (caught) {
+      if (cancelled || context.token !== switchToken) return;
+      void failSwitch(context, caught);
+    }
   }
 
   async function applyResume(fetched: PlaybackPlan): Promise<void> {
@@ -578,6 +1276,7 @@
     type: "movie" | "series";
     season: number | null;
     episode: number | null;
+    streamIndex: number;
   } | null {
     const parts = itemId.split(":");
     if (parts.length !== 6 || parts[0] !== "pstream") return null;
@@ -587,12 +1286,15 @@
     if (type !== "movie" && type !== "series") return null;
     const season = Number.parseInt(parts[3] ?? "", 10);
     const episode = Number.parseInt(parts[4] ?? "", 10);
+    const streamIndex = Number.parseInt(parts[5] ?? "", 10);
     if (!Number.isFinite(season) || !Number.isFinite(episode)) return null;
+    if (!Number.isFinite(streamIndex) || streamIndex < 0) return null;
     return {
       tmdbId,
       type,
       season: type === "series" ? season : null,
       episode: type === "series" ? episode : null,
+      streamIndex,
     };
   }
 
@@ -834,6 +1536,13 @@
     wake();
   }
 
+  function onVideoClick(): void {
+    // A click that closes a menu belongs to the menu, not the transport.
+    if (suppressSurfaceClick) return;
+    if (status !== "ready" || mediaError || ended || switchChain) return;
+    void togglePlay();
+  }
+
   function replay(): void {
     if (!videoEl) return;
     ended = false;
@@ -858,6 +1567,10 @@
   }
 
   function seekBy(delta: number): void {
+    if (switchChain) {
+      showChip("Hold on. The new option is still opening.");
+      return;
+    }
     if (!videoEl) return;
     const total =
       Number.isFinite(videoEl.duration) && videoEl.duration > 0
@@ -877,6 +1590,10 @@
   function onScrub(event: Event): void {
     const input = event.currentTarget;
     if (!(input instanceof HTMLInputElement) || !videoEl) return;
+    if (switchChain) {
+      showChip("Hold on. The new option is still opening.");
+      return;
+    }
     const next = Number(input.value);
     if (!Number.isFinite(next)) return;
     videoEl.currentTime = next;
@@ -1003,6 +1720,10 @@
     const exists =
       id === "off" || subtitleTracks.some((track) => track.id === id);
     subtitleId = exists ? id : "off";
+    if (subtitleId !== "off") {
+      const active = subtitleTracks.find((track) => track.id === subtitleId);
+      if (active && !active.burnIn) lastTextSubtitleId = active.id;
+    }
     if (!videoEl) return;
     const textTracks = subtitleTracks.filter((track) => !track.burnIn);
     const selected =
@@ -1033,8 +1754,8 @@
   async function replanAtCurrentPosition(
     nextSubtitleId: string,
     streamId: string | null,
-  ): Promise<void> {
-    if (!plan) return;
+  ): Promise<boolean> {
+    if (!plan) return false;
     const previous = plan;
     const position = videoEl?.currentTime ?? current;
     const wasPlaying =
@@ -1056,11 +1777,14 @@
       burnInStreamId: streamId,
       subtitleId: nextSubtitleId,
     });
+    return status === "ready";
   }
 
-  function setSubtitle(id: string): void {
+  async function setSubtitle(id: string): Promise<void> {
+    const wasOpen = subtitleMenuOpen;
     subtitleMenuOpen = false;
     qualityMenuOpen = false;
+    if (wasOpen) subtitleButtonEl?.focus();
     if (!plan) {
       wake();
       return;
@@ -1078,16 +1802,62 @@
         wake();
         return;
       }
-      void replanAtCurrentPosition(id, streamId);
+      const loaded = await replanAtCurrentPosition(id, streamId);
+      if (loaded) {
+        const message = `Subtitles: ${target.label} Burn-in`;
+        showChip(message);
+        app.announce(message);
+      }
       wake();
       return;
     }
     if (burnInIsActive()) {
-      void replanAtCurrentPosition(id, null);
+      const label = target?.label ?? (id === "off" ? "Off" : "");
+      const loaded = await replanAtCurrentPosition(id, null);
+      if (loaded) {
+        const message = id === "off" ? "Subtitles off" : `Subtitles: ${label}`;
+        showChip(message);
+        app.announce(message);
+      }
       wake();
       return;
     }
     applySubtitleSelection(id);
+    if (id === "off") {
+      app.announce("Subtitles off");
+    } else if (target) {
+      app.announce(`Subtitles: ${target.label}`);
+    }
+    wake();
+  }
+
+  function toggleCaptionsByKeyboard(): void {
+    const textTracks = subtitleTracks.filter((track) => !track.burnIn);
+    if (subtitleTracks.length === 0) {
+      app.announce("No subtitles for this title.");
+      return;
+    }
+    if (textTracks.length === 0 || burnInIsActive()) {
+      app.announce(
+        "Subtitles need a transcode restart for this title. Use the Subtitles menu.",
+      );
+      return;
+    }
+    if (
+      subtitleId !== "off" &&
+      textTracks.some((track) => track.id === subtitleId)
+    ) {
+      applySubtitleSelection("off");
+      app.announce("Subtitles off");
+      wake();
+      return;
+    }
+    const target =
+      textTracks.find((track) => track.id === lastTextSubtitleId) ??
+      textTracks[0];
+    if (!target) return;
+    applySubtitleSelection(target.id);
+    app.announce(`Subtitles: ${target.label}`);
     wake();
   }
 
@@ -1151,6 +1921,7 @@
       pendingResumeSec = null;
     }
     buffering = false;
+    if (subtitleTracks.length > 0) applySubtitleSelection(subtitleId);
     if (resumePlayPending) {
       resumePlayPending = false;
       void attemptPlay();
@@ -1204,6 +1975,11 @@
     }
     buffering = false;
     playing = true;
+    variantSwitchPending = false;
+    if (switchChain) {
+      switchFrameSeen = true;
+      if (!switchSetup) finishSwitch();
+    }
     scheduleHide();
   }
 
@@ -1220,20 +1996,34 @@
   function onMediaError(): void {
     buffering = false;
     playing = false;
+    if (switchChain && switchContext?.applied) {
+      const context = switchContext;
+      void failSwitch(context, SWITCH_MEDIA_ERROR);
+      return;
+    }
     const code = videoEl?.error?.code;
-    mediaError =
-      code === 1
-        ? "Playback was interrupted."
-        : code === 2
-          ? "The video could not load. Check the connection and try again."
-          : code === 3
-            ? "This video could not be decoded. Advanced formats will use libmpv next."
-            : "This source is not supported by the HTML5 player yet.";
+    if (variantSwitchPending) {
+      variantSwitchPending = false;
+      mediaErrorTitle = "This quality did not load.";
+      mediaError = "Try again or pick another quality.";
+    } else {
+      mediaErrorTitle = "Playback stopped";
+      mediaError =
+        code === 1
+          ? "Playback was interrupted."
+          : code === 2
+            ? "The video could not load. Check the connection and try again."
+            : code === 3
+              ? "This video could not be decoded. Advanced formats will use libmpv next."
+              : "This source is not supported by the HTML5 player yet.";
+    }
     showControls();
   }
 
   function retryMedia(): void {
     mediaError = "";
+    mediaErrorTitle = "Playback stopped";
+    variantSwitchPending = false;
     buffering = true;
     if (plan?.kind === "hls") {
       resumePlayPending = true;
@@ -1295,6 +2085,7 @@
       }
       if (subtitleMenuOpen) {
         subtitleMenuOpen = false;
+        subtitleButtonEl?.focus();
         return;
       }
       if (document.fullscreenElement) {
@@ -1342,7 +2133,12 @@
     }
     if (key === "q") {
       event.preventDefault();
-      if (!event.repeat) cycleVariant();
+      if (!event.repeat) cycleQuality();
+      return;
+    }
+    if (key === "c") {
+      event.preventDefault();
+      if (!event.repeat) toggleCaptionsByKeyboard();
       return;
     }
     if (key === "f") {
@@ -1395,12 +2191,14 @@
 
   onMount(() => {
     readStoredVolume();
+    pstreamImdbId = pstreamPlaybackContextFor(id)?.imdbId ?? null;
     pipSupported =
       typeof document !== "undefined" &&
       "pictureInPictureEnabled" in document &&
       document.pictureInPictureEnabled;
     void loadPlan();
     window.addEventListener("keydown", onKeydown);
+    document.addEventListener("pointerdown", onDocumentPointerDown);
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
@@ -1415,7 +2213,10 @@
       if (idleTimer !== null) window.clearTimeout(idleTimer);
       if (resumeTimer !== null) window.clearTimeout(resumeTimer);
       if (qualityTimer !== null) window.clearTimeout(qualityTimer);
+      if (switchBufferTimer !== null) window.clearTimeout(switchBufferTimer);
+      if (switchFrameTimer !== null) window.clearTimeout(switchFrameTimer);
       window.removeEventListener("keydown", onKeydown);
+      document.removeEventListener("pointerdown", onDocumentPointerDown);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -1438,7 +2239,7 @@
   {#if status === "loading"}
     <div class="plan-loading" role="status">
       <span class="spinner" aria-hidden="true"></span>
-      <p>Opening the source...</p>
+      <p>Opening the source.</p>
     </div>
     <div class="top visible">
       <button class="back" onclick={goBack} aria-label="Back">
@@ -1514,6 +2315,7 @@
       poster={plan.poster || undefined}
       preload="metadata"
       playsinline
+      onclick={onVideoClick}
       onloadedmetadata={onLoadedMetadata}
       ontimeupdate={onTimeUpdate}
       onplay={onPlay}
@@ -1559,13 +2361,20 @@
     </header>
 
     {#if qualityNote}
-      <div class="resume-chip" role="status">{qualityNote}</div>
+      <div class="resume-chip" role="status" in:chipFade out:chipFade>
+        {#if qualityNoteSpinner}
+          <span class="chip-spinner spinner" aria-hidden="true"></span>
+        {/if}
+        <span>{qualityNote}</span>
+      </div>
     {:else if resumeNote}
-      <div class="resume-chip" role="status">{resumeNote}</div>
+      <div class="resume-chip" role="status" in:chipFade out:chipFade>
+        {resumeNote}
+      </div>
     {/if}
 
-    {#if buffering && !mediaError}
-      <div class="buffer" role="status">
+    {#if buffering && !mediaError && (!switchChain || switchBufferVisible)}
+      <div class="buffer" role="status" in:bufferFade out:bufferFade>
         <span class="spinner" aria-hidden="true"></span>
         <span>Buffering</span>
       </div>
@@ -1574,7 +2383,7 @@
     {#if mediaError}
       <div class="media-error" role="alert">
         <span class="error-mark"><Icon name="alert" size={22} /></span>
-        <h2>Playback stopped</h2>
+        <h2>{mediaErrorTitle}</h2>
         <p>{mediaError}</p>
         <div class="error-actions">
           <button class="button-paper" onclick={retryMedia}>
@@ -1599,7 +2408,7 @@
           <button class="button-line" onclick={goBack}>Back to title</button>
         </div>
       </div>
-    {:else if !playing}
+    {:else if !playing && !switchChain}
       <button
         class="center-play"
         onclick={() => void togglePlay()}
@@ -1627,30 +2436,32 @@
       </div>
 
       <div class="control-row">
-        <button
-          class="control"
-          onclick={() => void togglePlay()}
-          aria-label={playing ? "Pause" : "Play"}
-          title={playing ? "Pause (Space or K)" : "Play (Space or K)"}
-        >
-          <Icon name={playing ? "pause" : "play"} size={20} />
-        </button>
-        <button
-          class="control"
-          onclick={() => seekBy(-10)}
-          aria-label="Back 10 seconds"
-          title="Back 10 seconds (J)"
-        >
-          <Icon name="rewind-10" size={20} />
-        </button>
-        <button
-          class="control"
-          onclick={() => seekBy(10)}
-          aria-label="Forward 10 seconds"
-          title="Forward 10 seconds (L)"
-        >
-          <Icon name="forward-10" size={20} />
-        </button>
+        <div class="transport">
+          <button
+            class="control"
+            onclick={() => void togglePlay()}
+            aria-label={playing ? "Pause" : "Play"}
+            title={playing ? "Pause (Space or K)" : "Play (Space or K)"}
+          >
+            <Icon name={playing ? "pause" : "play"} size={20} />
+          </button>
+          <button
+            class="control"
+            onclick={() => seekBy(-10)}
+            aria-label="Back 10 seconds"
+            title="Back 10 seconds (J)"
+          >
+            <Icon name="rewind-10" size={20} />
+          </button>
+          <button
+            class="control"
+            onclick={() => seekBy(10)}
+            aria-label="Forward 10 seconds"
+            title="Forward 10 seconds (L)"
+          >
+            <Icon name="forward-10" size={20} />
+          </button>
+        </div>
 
         <div class="volume">
           <button
@@ -1680,113 +2491,213 @@
 
         <span class="spacer"></span>
 
-        <div class="quality-wrap">
-          <button
-            class="control quality-control"
-            bind:this={qualityButtonEl}
-            aria-label={`Quality: ${qualityLabel}`}
-            aria-haspopup="menu"
-            aria-expanded={qualityMenuOpen}
-            title="Quality (Q)"
-            onclick={() => void toggleQualityMenu()}
-          >
-            <span class="quality-mark num">{qualityBadge}</span>
-          </button>
-          {#if qualityMenuOpen}
-            <div
-              class="quality-menu"
-              bind:this={qualityMenuEl}
-              role="menu"
-              aria-label="Quality"
-            >
-              <p class="quality-menu-head">Quality</p>
-              {#each variants as variant (variant.id)}
-                <button
-                  class="quality-option"
-                  class:active={variant.id === activeVariantId}
-                  role="menuitemradio"
-                  aria-checked={variant.id === activeVariantId}
-                  onclick={() => void selectVariant(variant.id)}
-                >
-                  <span class="quality-option-label">{variant.label}</span>
-                  {#if variant.id === activeVariantId}
-                    <Icon name="check" size={14} />
-                  {/if}
-                </button>
-              {/each}
-              {#if variants.length === 1}
-                <p class="quality-hint">This source has one quality.</p>
-              {/if}
-            </div>
-          {/if}
-        </div>
-
-        {#if hasSubtitles}
-          <div class="cc-wrap">
+        <div class="right-cluster">
+          <div class="quality-wrap">
             <button
-              class="control"
-              aria-label="Subtitles"
-              title="Subtitles"
-              aria-expanded={subtitleMenuOpen}
-              onclick={() => {
-                subtitleMenuOpen = !subtitleMenuOpen;
-                if (subtitleMenuOpen) qualityMenuOpen = false;
-                wake();
-              }}
+              class="control quality-control"
+              bind:this={qualityButtonEl}
+              aria-label={`Quality: ${qualityLabel}`}
+              aria-haspopup="menu"
+              aria-expanded={qualityMenuOpen}
+              aria-disabled={switchBusy}
+              disabled={qualityOptionsUnavailable}
+              title={qualityOptionsUnavailable
+                ? "No quality options for this source."
+                : "Quality (Q)"}
+              onclick={() => void toggleQualityMenu()}
             >
-              <Icon name="subtitles" size={20} />
+              <span class="quality-mark num">{qualityBadge}</span>
             </button>
-            {#if subtitleMenuOpen}
-              <div class="cc-menu" role="menu" aria-label="Subtitles">
-                <button
-                  class="cc-option"
-                  class:active={subtitleId === "off"}
-                  role="menuitemradio"
-                  aria-checked={subtitleId === "off"}
-                  onclick={() => setSubtitle("off")}
-                >
-                  <span>Off</span>
-                </button>
-                {#each subtitleTracks as subtitle (subtitle.id)}
-                  <button
-                    class="cc-option"
-                    class:active={subtitleId === subtitle.id}
-                    role="menuitemradio"
-                    aria-checked={subtitleId === subtitle.id}
-                    onclick={() => setSubtitle(subtitle.id)}
-                  >
-                    <span class="cc-option-label">{subtitle.label}</span>
-                    {#if subtitle.burnIn}
-                      <span class="burn-in-tag">Burn-in</span>
-                    {/if}
-                  </button>
-                {/each}
+            {#if qualityMenuOpen}
+              <div
+                class="menu quality-menu"
+                class:source-menu={isPstreamPlan}
+                bind:this={qualityMenuEl}
+                role="menu"
+                aria-label={isPstreamPlan ? "Source options" : "Quality"}
+                tabindex="-1"
+                onkeydown={(event) => onMenuKeydown(event, "quality")}
+                in:menuIn
+                out:menuOut
+              >
+                <p class="menu-head">{isPstreamPlan ? "Source" : "Quality"}</p>
+                {#if isPstreamPlan}
+                  {#if pstreamSelection === null}
+                    <button
+                      class="menu-option source-option"
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked="true"
+                      aria-disabled="true"
+                      title="This title opened without source details. Go back and press Play again."
+                    >
+                      <span class="option-check">
+                        <Icon name="check" size={13} />
+                      </span>
+                      <span class="source-body">
+                        <span class="source-line1">
+                          {pstreamExtension} {plan.kind.toUpperCase()}
+                        </span>
+                      </span>
+                    </button>
+                  {:else if pstreamRowsStatus === "ready"}
+                    {#each pstreamRows as row (row.streamIndex)}
+                      {@const checked = pstreamActiveRow?.streamIndex === row.streamIndex}
+                      <button
+                        class="menu-option source-option"
+                        class:active={checked}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={checked}
+                        title={pstreamRowLabel(row)}
+                        onclick={() => void switchPstreamRow(row)}
+                      >
+                        <span class="option-check">
+                          {#if checked}<Icon name="check" size={13} />{/if}
+                        </span>
+                        <span class="source-body">
+                          <span class="source-line1">{pstreamRowLabel(row)}</span>
+                          <span class="source-line2">
+                            {row.needsProxy ? "Via proxy" : "Direct"}, {row.captionCount > 0
+                              ? `Subtitles (${row.captionCount})`
+                              : "No subtitles"}
+                          </span>
+                        </span>
+                      </button>
+                    {/each}
+                  {/if}
+                  {#if qualityHint}
+                    <p class="menu-hint">{qualityHint}</p>
+                  {/if}
+                  {#if pstreamEmbedIndex !== null && pstreamRowsStatus === "ready" && pstreamRows.length > 0}
+                    <p class="menu-foot">
+                      Playing a resolved source link. Other files from this
+                      package are listed above.
+                    </p>
+                  {/if}
+                  {#if pstreamHasProxy}
+                    <p class="menu-foot">
+                      Proxy streams load through the loopback proxy.
+                    </p>
+                  {/if}
+                {:else}
+                  {#each variants as variant (variant.id)}
+                    <button
+                      class="menu-option"
+                      class:active={variant.id === activeVariantId}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={variant.id === activeVariantId}
+                      onclick={() => void selectVariant(variant.id)}
+                    >
+                      <span class="option-label">{variant.label}</span>
+                      {#if variant.id === activeVariantId}
+                        <span class="option-check">
+                          <Icon name="check" size={14} />
+                        </span>
+                      {/if}
+                    </button>
+                  {/each}
+                  {#if qualityHint}
+                    <p class="menu-hint">{qualityHint}</p>
+                  {/if}
+                {/if}
               </div>
             {/if}
           </div>
-        {/if}
 
-        <button
-          class="control"
-          onclick={() => void togglePip()}
-          disabled={!pipSupported}
-          aria-label={inPip ? "Exit picture in picture" : "Picture in picture"}
-          title={pipSupported
-            ? inPip
-              ? "Exit picture in picture"
-              : "Picture in picture"
-            : "Picture in picture is not available in this window"}
-        >
-          <Icon name="pip" size={20} />
-        </button>
-        <button
-          class="control"
-          onclick={() => void toggleFullscreen()}
-          aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
-          title={fullscreen ? "Exit fullscreen (F)" : "Fullscreen (F)"}
-        >
-          <Icon name={fullscreen ? "fullscreen-exit" : "fullscreen"} size={20} />
-        </button>
+          {#if hasSubtitles}
+            <div class="cc-wrap">
+              <button
+                class="control cc-control"
+                bind:this={subtitleButtonEl}
+                aria-label={`Subtitles: ${subtitleLabel}`}
+                title={`Subtitles: ${subtitleLabel}`}
+                aria-haspopup="menu"
+                aria-expanded={subtitleMenuOpen}
+                onclick={() => void toggleSubtitleMenu()}
+              >
+                <Icon name="subtitles" size={20} />
+                {#if subtitleId !== "off"}
+                  <span class="cc-dot" aria-hidden="true"></span>
+                {/if}
+              </button>
+              {#if subtitleMenuOpen}
+                <div
+                  class="menu cc-menu"
+                  bind:this={subtitleMenuEl}
+                  role="menu"
+                  aria-label="Subtitles"
+                  tabindex="-1"
+                  onkeydown={(event) => onMenuKeydown(event, "subtitle")}
+                  in:menuIn
+                  out:menuOut
+                >
+                  <p class="menu-head">Subtitles</p>
+                  <button
+                    class="menu-option"
+                    class:active={subtitleId === "off"}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={subtitleId === "off"}
+                    onclick={() => void setSubtitle("off")}
+                  >
+                    <span class="option-label">Off</span>
+                    {#if subtitleId === "off"}
+                      <span class="option-check">
+                        <Icon name="check" size={14} />
+                      </span>
+                    {/if}
+                  </button>
+                  {#each subtitleTracks as subtitle (subtitle.id)}
+                    <button
+                      class="menu-option"
+                      class:active={subtitleId === subtitle.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={subtitleId === subtitle.id}
+                      onclick={() => void setSubtitle(subtitle.id)}
+                    >
+                      <span class="option-label">{subtitle.label}</span>
+                      <span class="option-meta">
+                        {#if subtitle.burnIn}
+                          <span class="burn-in-tag">Burn-in</span>
+                        {/if}
+                        {#if subtitleId === subtitle.id}
+                          <span class="option-check">
+                            <Icon name="check" size={14} />
+                          </span>
+                        {/if}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          <button
+            class="control pip-control"
+            onclick={() => void togglePip()}
+            disabled={!pipSupported}
+            aria-label={inPip ? "Exit picture in picture" : "Picture in picture"}
+            title={pipSupported
+              ? inPip
+                ? "Exit picture in picture"
+                : "Picture in picture"
+              : "Picture in picture is not available in this window"}
+          >
+            <Icon name="pip" size={20} />
+          </button>
+          <button
+            class="control"
+            onclick={() => void toggleFullscreen()}
+            aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+            title={fullscreen ? "Exit fullscreen (F)" : "Fullscreen (F)"}
+          >
+            <Icon name={fullscreen ? "fullscreen-exit" : "fullscreen"} size={20} />
+          </button>
+        </div>
       </div>
     </div>
   {/if}
@@ -1983,7 +2894,19 @@
   .control-row {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 12px;
+  }
+
+  .transport {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .right-cluster {
+    display: flex;
+    align-items: center;
+    gap: 2px;
   }
 
   .control {
@@ -1994,9 +2917,6 @@
     height: 38px;
     border-radius: 10px;
     color: var(--ink-2);
-    transition:
-      background-color 150ms ease-out,
-      color 150ms ease-out;
   }
 
   .control:hover:not(:disabled) {
@@ -2013,7 +2933,6 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    margin-left: 2px;
   }
 
   .volume-slider {
@@ -2060,10 +2979,11 @@
   }
 
   .time {
-    margin-left: 10px;
     color: var(--ink-2);
+    font-family: var(--font-ui);
     font-size: 13px;
     font-weight: 500;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
 
@@ -2076,7 +2996,9 @@
   }
 
   .quality-control {
-    width: 46px;
+    width: auto;
+    min-width: 46px;
+    padding: 0 9px;
   }
 
   .quality-mark {
@@ -2084,6 +3006,7 @@
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.02em;
+    white-space: nowrap;
   }
 
   .quality-wrap .control:hover .quality-mark,
@@ -2091,7 +3014,12 @@
     color: var(--ink);
   }
 
-  .quality-menu {
+  .quality-wrap .control[aria-disabled="true"] {
+    opacity: 0.62;
+    cursor: default;
+  }
+
+  .menu {
     position: absolute;
     right: 0;
     bottom: 46px;
@@ -2104,7 +3032,11 @@
     backdrop-filter: blur(18px);
   }
 
-  .quality-menu-head {
+  .menu.source-menu {
+    width: 288px;
+  }
+
+  .menu-head {
     padding: 10px 14px 6px;
     color: var(--muted);
     font-size: 10px;
@@ -2113,7 +3045,7 @@
     text-transform: uppercase;
   }
 
-  .quality-option {
+  .menu-option {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2125,26 +3057,87 @@
     text-align: left;
   }
 
-  .quality-option:hover,
-  .quality-option.active {
+  .menu-option:hover,
+  .menu-option.active {
     background: rgb(247 239 227 / 0.09);
     color: var(--ink);
   }
 
-  .quality-option :global(svg) {
+  .menu-option:focus {
+    outline: 2px solid var(--ember);
+    outline-offset: -2px;
+  }
+
+  .menu-option:disabled,
+  .menu-option[aria-disabled="true"] {
+    cursor: default;
+  }
+
+  .menu-option[aria-disabled="true"] {
+    opacity: 0.62;
+  }
+
+  .menu-option[aria-disabled="true"]:hover {
+    background: transparent;
+    color: var(--ink-2);
+  }
+
+  .option-check {
+    display: grid;
     flex: none;
+    place-items: center;
+    width: 14px;
     color: var(--ember);
   }
 
-  .quality-option-label {
+  .option-label,
+  .source-line1 {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .quality-hint {
+  .option-meta {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .menu-hint {
     padding: 9px 14px 11px;
     border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .menu-foot {
+    padding: 8px 14px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .source-option {
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .source-option .option-check {
+    margin-top: 2px;
+  }
+
+  .source-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+  }
+
+  .source-line2 {
     color: var(--muted);
     font-size: 11px;
     line-height: 1.4;
@@ -2154,44 +3147,22 @@
     position: relative;
   }
 
-  .cc-menu {
+  .cc-control {
+    position: relative;
+  }
+
+  .cc-dot {
     position: absolute;
-    right: 0;
-    bottom: 46px;
+    top: 7px;
+    right: 7px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--ember);
+  }
+
+  .cc-menu {
     width: 224px;
-    overflow: hidden;
-    border: 1px solid var(--line-strong);
-    border-radius: 12px;
-    background: rgb(20 16 11 / 0.96);
-    box-shadow: var(--shadow-panel);
-    backdrop-filter: blur(18px);
-  }
-
-  .cc-menu button {
-    width: 100%;
-    padding: 10px 14px;
-    color: var(--ink-2);
-    font-size: 13px;
-    text-align: left;
-  }
-
-  .cc-menu button:hover,
-  .cc-menu button.active {
-    background: rgb(247 239 227 / 0.09);
-    color: var(--ink);
-  }
-
-  .cc-option {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .cc-option-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .burn-in-tag {
@@ -2204,6 +3175,10 @@
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+
+  .pip-control {
+    margin-left: 8px;
   }
 
   .center-play {
@@ -2221,9 +3196,7 @@
     color: var(--ink);
     backdrop-filter: blur(18px);
     transform: translate(-50%, -50%);
-    transition:
-      background-color 150ms ease-out,
-      transform 150ms ease-out;
+    transition: transform 150ms ease-out;
   }
 
   .center-play:hover {
@@ -2281,6 +3254,10 @@
     bottom: 112px;
     left: 30px;
     z-index: 11;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(560px, calc(100vw - 60px));
     padding: 8px 12px;
     border: 1px solid var(--line-strong);
     border-radius: 999px;
@@ -2288,6 +3265,13 @@
     color: var(--ink-2);
     font-size: 12px;
     backdrop-filter: blur(16px);
+  }
+
+  .chip-spinner {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    border-width: 1.5px;
   }
 
   .media-error,
@@ -2396,7 +3380,8 @@
     }
 
     .spinner {
-      animation-duration: 1600ms;
+      animation: none;
+      border-color: var(--muted);
     }
   }
 </style>

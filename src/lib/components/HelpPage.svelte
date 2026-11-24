@@ -5,22 +5,34 @@
   import Icon from "./Icon.svelte";
 
   const shortcuts = [
-    { keys: ["Ctrl", "K"], action: "Open or close the search palette from anywhere" },
+    { keys: ["Ctrl", "K"], action: "Open or close the search palette outside the player" },
     { keys: ["↑", "↓"], action: "Move through palette results" },
     { keys: ["Enter"], action: "Open the selected result" },
-    { keys: ["Esc"], action: "Close the palette" },
+    { keys: ["Esc"], action: "Close the search palette" },
     { keys: ["Tab"], action: "Stay inside the palette while it is open" },
-    { keys: ["Q"], action: "Cycle player quality when a title has more than one direct stream" },
-    { keys: ["?"], action: "Open this Help page outside a text field" },
+    { keys: ["Space", "K"], action: "Play or pause" },
+    { keys: ["J"], action: "Back 10 seconds" },
+    { keys: ["L"], action: "Forward 10 seconds" },
+    { keys: ["←", "→"], action: "Seek 10 seconds" },
+    { keys: ["Shift", "← / →"], action: "Seek 60 seconds" },
+    { keys: ["↑", "↓"], action: "In the player, change volume when the slider is focused" },
+    { keys: ["M"], action: "Mute or unmute" },
+    { keys: ["Q"], action: "Switch quality or source option. Wraps to the first row." },
+    { keys: ["C"], action: "Captions on or off. Remembers the last language." },
+    { keys: ["F"], action: "Enter or exit fullscreen" },
+    { keys: ["Esc"], action: "In the player, close menus, then exit fullscreen, then go back" },
+    { keys: ["?"], action: "Open this Help page outside the player and a text field" },
   ];
 
   const limits = [
-    "Demo metadata lives in the frontend. No TMDB request is made.",
-    "Playback and provider handoff are not wired.",
-    "Jellyfin and Plex toggles are placeholders. No server is contacted.",
-    "The extension host, player and source clients are not in this build.",
-    "List, history, progress and source state live in memory only.",
-    "Dark theme only. Light and system arrive after the Ember system settles.",
+    "The browser preview uses the demo catalogue. It does not contact TMDB, Jellyfin, Plex or any extension.",
+    "The desktop app uses live TMDB data when a key is stored. Without a key it keeps the local catalogue.",
+    "Jellyfin and Plex are real clients. Browse, direct play, Plex HLS transcode, subtitles and progress work against a connected server.",
+    "P-Stream and Aether packages are user installed. Nothing is bundled, and a disabled package is never queried.",
+    "Paid services stay on the browser handoff. Marquee never plays them.",
+    "Jellyfin transcoding and image subtitle burn-in are not in this build. Advanced formats will use libmpv next.",
+    "Plex HLS returns one variant for the current transcode profile, so there is no bitrate picker.",
+    "Dark theme only. Light and system arrive later.",
   ];
 </script>
 
@@ -28,14 +40,14 @@
   <header class="help-head">
     <p class="eyebrow">Support</p>
     <h1 class="page-title">Help</h1>
-    <p class="subtitle">Shortcuts, demo limits and the honest shape of this build.</p>
+    <p class="subtitle">Shortcuts, limits and the honest shape of this build.</p>
   </header>
 
   <div class="help-grid">
     <section class="panel" aria-labelledby="shortcuts-title">
       <div class="panel-head">
         <h2 id="shortcuts-title">Keyboard</h2>
-        <p>Everything here works in the current scaffold.</p>
+        <p>Everything here works in this build.</p>
       </div>
       <div class="shortcut-list">
         {#each shortcuts as shortcut}
@@ -50,15 +62,16 @@
         {/each}
       </div>
       <p class="panel-note">
-        Player keys work while a title is playing. The extension host still has
-        no shortcut map.
+        Palette keys work on every screen outside the player. Player keys work
+        while a title is open. Click the video to play or pause. The extension
+        host has no shortcut map.
       </p>
     </section>
 
     <section class="panel" aria-labelledby="limits-title">
       <div class="panel-head">
-        <h2 id="limits-title">Demo limits</h2>
-        <p>What is stubbed, on purpose.</p>
+        <h2 id="limits-title">Limits</h2>
+        <p>What this build does not do yet.</p>
       </div>
       <ul class="limit-list">
         {#each limits as limit}
@@ -98,8 +111,8 @@
       <div>
         <span class="legend-badge">LOCAL</span>
         <p>
-          A connected Jellyfin or Plex server. In this scaffold the connection is
-          a demo placeholder, and no network request is made.
+          A connected Jellyfin or Plex server. Connect one in Settings to browse
+          and play your library here.
         </p>
       </div>
     </div>

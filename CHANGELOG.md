@@ -15,6 +15,22 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Added
 
+- The player has a real quality menu for Jellyfin, Plex and P-Stream sources.
+  Jellyfin and Plex list the plan variants and switch them client side. P-Stream
+  lists the file rows from the source picker and switches with the existing
+  `extension_plan` call, with a busy badge, a switching chip, typed failure
+  copy and the current option kept on failure. A subtitle menu adds Off plus
+  every caption track, burn-in rows stay marked, C toggles captions, and the
+  control bar groups transport, volume, time, menus and view actions. Clicking
+  the video toggles play, Help lists the current player keys, and the Included
+  offer tiles now show the provider name with a logo fallback.
+
+- The Home service filter works on live data. Picking a streaming service shows
+  that service's popular titles in the region through the same server-side
+  discovery Browse uses, with the hero and shelf headers relabelled to the
+  service and honest empty, error and offline states. ALL, demo, Jellyfin and
+  Plex behaviour is unchanged.
+
 - Signed auto update is wired through `tauri-plugin-updater` with a pinned
   Minisign public key, `requireSignedVersion`, and the GitHub feed at
   `releases/latest/download/latest.json`. Settings has an Updates panel with

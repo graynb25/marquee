@@ -37,6 +37,7 @@
   import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
   import PstreamStreams from "./PstreamStreams.svelte";
+  import { rememberPstreamPlaybackContext } from "./Player.svelte";
   import StremioStreams from "./StremioStreams.svelte";
 
   let {
@@ -183,6 +184,18 @@
     const found = detail.externalIds.find((entry) => entry.source === "imdb");
     if (!found || found.id.trim().length === 0) return null;
     return found.id.trim();
+  });
+  // The player loads the same package rows when it opens a P-Stream source.
+  // Give it the exact ids the picker queries with, including the IMDb id.
+  $effect(() => {
+    rememberPstreamPlaybackContext({
+      titleId: detail.id,
+      tmdbId: pstreamTmdbId,
+      type: pstreamType,
+      season: pstreamType === "series" ? (stremioSeason ?? 0) : null,
+      episode: pstreamType === "series" ? (stremioEpisode ?? 1) : null,
+      imdbId: pstreamImdbId,
+    });
   });
   const primaryTile = $derived(
     firstActionableTile(watchGroups, app.subscribed),
@@ -811,7 +824,7 @@
                       <div class="watch-row">
                         {#each group.tiles as tile (tile.id)}
                           <button
-                            class="watch-tile"
+                            class="offer-tile"
                             class:best={tile.id === bestTileId}
                             type="button"
                             disabled={!tile.target}
@@ -819,22 +832,25 @@
                             title={tileTitle(tile)}
                             onclick={() => openTile(tile)}
                           >
-                            <span class="watch-box">
+                            <span class="offer-logo">
                               <ProviderMark provider={tile.provider} height={24} />
-                              {#if tile.target}
-                                <span class="watch-open" aria-hidden="true">
-                                  <Icon name="external" size={12} />
-                                </span>
-                              {/if}
                             </span>
-                            <span class="watch-label">
-                              <b>{tile.typeLabel}</b>
+                            {#if tile.target}
+                              <span class="offer-open" aria-hidden="true">
+                                <Icon name="external" size={12} />
+                              </span>
+                            {/if}
+                            <span class="offer-name">
+                              {providerDisplayName(tile.provider)}
+                            </span>
+                            <span class="offer-meta">
+                              <span class="offer-type">{tile.typeLabel}</span>
                               {#if tile.priceLabel}<span>{tile.priceLabel}</span>{/if}
                               {#if tile.quality}<span>{tile.quality}</span>{/if}
-                              {#if tile.demo}<span class="demo-tag">Demo</span>{/if}
+                              {#if tile.demo}<span class="offer-demo">Demo</span>{/if}
                             </span>
                             {#if !tile.target && tile.disabledNote}
-                              <span class="watch-note">{tile.disabledNote}</span>
+                              <span class="offer-note">{tile.disabledNote}</span>
                             {/if}
                           </button>
                         {/each}
@@ -1568,6 +1584,122 @@
     text-transform: uppercase;
   }
 
+  /* Official handoff cards. A dark panel at rest, the mark centred above the
+     provider name, and the monetization word as a secondary label. The card
+     never becomes an empty box: the name stays when a logo has no source or
+     fails to load. */
+  .offer-tile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 148px;
+    min-height: 128px;
+    padding: 14px 12px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-art);
+    background: var(--panel);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    --provider-max-width: 96px;
+    --provider-filter: brightness(0) invert(1);
+    --provider-opacity: 0.9;
+    --provider-label: var(--ink-2);
+    transition:
+      border-color 150ms ease-out,
+      background-color 150ms ease-out;
+  }
+
+  .offer-tile:not(:disabled):hover,
+  .offer-tile:not(:disabled):focus-visible {
+    border-color: var(--line-bright);
+    background: var(--raised);
+    --provider-opacity: 1;
+  }
+
+  .offer-tile.best {
+    border-color: var(--ember);
+  }
+
+  .offer-tile.best:not(:disabled):hover,
+  .offer-tile.best:not(:disabled):focus-visible {
+    border-color: var(--ember-2);
+  }
+
+  .offer-tile:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+
+  .offer-logo {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 44px;
+    padding: 0 14px;
+  }
+
+  .offer-open {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+  }
+
+  .offer-tile:not(:disabled):hover .offer-open,
+  .offer-tile:not(:disabled):focus-visible .offer-open {
+    color: var(--ink);
+  }
+
+  .offer-name {
+    display: block;
+    overflow: hidden;
+    margin-top: 8px;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.25;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .offer-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .offer-type {
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+
+  .offer-demo {
+    padding: 0 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .offer-note {
+    display: block;
+    margin-top: 5px;
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.35;
+  }
+
   .watch-note {
     display: block;
     margin-top: 5px;
@@ -1673,6 +1805,12 @@
     font-size: 13px;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .offer-tile {
+      transition: none;
+    }
+  }
+
   @media (max-width: 1240px) {
     .right {
       width: 260px;
@@ -1680,6 +1818,10 @@
 
     .watch-tile {
       width: 120px;
+    }
+
+    .offer-tile {
+      width: 136px;
     }
 
     h1 {
