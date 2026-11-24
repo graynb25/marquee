@@ -350,6 +350,7 @@
         <ResumeCard
           title={entry.title}
           progress={entry.progress}
+          sourceLabel={entry.sourceLabel}
           providerId={entry.providerId}
           season={entry.season}
           episode={entry.episode}
@@ -373,7 +374,7 @@
       />
     {:else}
       {#each upNext as entry (entry.id)}
-        <UpNextCard item={entry} />
+        <UpNextCard item={entry} sourceLabel={entry.sourceLabel} />
       {/each}
     {/if}
   </Rail>

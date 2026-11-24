@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -20,6 +20,8 @@ use crate::ext::pstream::{PlanKeys, PstreamPlanInput, PstreamProgressInput};
 use crate::ext::pstream_proxy::PstreamProxy;
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
 use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant};
+use crate::security::keyring::{read_tmdb_key, Credential};
+use crate::tmdb::service::TmdbService;
 
 const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_QUERY_BYTES: usize = 200;
@@ -99,6 +101,12 @@ pub struct ExtensionService {
     calls: Arc<Semaphore>,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pending: PendingStore,
+    /// One season fetch per title and season per process. The DB decides whether
+    /// a fetch is needed; this only stops a burst of plan and progress writes
+    /// from starting the same slow request together.
+    season_fetches: Arc<Mutex<HashSet<(i64, i64)>>>,
+    /// Test double for the TMDB credential. Production reads the stored key.
+    tmdb_credential: Option<Credential>,
 }
 
 impl ExtensionService {
@@ -112,12 +120,21 @@ impl ExtensionService {
             calls: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
             locks: Arc::new(Mutex::new(HashMap::new())),
             pending,
+            season_fetches: Arc::new(Mutex::new(HashSet::new())),
+            tmdb_credential: None,
         }
     }
 
     #[cfg(test)]
     pub fn with_pending_ttl(db: Db, ttl: std::time::Duration) -> Self {
         Self::with_pending(db, PendingStore::with_ttl(ttl))
+    }
+
+    #[cfg(test)]
+    fn with_tmdb_credential(db: Db, credential: Credential) -> Self {
+        let mut service = Self::with_pending(db, PendingStore::new());
+        service.tmdb_credential = Some(credential);
+        service
     }
 
     pub async fn list(&self) -> AppResult<Vec<ExtensionInfo>> {
@@ -647,6 +664,10 @@ impl ExtensionService {
             })
             .await?;
         let (internal_id, boundary, title, year, runtime_sec, episode_row, imdb) = resolved;
+        // Extension titles often have no cached episodes, which leaves Up next
+        // empty. Fill the one season this plan needs without holding the plan.
+        self.ensure_season_episodes(tmdb_id, &media_type, season)
+            .await;
         let episode_id = episode_row.map(|(id, _)| id).unwrap_or(0);
         let mut args = serde_json::json!({
             "tmdbId": tmdb_id,
@@ -853,6 +874,8 @@ impl ExtensionService {
         let duration = input.duration_sec.clamp(0, 100 * 60 * 60);
         let played_hint =
             duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(90);
+        self.ensure_season_episodes(tmdb_id, &media_type, season)
+            .await;
         let db = self.db.clone();
         db.run(move |conn| {
             use rusqlite::OptionalExtension;
@@ -899,6 +922,32 @@ impl ExtensionService {
         .await
     }
 
+    /// Fetch one season's episodes when an extension plan or progress write is
+    /// the first one to notice the gap. The fetch runs in the background: a
+    /// slow or offline TMDB never delays or fails playback.
+    async fn ensure_season_episodes(&self, tmdb_id: i64, media_type: &str, season: i64) {
+        if media_type != "series" {
+            return;
+        }
+        if !(0..=99).contains(&season) {
+            return;
+        }
+        if !self.season_fetches.lock().await.insert((tmdb_id, season)) {
+            return;
+        }
+        let db = self.db.clone();
+        let credential = self.tmdb_credential.clone();
+        tokio::spawn(async move {
+            let result = refresh_season_episodes(&db, credential, tmdb_id, season).await;
+            if let Err(error) = result {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "extension season episode cache refresh failed"
+                );
+            }
+        });
+    }
+
     async fn extension_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
@@ -906,6 +955,64 @@ impl ExtensionService {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
+}
+
+/// One season per call. The TMDB service is built here so the extension host
+/// keeps using the same cached season path as the catalogue command.
+async fn refresh_season_episodes(
+    db: &Db,
+    credential: Option<Credential>,
+    tmdb_id: i64,
+    season: i64,
+) -> AppResult<()> {
+    let tmdb_text = tmdb_id.to_string();
+    let kind = tmdb_kind_for("series").to_string();
+    let internal = db
+        .run(move |conn| {
+            use rusqlite::OptionalExtension;
+            conn.query_row(
+                "SELECT title_id FROM external_ids
+                  WHERE source = 'tmdb' AND external_id = ?1 AND kind = ?2 LIMIT 1",
+                rusqlite::params![tmdb_text, kind],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+        })
+        .await?;
+    let Some(internal) = internal else {
+        return Ok(());
+    };
+    let cached = db
+        .run(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM episodes WHERE title_id = ?1 AND season_number = ?2",
+                rusqlite::params![internal, season],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(AppError::from)
+        })
+        .await?;
+    if cached > 0 {
+        return Ok(());
+    }
+    let language = db
+        .run(|conn| Ok(db::settings::load(conn)?.language))
+        .await?;
+    let credential = credential.or_else(|| {
+        read_tmdb_key()
+            .ok()
+            .flatten()
+            .and_then(|raw| Credential::from_key(&raw).ok())
+    });
+    let Some(tmdb) = TmdbService::new(db.clone(), env!("CARGO_PKG_VERSION"), credential).ok()
+    else {
+        return Ok(());
+    };
+    let fetched = tmdb.season(tmdb_id, season, &language).await?;
+    let season_detail = fetched.value;
+    db.run(move |conn| crate::db::catalog::upsert_season_detail(conn, internal, &season_detail))
+        .await
 }
 
 fn normalize_args(op: ExtensionOp, args: Option<Value>) -> AppResult<Value> {
@@ -2068,6 +2175,110 @@ globalThis.marquee = {
             .expect("two-package plan");
         assert_eq!(plan.url, "https://example.com/target.mp4");
         assert_eq!(plan.source_page, "https://example.com/embed/1");
+    }
+
+    #[tokio::test]
+    async fn extension_season_cache_makes_up_next_resolvable() {
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            let now = crate::db::now_secs();
+            conn.execute(
+                "INSERT INTO titles
+                   (kind, title, sort_title, year, runtime_min, status, metadata_json, fetched_at,
+                    updated_at)
+                 VALUES ('series', 'Test Show', 'test show', 2024, 45, 'Returning series',
+                         '{\"episodeCount\":2}', ?1, ?1)",
+                [now],
+            )?;
+            let title_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_ids
+                   (title_id, source, external_id, kind, is_primary, confidence, season_offset,
+                    episode_offset, updated_at)
+                 VALUES (?1, 'tmdb', '900', 'tv', 1, 1.0, 0, 0, ?2)",
+                rusqlite::params![title_id, now],
+            )?;
+            let body = serde_json::json!({
+                "name": "Season 1",
+                "season_number": 1,
+                "episodes": [
+                    { "episode_number": 1, "season_number": 1, "name": "Pilot", "runtime": 45 },
+                    { "episode_number": 2, "season_number": 1, "name": "Second", "runtime": 45 }
+                ]
+            })
+            .to_string();
+            crate::db::cache::put(
+                conn,
+                &crate::db::cache::CacheRow {
+                    key: "tmdb:tv/900/season/1?language=en-US".to_string(),
+                    kind: "detail".to_string(),
+                    body,
+                    etag: None,
+                    last_modified: None,
+                    status: Some(200),
+                    fetched_at: now,
+                    expires_at: now + 86400,
+                },
+            )?;
+            Ok::<_, AppError>(())
+        })
+        .expect("seed series with a cached TMDB season");
+
+        let credential = Credential::from_key("testkey123456789").expect("credential");
+        let service = ExtensionService::with_tmdb_credential(db.clone(), credential);
+        // The cache row is the existing TMDB test double: no network is used.
+        refresh_season_episodes(&db, service.tmdb_credential.clone(), 900, 1)
+            .await
+            .expect("season refresh");
+
+        let episodes: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM episodes WHERE season_number = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+            })
+            .expect("episode count");
+        assert_eq!(episodes, 2);
+
+        db.with_conn(|conn| {
+            let now = crate::db::now_secs();
+            let ids: Vec<i64> = conn
+                .prepare("SELECT id FROM episodes ORDER BY episode_number")?
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, ?2, 100, 100, 1, 'player', ?3)",
+                rusqlite::params![ids[0], ids[0], now],
+            )?;
+            conn.execute(
+                "INSERT INTO playback_state
+                   (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
+                 VALUES (?1, ?2, 25, 100, 0, 'player', ?3)",
+                rusqlite::params![ids[0], ids[1], now + 1],
+            )?;
+            Ok::<_, AppError>(())
+        })
+        .expect("seed playback");
+
+        let entries = db
+            .with_conn(|conn| {
+                crate::db::library::continue_list(
+                    conn,
+                    &crate::db::settings::AppSettings::default(),
+                    crate::domain::ContinueListInput::default(),
+                )
+            })
+            .expect("continue list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].next_episode.as_ref().map(|next| next.episode),
+            Some(2)
+        );
     }
 
     #[tokio::test]

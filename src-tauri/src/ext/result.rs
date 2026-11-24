@@ -21,6 +21,9 @@ const MAX_OVERVIEW_BYTES: usize = 32 * 1024;
 const MAX_URL_BYTES: usize = 4096;
 const MAX_LICENSE_BYTES: usize = 512;
 const MAX_PROVIDER_BYTES: usize = 200;
+// A row label pays for itself on a menu row. Keep it inside the same byte cap
+// the other short provider strings use.
+const MAX_SOURCE_LABEL_BYTES: usize = 200;
 const MAX_REGIONS: usize = 40;
 const MAX_RUNTIME_SEC: u32 = 60 * 60 * 24 * 30;
 
@@ -94,6 +97,10 @@ pub struct PstreamStream {
     pub captions: Vec<PstreamCaption>,
     #[serde(default)]
     pub needs_proxy: bool,
+    /// Optional quality or source label from the pack. A missing or bad label
+    /// is dropped on its own and never drops the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,12 +395,23 @@ fn validate_pstream_row(package: &ExtPackage, row: &Value) -> Result<PstreamStre
     let headers = validate_pstream_headers(row.get("headers"))?;
     let captions = validate_pstream_captions(package, row.get("captions"))?;
     let needs_proxy = !headers.is_empty();
+    let source_label = row
+        .get("sourceLabel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| {
+            !label.is_empty()
+                && label.len() <= MAX_SOURCE_LABEL_BYTES
+                && !label.chars().any(char::is_control)
+        })
+        .map(str::to_string);
     Ok(PstreamStream {
         url: trimmed.to_string(),
         kind,
         headers,
         captions,
         needs_proxy,
+        source_label,
     })
 }
 
@@ -799,6 +817,43 @@ mod tests {
         assert_eq!(result.value.embeds.len(), 1);
         assert_eq!(result.dropped, 3);
         assert_eq!(result.warnings.len(), 3);
+    }
+
+    #[test]
+    fn pstream_keeps_a_valid_source_label_and_drops_a_bad_one() {
+        let package = sample();
+        let base = json!({
+            "url": "https://media.w3.org/2010/05/sintel/trailer.mp4",
+            "kind": "mp4"
+        });
+        let mut with_label = base.clone();
+        with_label["sourceLabel"] = json!(" NetMirror 1080P ");
+        let result =
+            validate_pstream(&package, &json!({ "streams": [with_label] })).expect("label");
+        assert_eq!(result.value.streams.len(), 1);
+        assert_eq!(
+            result.value.streams[0].source_label.as_deref(),
+            Some("NetMirror 1080P")
+        );
+        assert!(!result.value.streams[0].needs_proxy);
+
+        let mut control = base.clone();
+        control["sourceLabel"] = json!("1080P\u{0007}");
+        let result =
+            validate_pstream(&package, &json!({ "streams": [control] })).expect("control label");
+        assert_eq!(result.value.streams.len(), 1);
+        assert_eq!(result.value.streams[0].source_label, None);
+
+        let mut overlong = base.clone();
+        overlong["sourceLabel"] = json!("x".repeat(MAX_SOURCE_LABEL_BYTES + 1));
+        let result =
+            validate_pstream(&package, &json!({ "streams": [overlong] })).expect("overlong label");
+        assert_eq!(result.value.streams.len(), 1);
+        assert_eq!(result.value.streams[0].source_label, None);
+
+        let result = validate_pstream(&package, &json!({ "streams": [base] })).expect("no label");
+        assert_eq!(result.value.streams.len(), 1);
+        assert_eq!(result.value.streams[0].source_label, None);
     }
 
     #[test]

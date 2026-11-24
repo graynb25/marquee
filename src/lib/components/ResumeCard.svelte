@@ -20,12 +20,14 @@
   let {
     title,
     progress,
+    sourceLabel,
     providerId,
     season,
     episode,
   }: {
     title: Title;
     progress: PlaybackProgress;
+    sourceLabel?: string;
     providerId?: ProviderId;
     season?: number;
     episode?: number;
@@ -42,11 +44,13 @@
   const remaining = $derived(Math.max(0, progress.totalMin - progress.positionMin));
   const percent = $derived(positionPercent(progress.positionMin, progress.totalMin));
   const meta = $derived(
-    season !== undefined && episode !== undefined
+    (season !== undefined && episode !== undefined
       ? `${formatEpisodeCode(season, episode)} · ${progress.positionMin} of ${progress.totalMin} min`
-      : `Film · ${progress.positionMin} of ${progress.totalMin} min`,
+      : `Film · ${progress.positionMin} of ${progress.totalMin} min`) +
+      (sourceLabel ? ` · Continue on ${sourceLabel}` : ""),
   );
   const actionLabel = $derived.by(() => {
+    if (sourceLabel) return `Continue on ${sourceLabel}`;
     if (!target) return `Open ${title.title} details`;
     if (target.providerNamed) {
       return `Continue on ${providerDisplayName(target.provider)}`;

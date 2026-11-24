@@ -833,7 +833,11 @@
                             onclick={() => openTile(tile)}
                           >
                             <span class="offer-logo">
-                              <ProviderMark provider={tile.provider} height={24} />
+                              <ProviderMark
+                                provider={tile.provider}
+                                height={24}
+                                fallback="monogram"
+                              />
                             </span>
                             {#if tile.target}
                               <span class="offer-open" aria-hidden="true">

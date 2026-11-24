@@ -11,8 +11,10 @@
 
   let {
     item,
+    sourceLabel,
   }: {
     item: UpNextView;
+    sourceLabel?: string;
   } = $props();
 
   const provider = $derived(
@@ -28,6 +30,7 @@
     [
       item.title.title,
       provider?.name,
+      sourceLabel ? `Continue on ${sourceLabel}` : undefined,
       item.airDate ? `aired ${item.airDate}` : undefined,
     ]
       .filter((part): part is string => Boolean(part))

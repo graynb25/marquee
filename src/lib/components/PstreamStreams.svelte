@@ -115,6 +115,10 @@
     return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1] ?? ""}`;
   }
 
+  function rowTitle(item: PstreamPickerStream): string {
+    return item.qualityLabel?.trim() || pstreamQualityLabel(item);
+  }
+
   function groupSourceLabel(extensionId: string): string {
     const info = extensionMeta[extensionId];
     if (!info) return "P-Stream";
@@ -223,6 +227,7 @@
           label: caption.label,
         })),
         sourceLabel: extension.name,
+        qualityLabel: stream.sourceLabel?.trim() || undefined,
         extensionId: extension.id,
         extensionName: extension.name,
         streamIndex: index,
@@ -430,7 +435,7 @@
         {#each streams as item (streamKey(item))}
           <li class="pstream-row">
             <div class="pstream-main">
-              <span class="pstream-quality">{pstreamQualityLabel(item)}</span>
+              <span class="pstream-quality">{rowTitle(item)}</span>
               <span class="pstream-addon">{item.sourceLabel} · {groupSourceLabel(item.extensionId)}</span>
               <span class="pstream-tags">
                 <span class="tag kind">{item.kind.toUpperCase()}</span>
@@ -453,7 +458,7 @@
               type="button"
               onclick={() => playStream(item)}
               disabled={openingId !== null}
-              aria-label={`Play ${pstreamQualityLabel(item)} from ${item.sourceLabel} in Marquee`}
+              aria-label={`Play ${rowTitle(item)} from ${item.sourceLabel} in Marquee`}
               title="Play this P-Stream file in Marquee. Proxy streams never expose headers to the page."
             >
               <Icon name="play" size={14} />

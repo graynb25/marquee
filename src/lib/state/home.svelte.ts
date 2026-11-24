@@ -8,6 +8,7 @@ import { continueWatching } from "./continue.svelte";
 export interface ResumeView {
   title: CatalogueTitle;
   progress: PlaybackProgress;
+  sourceLabel?: string;
   providerId?: ProviderId;
   season?: number;
   episode?: number;
@@ -16,6 +17,7 @@ export interface ResumeView {
 export interface UpNextView {
   id: string;
   title: CatalogueTitle;
+  sourceLabel?: string;
   providerId?: ProviderId;
   season: number;
   number: number;
@@ -62,6 +64,7 @@ function toResume(entry: CatalogueContinueEntry): ResumeView | undefined {
   return {
     title: entry.title,
     progress,
+    sourceLabel: entry.sourceLabel,
     providerId: providerFor(entry.title),
     season: entry.progress?.season ?? undefined,
     episode: entry.progress?.episode ?? undefined,
@@ -74,6 +77,7 @@ function toUpNext(entry: CatalogueContinueEntry): UpNextView | undefined {
   return {
     id: next.episodeId,
     title: entry.title,
+    sourceLabel: entry.sourceLabel,
     providerId: providerFor(entry.title),
     season: next.season,
     number: next.episode,

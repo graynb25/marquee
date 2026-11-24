@@ -60,9 +60,26 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   uses and names the exact rule a result breaks: pack fields, manifest, the
   resolve stage, every returned row, the embed stage and overall coverage. It
   exits non-zero on failure, and it fetches nothing itself.
+- P-Stream rows can carry an optional `sourceLabel` from the pack. Validation
+  trims it, rejects control characters and a value over 200 bytes, and drops
+  only the label, never the row. The detail picker uses it as the row title
+  with the package name below, the player quality menu and Q badge use it when
+  known, and the youplex pack sends its quality or HLS token per row.
+- Continue and Up next cards show the installed extension name from the new
+  `sourceLabel` on continue_list, in the last-source position. Rows without a
+  label keep their current copy.
+- Extension plan and progress writes fill one missing season of episodes from
+  TMDB in the background, using the same cached season path as the catalogue.
+  One season per title is attempted per process, and a slow or failed fetch
+  never delays or fails playback. Cached episodes let Up next resolve the next
+  episode of an in-progress extension series.
 
 ### Fixed
 
+- The player's shared HLS failure strings no longer name Plex. A P-Stream HLS
+  row that returns no playlist now says so without pointing at another source.
+- Offer tiles show a monogram when a provider logo fails to load. The name line
+  below stays the only place that prints the full provider name.
 - The Home source strip and the Settings source rows hid their own logos on
   hover. The resting pill inverts every provider mark to white so it reads on
   the dark tile, but hover swapped to the logo's original colours while the

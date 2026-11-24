@@ -78,6 +78,7 @@
     streamIndex: number;
     extensionId: string;
     sourceLabel: string;
+    qualityLabel?: string;
     kind: "mp4" | "hls";
     needsProxy: boolean;
     captionCount: number;
@@ -234,6 +235,8 @@
   const qualityBadge = $derived.by(() => {
     if (switchBusy) return "...";
     if (isPstreamPlan) {
+      const quality = pstreamActiveRow?.qualityLabel?.trim();
+      if (quality) return quality.toUpperCase();
       if (
         pstreamRows.length > 0 &&
         pstreamPlanIndex >= 0 &&
@@ -301,9 +304,9 @@
   }
 
   function pstreamRowToken(row: PstreamMenuRow): string {
-    // The picker fields in this build carry no height or quality token, so the
-    // row names its kind. A quality field would replace this first.
-    return row.kind.toUpperCase();
+    // A pack can name its quality. Without one the row still names its kind.
+    const label = row.qualityLabel?.trim();
+    return label ? label.toUpperCase() : row.kind.toUpperCase();
   }
 
   function pstreamRowLabel(row: PstreamMenuRow): string {
@@ -483,7 +486,7 @@
     if (!Hls || !Hls.isSupported()) {
       showTranscodeFallback(
         activePlan,
-        "This build cannot decode HLS. Open the item in Plex instead.",
+        "This build cannot decode HLS. Try another source or open the item in its own player.",
       );
       return;
     }
@@ -630,7 +633,7 @@
           duration = fetched.durationSec;
           showTranscodeFallback(
             fetched,
-            "This build cannot decode HLS. Open the item in Plex instead.",
+            "This build cannot decode HLS. Try another source or open the item in its own player.",
           );
           return;
         }
@@ -649,7 +652,7 @@
           }
           showTranscodeFallback(
             fetched,
-            "Plex did not return a playable HLS playlist for this file. Open it in Plex instead.",
+            "That stream did not return a playable playlist. Try another source or open the item in its own player.",
           );
           return;
         }
@@ -863,6 +866,7 @@
         streamIndex: index,
         extensionId: selection.extensionId,
         sourceLabel,
+        qualityLabel: stream.sourceLabel?.trim() || undefined,
         kind: stream.kind,
         needsProxy: stream.needsProxy,
         captionCount: stream.captions.length,
@@ -2260,8 +2264,8 @@
         <p class="error-copy">{planError}</p>
         <p class="error-hint">
           {#if planErrorCode === "PLEX_TRANSCODE_FAILED"}
-            Plex could not start or keep the HLS transcode for this file. Open
-            it in Plex to watch with the server's own player.
+            The stream could not start or keep its HLS playlist. Try another
+            source or open the item in its own player.
           {:else}
             Marquee plays browser-compatible direct streams. {transcodeLabel}
             can transcode this file in its own web player.

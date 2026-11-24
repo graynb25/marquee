@@ -348,6 +348,8 @@ export interface ApiContinueEntry {
   nextEpisode: ApiNextUp | null;
   totalEpisodes: number;
   lastSource: string;
+  /** Display name when the last source names an installed extension package. */
+  sourceLabel?: string;
   updatedAt: number;
 }
 
@@ -895,6 +897,8 @@ export interface PstreamPickerStream {
   hasCaptions: boolean;
   captions: PstreamPickerCaption[];
   sourceLabel: string;
+  /** Per-row quality label from the pack, when it sent one. */
+  qualityLabel?: string;
   extensionId: string;
   extensionName: string;
   streamIndex: number;

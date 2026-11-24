@@ -6,14 +6,23 @@
     provider,
     height = 22,
     showLocalName = true,
+    fallback = "name",
   }: {
     provider: Provider;
     height?: number;
     showLocalName?: boolean;
+    /** "monogram" for tiles that print the full name just below the mark. */
+    fallback?: "name" | "monogram";
   } = $props();
 
   let displayLogo = $state("");
   let failed = $state(false);
+
+  const monogram = $derived.by(() => {
+    const words = provider.name.trim().split(/\s+/).filter(Boolean);
+    const letters = words.slice(0, 2).map((word) => word[0] ?? "");
+    return letters.join("").toUpperCase() || "?";
+  });
 
   $effect(() => {
     const source = provider.logo;
@@ -44,7 +53,13 @@
       }}
     />
   {:else if failed}
-    <span class="logo-fallback">{provider.name}</span>
+    {#if fallback === "monogram"}
+      <span class="monogram" style:height="{height}px" aria-hidden="true"
+        >{monogram}</span
+      >
+    {:else}
+      <span class="logo-fallback">{provider.name}</span>
+    {/if}
   {/if}
   {#if provider.local && showLocalName}
     <span class="local-name">{provider.name}</span>
@@ -90,5 +105,18 @@
     font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .monogram {
+    display: inline-flex;
+    min-width: 22px;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--line-strong);
+    border-radius: 6px;
+    color: var(--provider-label, var(--muted));
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
   }
 </style>
