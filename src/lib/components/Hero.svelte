@@ -25,9 +25,11 @@
   let {
     title,
     progress,
+    eyebrow,
   }: {
     title: Title;
     progress?: PlaybackProgress;
+    eyebrow?: string;
   } = $props();
 
   let paused = $state(false);
@@ -152,7 +154,7 @@
   <div class="grain" aria-hidden="true"></div>
 
   <div class="hero-body">
-    <p class="eyebrow">TMDB trending today · {kindLabel(title.kind)}</p>
+    <p class="eyebrow">{eyebrow ?? `TMDB trending today · ${kindLabel(title.kind)}`}</p>
 
     <h1 class="logo-slot">
       <span class="title-fallback" class:logo-ready={hasLogo && logoLoaded}>

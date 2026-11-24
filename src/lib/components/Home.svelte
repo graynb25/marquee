@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { CatalogueTitle } from "../api";
+  import {
+    catalogBrowse,
+    describeApiError,
+    isOfflineError,
+    toCatalogueTitle,
+    type CatalogueTitle,
+  } from "../api";
   import { catalogue } from "../data/catalogue.svelte";
   import { providerById, titleById } from "../data/demo";
   import { positionPercent } from "../format";
@@ -10,7 +16,7 @@
   import { app } from "../state/app.svelte";
   import { home } from "../state/home.svelte";
   import { jellyfinHome } from "../state/jellyfin.svelte";
-  import type { Title } from "../types";
+  import type { ProviderId, Title } from "../types";
   import AttributionFooter from "./AttributionFooter.svelte";
   import DataNotice from "./DataNotice.svelte";
   import FirstRun from "./FirstRun.svelte";
@@ -52,6 +58,111 @@
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
+
+  // A streaming service gets its own shelves from TMDB discovery, the same
+  // server-side path Browse uses. Local sources keep their client-side filter.
+  const serviceRequest: ProviderId | null = $derived.by(() => {
+    const source = app.activeSource;
+    if (source === "all" || source === "jellyfin" || source === "plex") return null;
+    if (app.sourceState(source) === "local") return null;
+    return source;
+  });
+
+  let serviceMovies = $state<CatalogueTitle[]>([]);
+  let serviceSeries = $state<CatalogueTitle[]>([]);
+  let serviceStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let serviceError = $state("");
+  let serviceOffline = $state(false);
+  let serviceRegion = $state(app.region);
+  let serviceSeq = 0;
+  let serviceKey = "";
+
+  const serviceFetchKey = $derived(
+    `${serviceRequest ?? "none"}|${app.region}|${app.demo}`,
+  );
+
+  $effect(() => {
+    const key = serviceFetchKey;
+    if (key === serviceKey) return;
+    serviceKey = key;
+    void loadServiceShelves(serviceRequest, app.region);
+  });
+
+  async function loadServiceShelves(
+    service: ProviderId | null,
+    region: string,
+  ): Promise<void> {
+    const run = ++serviceSeq;
+    if (!service) {
+      serviceMovies = [];
+      serviceSeries = [];
+      serviceStatus = "idle";
+      serviceError = "";
+      serviceOffline = false;
+      return;
+    }
+    serviceStatus = "loading";
+    serviceMovies = [];
+    serviceSeries = [];
+    serviceError = "";
+    serviceOffline = false;
+    serviceRegion = region;
+    try {
+      const [movies, series] = await Promise.all([
+        catalogBrowse({
+          kind: "movie",
+          region,
+          service,
+          sort: "popular",
+          page: 1,
+          perPage: 20,
+        }),
+        catalogBrowse({
+          kind: "series",
+          region,
+          service,
+          sort: "popular",
+          page: 1,
+          perPage: 20,
+        }),
+      ]);
+      if (run !== serviceSeq) return;
+      serviceMovies = movies.items.map(toCatalogueTitle);
+      serviceSeries = series.items.map(toCatalogueTitle);
+      serviceRegion = series.region || movies.region || region;
+      serviceStatus = "ready";
+    } catch (cause) {
+      if (run !== serviceSeq) return;
+      serviceError = describeApiError(cause);
+      serviceOffline = isOfflineError(cause);
+      serviceStatus = "error";
+    }
+  }
+
+  function retryService(): void {
+    void loadServiceShelves(serviceRequest, app.region);
+  }
+
+  const serviceLoading = $derived(
+    serviceStatus === "loading" &&
+      serviceMovies.length === 0 &&
+      serviceSeries.length === 0,
+  );
+
+  const serviceHeroTitle = $derived.by(() => {
+    const pool = [...serviceMovies, ...serviceSeries];
+    if (pool.length === 0) return undefined;
+    return [...pool].sort((left, right) => {
+      const artScore =
+        Number(Boolean(right.backdropPath)) - Number(Boolean(left.backdropPath));
+      return artScore !== 0 ? artScore : right.score - left.score;
+    })[0];
+  });
+
+  const heroEyebrow = $derived(
+    serviceRequest ? `Popular on ${sourceName}` : undefined,
+  );
+
   const ready = $derived(home.status === "ready");
   const hasSections = $derived(catalogue.sections.length > 0);
   const showSkeleton = $derived(!ready && !hasSections);
@@ -81,6 +192,7 @@
   const publicDomainTitle = $derived(titleById(PLAYBACK_FILM_ID));
 
   const heroTitle = $derived.by(() => {
+    if (serviceRequest) return serviceHeroTitle;
     if (app.activeSource === "all" && catalogue.demo) {
       return titleById("dune-part-two") ?? trendingTitles[0];
     }
@@ -169,7 +281,7 @@
   <FirstRun />
 {:else}
   {#if heroTitle}
-    <Hero title={heroTitle} progress={heroProgress} />
+    <Hero title={heroTitle} progress={heroProgress} eyebrow={heroEyebrow} />
   {/if}
 
   <ServiceStrip />
@@ -193,23 +305,25 @@
     </div>
   {/if}
 
-  {#if catalogue.status === "error"}
-    <div class="notice-wrap">
-      <DataNotice
-        title={catalogue.offline ? "You are offline" : "The catalogue could not refresh"}
-        body={`${catalogue.error}${hasSections ? " Showing the last catalogue that loaded." : ""}`}
-        actionLabel="Try again"
-        onAction={retry}
-        secondaryLabel={app.liveData ? "Use demo catalogue" : undefined}
-        onSecondary={app.liveData ? () => app.useDemoCatalogue() : undefined}
-      />
-    </div>
-  {:else if catalogue.stale}
-    <div class="status-row">
-      <span class="status-badge">Stale cache</span>
-      <span>Some sections came from the local cache.</span>
-      <button class="status-retry" onclick={retry}>Refresh</button>
-    </div>
+  {#if !serviceRequest}
+    {#if catalogue.status === "error"}
+      <div class="notice-wrap">
+        <DataNotice
+          title={catalogue.offline ? "You are offline" : "The catalogue could not refresh"}
+          body={`${catalogue.error}${hasSections ? " Showing the last catalogue that loaded." : ""}`}
+          actionLabel="Try again"
+          onAction={retry}
+          secondaryLabel={app.liveData ? "Use demo catalogue" : undefined}
+          onSecondary={app.liveData ? () => app.useDemoCatalogue() : undefined}
+        />
+      </div>
+    {:else if catalogue.stale}
+      <div class="status-row">
+        <span class="status-badge">Stale cache</span>
+        <span>Some sections came from the local cache.</span>
+        <button class="status-retry" onclick={retry}>Refresh</button>
+      </div>
+    {/if}
   {/if}
 
   {#if showSkeleton}
@@ -264,7 +378,7 @@
     {/if}
   </Rail>
 
-  {#if app.jellyfinConnected && app.activeSource === "all"}
+  {#if app.jellyfinConnected && (app.activeSource === "all" || serviceRequest)}
     <Rail
       title="From Jellyfin"
       subtitle={`${jellyfinHome.server?.name ?? "Your server"}${app.demo ? " · Preview data" : ""}`}
@@ -302,6 +416,71 @@
     </Rail>
   {/if}
 
+  {#if serviceRequest}
+    <Rail
+      title={`Popular movies on ${sourceName}`}
+      subtitle={`TMDB popular in ${serviceRegion}`}
+      seeAllPath="/movies"
+    >
+      {#if serviceLoading}
+        <SkeletonRail variant="poster" count={7} />
+      {:else if serviceStatus === "error"}
+        <InlineEmpty
+          icon="film"
+          title={serviceOffline
+            ? "You are offline"
+            : `Could not load popular movies on ${sourceName}`}
+          body={serviceError}
+          actionLabel="Try again"
+          onAction={retryService}
+        />
+      {:else if serviceMovies.length === 0}
+        <InlineEmpty
+          icon="film"
+          title={`Nothing to show for ${sourceName} in ${serviceRegion} yet`}
+          body={`TMDB has no popular movies for ${sourceName} in this region. Try another service or clear the filter.`}
+          actionLabel="Clear filter"
+          onAction={clearFilter}
+        />
+      {:else}
+        {#each serviceMovies as title (title.id)}
+          <PosterCard title={title} progressPercent={progressPercentFor(title)} />
+        {/each}
+      {/if}
+    </Rail>
+
+    <Rail
+      title={`Popular series on ${sourceName}`}
+      subtitle={`TMDB popular in ${serviceRegion}`}
+      seeAllPath="/shows"
+    >
+      {#if serviceLoading}
+        <SkeletonRail variant="poster" count={7} />
+      {:else if serviceStatus === "error"}
+        <InlineEmpty
+          icon="tv"
+          title={serviceOffline
+            ? "You are offline"
+            : `Could not load popular series on ${sourceName}`}
+          body={serviceError}
+          actionLabel="Try again"
+          onAction={retryService}
+        />
+      {:else if serviceSeries.length === 0}
+        <InlineEmpty
+          icon="tv"
+          title={`Nothing to show for ${sourceName} in ${serviceRegion} yet`}
+          body={`TMDB has no popular series for ${sourceName} in this region. Try another service or clear the filter.`}
+          actionLabel="Clear filter"
+          onAction={clearFilter}
+        />
+      {:else}
+        {#each serviceSeries as title (title.id)}
+          <PosterCard title={title} progressPercent={progressPercentFor(title)} />
+        {/each}
+      {/if}
+    </Rail>
+  {:else}
   <div id="trending-anchor">
     <Rail title="Trending" subtitle="TMDB trending today" seeAllPath="/movies">
       {#if showSkeleton}
@@ -351,6 +530,7 @@
     >
       <PublicDomainCard title={publicDomainTitle} />
     </Rail>
+  {/if}
   {/if}
 {/if}
 
