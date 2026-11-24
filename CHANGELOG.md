@@ -76,6 +76,22 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Fixed
 
+- P-Stream HLS rows now route through the loopback proxy. The youplex pack sets
+  a referer header on HLS rows, so the row needs the proxy and the playlist and
+  its segments are rewritten server-side where CORS does not apply. MP4 rows
+  stay headerless and direct.
+- A P-Stream failure no longer opens the Plex transcode panel. The initial open
+  and a row that fails through the shared HLS path now open a generic source
+  error panel with the source label, "This stream did not start", the typed
+  reason, Try again and Back to item. Real Plex transcode failures keep their
+  own panel.
+- P-Stream picker rows carry only per-row facts: kind, direct or via proxy, and
+  a subtitles badge when that row has captions. The pack capability badges no
+  longer read as facts about a row. The secondary line names the package only,
+  so the fast provider pack no longer renders an Aether suffix.
+- The CC button stays visible when a source has no captions. It is disabled with
+  "No subtitles for this source." as its title and aria-disabled value, and C
+  announces the same line. This reverses the design doc's hidden button rule.
 - The player's shared HLS failure strings no longer name Plex. A P-Stream HLS
   row that returns no playlist now says so without pointing at another source.
 - Offer tiles show a monogram when a provider logo fails to load. The name line

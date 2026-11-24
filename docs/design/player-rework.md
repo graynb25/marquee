@@ -73,7 +73,7 @@ Header: SUBTITLES.
 First row: Off. Checked when subtitleId is off.
 Following rows: one per track, label is subtitle.label. Burn-in rows append the Burn-in tag in --ember. Example rows: Off, English, English SDH, Spanish, French Burn-in.
 Behavior: text rows apply client side through the text track mode, no replan. Burn-in rows, Plex only in this build, replan with the subtitle stream id, same as today. Leaving a burn-in row replans back to direct.
-Button state: the CC button is visible only when subtitleTracks is non-empty. When empty, the button is hidden, not disabled. A permanently disabled CC button would ask to explain a state the viewer cannot change for this title. The hidden state is covered by the copy deck note on the detail page, not in the bar.
+Button state (maintainer decision): the CC button is always visible. When subtitleTracks is empty it is disabled, with `No subtitles for this source.` as its title and aria-disabled value. The disabled state is honest: this source has no tracks to open, and the reason sits on the control itself instead of being hidden in a copy deck note. When tracks exist the button behaves as designed below. Pressing C with no tracks announces `No subtitles for this source.` This replaces the earlier hidden-button rule.
 Active indication: when a language is active, the CC button shows an active dot in --ember. Off shows no dot.
 
 ### Audio
@@ -255,6 +255,7 @@ Transform and opacity only. Never layout, never color fade as motion, never blur
 3. Audio is hidden this slice. The button is omitted from the bar, not visible and disabled. The reason stays in section 2.
 4. Embed link rows stay out of the quality menu entirely.
 5. A failed P-Stream row switch leaves the menu closed on the still playing state.
+6. The CC button stays visible even when the plan has no caption tracks. The old rule that hid it is reversed. With no tracks the button is disabled, with `No subtitles for this source.` as its title and aria-disabled value, and C announces the same string. With tracks present the menu and C behave as designed. This is the maintainer's call from the desktop test, and it supersedes the hidden-button rule in the subtitle menu section and the old no-captions copy deck note.
 
 ## 9. Wireframes
 

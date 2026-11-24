@@ -97,6 +97,7 @@
   }
 
   type PstreamRowsStatus = "idle" | "loading" | "ready" | "error";
+  type ErrorPanelKind = "transcode" | "source" | "generic";
 
   const SWITCH_PLAN_TIMEOUT = Symbol("switch-plan-timeout");
   const SWITCH_FIRST_FRAME_TIMEOUT = Symbol("switch-first-frame-timeout");
@@ -107,6 +108,7 @@
   let planError = $state("");
   let planErrorCode = $state("");
   let planExternalUrl = $state("");
+  let pstreamFailureActive = $state(false);
   let mediaError = $state("");
   let mediaErrorTitle = $state("Playback stopped");
 
@@ -201,6 +203,20 @@
       ? "Plex"
       : "Jellyfin",
   );
+  // One explicit branch decides which error panel opens. A P-Stream failure
+  // never reaches the Plex transcode panel, even when it came through the
+  // shared HLS path that records a transcode failure code.
+  const errorPanelKind = $derived.by((): ErrorPanelKind => {
+    if (pstreamFailureActive) return "source";
+    if (
+      planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED" ||
+      planErrorCode === "PLEX_TRANSCODE_REQUIRED" ||
+      planErrorCode === "PLEX_TRANSCODE_FAILED"
+    ) {
+      return "transcode";
+    }
+    return "generic";
+  });
 
   const progressPercent = $derived(
     duration > 0 ? Math.min(100, Math.max(0, (current / duration) * 100)) : 0,
@@ -301,6 +317,16 @@
     const label = activePlan?.licenseLabel ?? "";
     if (label.endsWith(suffix)) return label.slice(0, -suffix.length);
     return activePlan?.sourceName ?? "P-Stream";
+  }
+
+  // Pure source check so the error panel branch does not depend on the panel
+  // markup or on an error code another source also uses.
+  function pstreamPlanSource(activePlan: PlaybackPlan | null): string | null {
+    if (!activePlan || activePlan.serverId) return null;
+    if (!activePlan.itemId?.startsWith("pstream:") || !activePlan.sourceName) {
+      return null;
+    }
+    return pstreamExtensionName(activePlan);
   }
 
   function pstreamRowToken(row: PstreamMenuRow): string {
@@ -446,7 +472,12 @@
   ): void {
     if (activePlan) plan = activePlan;
     planError = message;
-    planErrorCode = "PLEX_TRANSCODE_FAILED";
+    if (pstreamPlanSource(activePlan)) {
+      pstreamFailureActive = true;
+      planErrorCode = "PSTREAM_SOURCE_FAILED";
+    } else {
+      planErrorCode = "PLEX_TRANSCODE_FAILED";
+    }
     planExternalUrl = activePlan?.sourcePage ?? "";
     mediaError = "";
     buffering = false;
@@ -545,6 +576,7 @@
     planError = "";
     planErrorCode = "";
     planExternalUrl = "";
+    pstreamFailureActive = false;
     mediaError = "";
     mediaErrorTitle = "Playback stopped";
     serverStopped = false;
@@ -596,6 +628,9 @@
           startPositionSec: options.startPositionSec ?? null,
         });
       } else if (pstreamSource) {
+        // Mark the source before the call, so a rejected plan also opens the
+        // source error panel instead of a media-server panel.
+        pstreamFailureActive = true;
         fetched = await extensionPlan({
           extensionId: pstreamSource.extensionId,
           tmdbId: pstreamSource.tmdbId,
@@ -616,6 +651,7 @@
       if (fetched.headers.length > 0) {
         plan = fetched;
         applyInitialVariant(fetched);
+        if (pstreamPlanSource(fetched)) pstreamFailureActive = true;
         planError =
           "This source needs request headers that the HTML5 player cannot send yet.";
         status = "error";
@@ -743,6 +779,7 @@
   }
 
   async function toggleSubtitleMenu(): Promise<void> {
+    if (!hasSubtitles) return;
     if (subtitleMenuOpen) {
       subtitleMenuOpen = false;
       subtitleButtonEl?.focus();
@@ -1838,7 +1875,7 @@
   function toggleCaptionsByKeyboard(): void {
     const textTracks = subtitleTracks.filter((track) => !track.burnIn);
     if (subtitleTracks.length === 0) {
-      app.announce("No subtitles for this title.");
+      app.announce("No subtitles for this source.");
       return;
     }
     if (textTracks.length === 0 || burnInIsActive()) {
@@ -2258,7 +2295,7 @@
   {:else if status === "error"}
     <div class="plan-error" role="alert">
       <span class="error-mark"><Icon name="alert" size={24} /></span>
-      {#if planErrorCode === "JELLYFIN_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_REQUIRED" || planErrorCode === "PLEX_TRANSCODE_FAILED"}
+      {#if errorPanelKind === "transcode"}
         <p class="eyebrow">{transcodeLabel}</p>
         <h1>This file needs transcoding</h1>
         <p class="error-copy">{planError}</p>
@@ -2275,6 +2312,17 @@
           <button class="button-paper" onclick={() => void openInMediaServer()}>
             <Icon name="external" size={16} />
             <span>Open in {transcodeLabel}</span>
+          </button>
+          <button class="button-line" onclick={goBack}>Back to item</button>
+        </div>
+      {:else if errorPanelKind === "source"}
+        <p class="eyebrow">{pstreamExtension}</p>
+        <h1>This stream did not start</h1>
+        <p class="error-copy">{planError}</p>
+        <div class="error-actions">
+          <button class="button-paper" onclick={() => void loadPlan()}>
+            <Icon name="refresh" size={16} />
+            <span>Try again</span>
           </button>
           <button class="button-line" onclick={goBack}>Back to item</button>
         </div>
@@ -2610,75 +2658,76 @@
             {/if}
           </div>
 
-          {#if hasSubtitles}
-            <div class="cc-wrap">
-              <button
-                class="control cc-control"
-                bind:this={subtitleButtonEl}
-                aria-label={`Subtitles: ${subtitleLabel}`}
-                title={`Subtitles: ${subtitleLabel}`}
-                aria-haspopup="menu"
-                aria-expanded={subtitleMenuOpen}
-                onclick={() => void toggleSubtitleMenu()}
+          <div class="cc-wrap">
+            <button
+              class="control cc-control"
+              bind:this={subtitleButtonEl}
+              aria-label={`Subtitles: ${subtitleLabel}`}
+              title={hasSubtitles
+                ? `Subtitles: ${subtitleLabel}`
+                : "No subtitles for this source."}
+              aria-haspopup="menu"
+              aria-expanded={subtitleMenuOpen}
+              aria-disabled={!hasSubtitles}
+              onclick={() => void toggleSubtitleMenu()}
+            >
+              <Icon name="subtitles" size={20} />
+              {#if subtitleId !== "off"}
+                <span class="cc-dot" aria-hidden="true"></span>
+              {/if}
+            </button>
+            {#if subtitleMenuOpen && hasSubtitles}
+              <div
+                class="menu cc-menu"
+                bind:this={subtitleMenuEl}
+                role="menu"
+                aria-label="Subtitles"
+                tabindex="-1"
+                onkeydown={(event) => onMenuKeydown(event, "subtitle")}
+                in:menuIn
+                out:menuOut
               >
-                <Icon name="subtitles" size={20} />
-                {#if subtitleId !== "off"}
-                  <span class="cc-dot" aria-hidden="true"></span>
-                {/if}
-              </button>
-              {#if subtitleMenuOpen}
-                <div
-                  class="menu cc-menu"
-                  bind:this={subtitleMenuEl}
-                  role="menu"
-                  aria-label="Subtitles"
-                  tabindex="-1"
-                  onkeydown={(event) => onMenuKeydown(event, "subtitle")}
-                  in:menuIn
-                  out:menuOut
+                <p class="menu-head">Subtitles</p>
+                <button
+                  class="menu-option"
+                  class:active={subtitleId === "off"}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={subtitleId === "off"}
+                  onclick={() => void setSubtitle("off")}
                 >
-                  <p class="menu-head">Subtitles</p>
+                  <span class="option-label">Off</span>
+                  {#if subtitleId === "off"}
+                    <span class="option-check">
+                      <Icon name="check" size={14} />
+                    </span>
+                  {/if}
+                </button>
+                {#each subtitleTracks as subtitle (subtitle.id)}
                   <button
                     class="menu-option"
-                    class:active={subtitleId === "off"}
+                    class:active={subtitleId === subtitle.id}
                     type="button"
                     role="menuitemradio"
-                    aria-checked={subtitleId === "off"}
-                    onclick={() => void setSubtitle("off")}
+                    aria-checked={subtitleId === subtitle.id}
+                    onclick={() => void setSubtitle(subtitle.id)}
                   >
-                    <span class="option-label">Off</span>
-                    {#if subtitleId === "off"}
-                      <span class="option-check">
-                        <Icon name="check" size={14} />
-                      </span>
-                    {/if}
+                    <span class="option-label">{subtitle.label}</span>
+                    <span class="option-meta">
+                      {#if subtitle.burnIn}
+                        <span class="burn-in-tag">Burn-in</span>
+                      {/if}
+                      {#if subtitleId === subtitle.id}
+                        <span class="option-check">
+                          <Icon name="check" size={14} />
+                        </span>
+                      {/if}
+                    </span>
                   </button>
-                  {#each subtitleTracks as subtitle (subtitle.id)}
-                    <button
-                      class="menu-option"
-                      class:active={subtitleId === subtitle.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={subtitleId === subtitle.id}
-                      onclick={() => void setSubtitle(subtitle.id)}
-                    >
-                      <span class="option-label">{subtitle.label}</span>
-                      <span class="option-meta">
-                        {#if subtitle.burnIn}
-                          <span class="burn-in-tag">Burn-in</span>
-                        {/if}
-                        {#if subtitleId === subtitle.id}
-                          <span class="option-check">
-                            <Icon name="check" size={14} />
-                          </span>
-                        {/if}
-                      </span>
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          {/if}
+                {/each}
+              </div>
+            {/if}
+          </div>
 
           <button
             class="control pip-control"
@@ -3153,6 +3202,11 @@
 
   .cc-control {
     position: relative;
+  }
+
+  .cc-control[aria-disabled="true"] {
+    opacity: 0.38;
+    cursor: default;
   }
 
   .cc-dot {

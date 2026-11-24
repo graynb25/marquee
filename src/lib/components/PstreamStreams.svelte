@@ -9,7 +9,6 @@
     type PstreamPickerGroup,
     type PstreamPickerStream,
   } from "../api";
-  import { aetherMarks, aetherSourceLabel } from "../aether";
   import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -117,18 +116,6 @@
 
   function rowTitle(item: PstreamPickerStream): string {
     return item.qualityLabel?.trim() || pstreamQualityLabel(item);
-  }
-
-  function groupSourceLabel(extensionId: string): string {
-    const info = extensionMeta[extensionId];
-    if (!info) return "P-Stream";
-    return aetherSourceLabel(info);
-  }
-
-  function groupMarks(extensionId: string): string[] {
-    const info = extensionMeta[extensionId];
-    if (!info) return [];
-    return aetherMarks(info.aether ?? null);
   }
 
   $effect(() => {
@@ -436,7 +423,7 @@
           <li class="pstream-row">
             <div class="pstream-main">
               <span class="pstream-quality">{rowTitle(item)}</span>
-              <span class="pstream-addon">{item.sourceLabel} · {groupSourceLabel(item.extensionId)}</span>
+              <span class="pstream-addon">{item.sourceLabel}</span>
               <span class="pstream-tags">
                 <span class="tag kind">{item.kind.toUpperCase()}</span>
                 {#if item.needsProxy}
@@ -447,9 +434,6 @@
                 {#if item.hasCaptions}
                   <span class="tag subs">Subtitles ({item.captions.length})</span>
                 {/if}
-                {#each groupMarks(item.extensionId) as mark (mark)}
-                  <span class="tag subs">{mark}</span>
-                {/each}
                 <span class="tag handoff-note">Plays in Marquee</span>
               </span>
             </div>
@@ -481,7 +465,7 @@
           <li class="pstream-row">
             <div class="pstream-main">
               <span class="pstream-quality">Source link</span>
-              <span class="pstream-addon">{embed.extensionName} · {groupSourceLabel(embed.extensionId)}</span>
+              <span class="pstream-addon">{embed.extensionName}</span>
               <span class="pstream-tags">
                 <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
                 {#if embed.canPlay}
