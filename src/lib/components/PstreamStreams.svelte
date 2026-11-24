@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     describeApiError,
     extensionList,
@@ -24,6 +25,8 @@
     season = null,
     episode = null,
     imdbId = null,
+    autoplayToken = 0,
+    onAutoplaySettled,
   }: {
     titleId: string;
     tmdbId: number | null;
@@ -31,6 +34,9 @@
     season?: number | null;
     episode?: number | null;
     imdbId?: string | null;
+    /** Increments when an episode row asks this picker to play one exact row. */
+    autoplayToken?: number;
+    onAutoplaySettled?: (result: { token: number; found: boolean }) => void;
   } = $props();
 
   type PackFailure = {
@@ -46,6 +52,18 @@
     settled: boolean;
   };
 
+  type PlayableEmbed = {
+    url: string;
+    embedIndex: number;
+    extensionId: string;
+    extensionName: string;
+    canPlay: boolean;
+  };
+
+  type PlayableRow =
+    | { kind: "stream"; item: PstreamPickerStream }
+    | { kind: "embed"; item: PlayableEmbed };
+
   let status = $state<"loading" | "ready" | "error">("loading");
   let groups = $state<PstreamPickerGroup[]>([]);
   let extensionMeta = $state<Record<string, ExtensionInfo>>({});
@@ -54,6 +72,8 @@
   let error = $state("");
   let offline = $state(false);
   let openingId = $state<string | null>(null);
+  let pendingAutoplay = $state<number | null>(null);
+  let lastAutoplayToken = 0;
   let seq = 0;
 
   const desktop = $derived(isTauri());
@@ -122,6 +142,16 @@
     void load(tmdbId, mediaType, season, episode, imdbId);
   });
 
+  // A row Play can ask for the season and number the picker already shows.
+  // The token forces a fresh query in that case and marks the rows to autoplay.
+  $effect(() => {
+    const token = autoplayToken;
+    if (token === lastAutoplayToken) return;
+    lastAutoplayToken = token;
+    pendingAutoplay = token;
+    void load(tmdbId, mediaType, season, episode, imdbId);
+  });
+
   async function load(
     tmdb: number | null,
     type: "movie" | "series",
@@ -138,10 +168,12 @@
     failures = [];
     if (!desktop) {
       status = "ready";
+      void settleAutoplay();
       return;
     }
     if (tmdb === null || tmdb <= 0) {
       status = "ready";
+      void settleAutoplay();
       return;
     }
     try {
@@ -161,6 +193,7 @@
         if (current !== seq) return;
         groups = [];
         status = "ready";
+        void settleAutoplay();
         return;
       }
       const slots: PackSlot[] = pstreamExtensions.map((extension) => ({
@@ -180,6 +213,7 @@
       error = describeApiError(caught);
       offline = isOfflineError(caught);
       status = "error";
+      void settleAutoplay();
     }
   }
 
@@ -234,6 +268,7 @@
         error = describeApiError(caught);
         offline = true;
         status = "error";
+        void settleAutoplay();
         seq += 1;
         return;
       }
@@ -278,13 +313,39 @@
     if (!pending && nextGroups.length === 0 && nextFailures.length > 0) {
       error = nextFailures[0]?.message ?? "The package did not answer.";
       status = "error";
+      void settleAutoplay();
       return;
     }
     status = "ready";
+    void settleAutoplay();
   }
 
   function retry(): void {
     void load(tmdbId, mediaType, season, episode, imdbId);
+  }
+
+  function firstPlayableRow(): PlayableRow | null {
+    const firstStream = streams[0];
+    if (firstStream) return { kind: "stream", item: firstStream };
+    const firstEmbed = embeds.find((item) => item.canPlay);
+    return firstEmbed ? { kind: "embed", item: firstEmbed } : null;
+  }
+
+  /**
+   * A row Play plans through the same functions as the picker's Play buttons.
+   * The page sends an index, never a URL; the player owns extension_plan.
+   */
+  async function settleAutoplay(): Promise<void> {
+    if (pendingAutoplay === null) return;
+    const token = pendingAutoplay;
+    pendingAutoplay = null;
+    await tick();
+    const row = firstPlayableRow();
+    if (row) {
+      if (row.kind === "stream") playStream(row.item);
+      else playEmbed(row.item);
+    }
+    onAutoplaySettled?.({ token, found: row !== null });
   }
 
   function streamKey(item: PstreamPickerStream): string {

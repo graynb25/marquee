@@ -1,10 +1,14 @@
 <script lang="ts">
   import {
     describeApiError,
+    extensionList,
     playerSourceOpen,
     seasonDetail,
+    stremioAddonList,
     type ApiEpisode,
     type CatalogueDetail,
+    type ExtensionInfo,
+    type StremioAddonInfo,
   } from "../api";
   import { isTauri } from "../ipc";
   import { backdropUrl, detailPosterUrl, posterUrl, thumbUrl } from "../data/tmdb";
@@ -62,6 +66,13 @@
   });
   const seasonCount = $derived(seasonNumbers.length);
   let selectedSeason = $state(0);
+
+  // An episode row's Play asks for one exact season and number. It wins over
+  // the season chip until the chip changes, so the picker queries what plays.
+  let requestedEpisode = $state<{ season: number; number: number } | null>(null);
+  let autoplayToken = $state(0);
+  let autoplayRow = $state<string | null>(null);
+  let autoplayEmpty = $state<string | null>(null);
 
   let episodes = $state<Episode[]>([]);
   let episodeStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
@@ -159,13 +170,46 @@
       .filter((group) => group.tiles.length > 0),
   );
   const desktop = $derived(isTauri());
+  let enabledPstream = $state(0);
+  let enabledStremio = $state(0);
+
+  // The row Play is only honest when a package can actually be queried. The
+  // browser preview has no source packages, so the button explains that.
+  $effect(() => {
+    if (!desktop) return;
+    let active = true;
+    void Promise.all([extensionList(), stremioAddonList()])
+      .then(([extensions, addons]: [ExtensionInfo[], StremioAddonInfo[]]) => {
+        if (!active) return;
+        enabledPstream = extensions.filter(
+          (entry) =>
+            entry.enabled &&
+            entry.apiVersion === "1.1" &&
+            entry.capabilities.includes("pstream"),
+        ).length;
+        enabledStremio = addons.filter((entry) => entry.enabled).length;
+      })
+      .catch(() => {
+        if (!active) return;
+        enabledPstream = 0;
+        enabledStremio = 0;
+      });
+    return () => {
+      active = false;
+    };
+  });
+
   const stremioSeason = $derived.by(() => {
     if (!isSeries) return null;
+    if (requestedEpisode) return requestedEpisode.season;
     if (selectedSeason > 0) return selectedSeason;
     return detail.nextUp?.season ?? 1;
   });
   const stremioEpisode = $derived.by(() => {
     if (!isSeries) return null;
+    if (requestedEpisode && requestedEpisode.season === stremioSeason) {
+      return requestedEpisode.number;
+    }
     if (nextEpisode && nextEpisode.season === stremioSeason) return nextEpisode.number;
     if (detail.nextUp && detail.nextUp.season === stremioSeason) return detail.nextUp.episode;
     return 1;
@@ -184,6 +228,15 @@
     const found = detail.externalIds.find((entry) => entry.source === "imdb");
     if (!found || found.id.trim().length === 0) return null;
     return found.id.trim();
+  });
+  const canQuerySources = $derived(
+    desktop && pstreamTmdbId !== null && enabledPstream + enabledStremio > 0,
+  );
+  const sourceDisabledReason = $derived.by(() => {
+    if (!desktop) return "Sources run in the desktop app.";
+    if (pstreamTmdbId === null) return "This title has no TMDB id.";
+    if (enabledPstream + enabledStremio === 0) return "No source package is enabled.";
+    return "";
   });
   // The player loads the same package rows when it opens a P-Stream source.
   // Give it the exact ids the picker queries with, including the IMDb id.
@@ -322,6 +375,34 @@
   function retrySeason(): void {
     failedSeason = null;
     void loadSeason(selectedSeason);
+  }
+
+  function episodeKey(season: number, number: number): string {
+    return `${season}:${number}`;
+  }
+
+  function selectSeason(season: number): void {
+    // A stale requested episode must never survive a season chip change.
+    requestedEpisode = null;
+    autoplayEmpty = null;
+    selectedSeason = season;
+  }
+
+  function playEpisode(episode: Episode): void {
+    if (!canQuerySources) return;
+    const key = episodeKey(episode.season, episode.number);
+    autoplayRow = key;
+    autoplayEmpty = null;
+    requestedEpisode = { season: episode.season, number: episode.number };
+    autoplayToken += 1;
+  }
+
+  function handleAutoplaySettled(result: { token: number; found: boolean }): void {
+    if (result.token !== autoplayToken) return;
+    if (!result.found && autoplayRow !== null) {
+      autoplayEmpty = autoplayRow;
+    }
+    autoplayRow = null;
   }
 
   function scrollToSection(id: string): void {
@@ -623,9 +704,7 @@
               {#each seasonNumbers as season (season)}
                 <button
                   aria-pressed={selectedSeason === season}
-                  onclick={() => {
-                    selectedSeason = season;
-                  }}
+                  onclick={() => selectSeason(season)}
                 >
                   S{season}
                 </button>
@@ -650,6 +729,9 @@
                 {#each episodesForSeason as episode (episode.number)}
                   {@const watched = app.isEpisodeWatched(detail.id, episode.season, episode.number)}
                   {@const isNext = isNextEpisode(episode)}
+                  {@const rowKey = episodeKey(episode.season, episode.number)}
+                  {@const resolving = autoplayRow === rowKey}
+                  {@const noSource = autoplayEmpty === rowKey}
                   <div class="episode" class:next={isNext}>
                     <span class="still">
                       <Artwork
@@ -682,6 +764,33 @@
                         {/if}
                       </span>
                     </span>
+                    <div class="ep-play">
+                      <button
+                        class="ep-play-btn"
+                        type="button"
+                        disabled={!canQuerySources || resolving}
+                        aria-label={resolving
+                          ? `Resolving sources for ${formatEpisodeCode(episode.season, episode.number)} ${episode.title}`
+                          : `Play ${formatEpisodeCode(episode.season, episode.number)} ${episode.title} in Marquee`}
+                        title={canQuerySources
+                          ? `Play ${formatEpisodeCode(episode.season, episode.number)} from your enabled source packages.`
+                          : sourceDisabledReason}
+                        onclick={() => playEpisode(episode)}
+                      >
+                        {#if resolving}
+                          <span class="ep-spinner" aria-hidden="true"></span>
+                          <span>Resolving</span>
+                        {:else}
+                          <Icon name="play" size={14} />
+                          <span>Play</span>
+                        {/if}
+                      </button>
+                      {#if !canQuerySources}
+                        <span class="ep-play-note">{sourceDisabledReason}</span>
+                      {:else if noSource}
+                        <span class="ep-play-note" role="status">No source has this episode yet</span>
+                      {/if}
+                    </div>
                     <button
                       class="watch-toggle"
                       aria-pressed={watched}
@@ -812,6 +921,8 @@
                   season={stremioSeason}
                   episode={stremioEpisode}
                   imdbId={pstreamImdbId}
+                  {autoplayToken}
+                  onAutoplaySettled={handleAutoplaySettled}
                 />
               </div>
 
@@ -1341,6 +1452,65 @@
     color: var(--ink);
   }
 
+  .ep-play {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    max-width: 156px;
+  }
+
+  .ep-play-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+    transition:
+      border-color 150ms ease-out,
+      background-color 150ms ease-out;
+  }
+
+  .ep-play-btn:not(:disabled):hover,
+  .ep-play-btn:not(:disabled):focus-visible {
+    border-color: var(--ember);
+    background: rgb(245 165 36 / 0.1);
+  }
+
+  .ep-play-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .ep-play-note {
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.3;
+    text-align: center;
+  }
+
+  .ep-spinner {
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--ember);
+    border-radius: 50%;
+    animation: ep-spin 900ms linear infinite;
+  }
+
+  @keyframes ep-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   .episode-empty {
     display: flex;
     gap: 14px;
@@ -1612,13 +1782,15 @@
     --provider-label: var(--ink-2);
     transition:
       border-color 150ms ease-out,
-      background-color 150ms ease-out;
+      background-color 150ms ease-out,
+      transform 150ms ease-out;
   }
 
   .offer-tile:not(:disabled):hover,
   .offer-tile:not(:disabled):focus-visible {
     border-color: var(--line-bright);
     background: var(--raised);
+    transform: translateY(-2px);
     --provider-opacity: 1;
   }
 
@@ -1812,6 +1984,16 @@
   @media (prefers-reduced-motion: reduce) {
     .offer-tile {
       transition: none;
+    }
+
+    .offer-tile:not(:disabled):hover,
+    .offer-tile:not(:disabled):focus-visible {
+      transform: none;
+    }
+
+    .ep-spinner {
+      animation: none;
+      border-top-color: var(--muted);
     }
   }
 
