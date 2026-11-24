@@ -902,6 +902,8 @@ export interface PstreamPickerStream {
   extensionId: string;
   extensionName: string;
   streamIndex: number;
+  /** Set once the server side probe answers. Dead rows are never served. */
+  verifyState?: "checking" | "alive" | "dead";
 }
 
 export interface PstreamPickerGroup {
@@ -934,6 +936,27 @@ export interface ExtensionPlanInput {
    */
   embedIndex?: number | null;
   startPositionSec?: number | null;
+}
+
+export interface ExtensionVerifyInput {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  imdbId?: string | null;
+}
+
+export interface ExtensionVerifyRow {
+  index: number;
+  kind: "mp4" | "hls";
+  alive: boolean;
+  detail?: string;
+}
+
+export interface ExtensionVerifyResult {
+  results: ExtensionVerifyRow[];
+  verifiedAt: number;
 }
 
 export interface ExtensionProgressInput {
@@ -2276,6 +2299,29 @@ export async function extensionPlan(input: ExtensionPlanInput): Promise<Playback
       streamIndex: input.streamIndex,
       embedIndex: input.embedIndex ?? null,
       startPositionSec: input.startPositionSec ?? null,
+    },
+  });
+}
+
+/** Ids only. Rust re-resolves and probes every row; no URL crosses the bridge. */
+export async function extensionVerify(
+  input: ExtensionVerifyInput,
+): Promise<ExtensionVerifyResult> {
+  if (!isTauri()) {
+    throw new ApiCallError({
+      code: "PLAYBACK_REJECTED",
+      message: "Source verification runs in the desktop app. This preview keeps a desktop only note.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return call<ExtensionVerifyResult>("extension_verify", {
+    input: {
+      extensionId: input.extensionId,
+      tmdbId: input.tmdbId,
+      type: input.type,
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      imdbId: input.imdbId ?? null,
     },
   });
 }

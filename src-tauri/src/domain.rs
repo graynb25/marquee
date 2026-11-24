@@ -725,6 +725,39 @@ pub fn valid_library_status(status: &str) -> bool {
     )
 }
 
+/// Ids only. A page can name a package and a title, never a URL to probe.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtVerifyInput {
+    pub extension_id: String,
+    pub tmdb_id: i64,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub episode: Option<i64>,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtVerifyRow {
+    pub index: usize,
+    pub kind: String,
+    pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtVerifyResult {
+    pub results: Vec<ExtVerifyRow>,
+    pub verified_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

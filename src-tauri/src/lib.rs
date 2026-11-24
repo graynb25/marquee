@@ -98,6 +98,7 @@ pub fn run() {
             commands::extensions::extension_open,
             commands::extensions::extension_logs,
             commands::extensions::extension_plan,
+            commands::extensions::extension_verify,
             commands::extensions::extension_progress,
             commands::extensions::aether_pack_import,
             commands::extensions::fork_registry_preview,

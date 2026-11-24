@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { untrack } from "svelte";
   import {
     describeApiError,
     extensionList,
     extensionRunPstream,
+    extensionVerify,
     isOfflineError,
     setPendingPstreamSelection,
     type ExtensionInfo,
+    type ExtensionVerifyResult,
     type PstreamPickerGroup,
     type PstreamPickerStream,
   } from "../api";
@@ -45,11 +47,24 @@
     message: string;
   };
 
+  type VerifyPhase = "idle" | "checking" | "done";
+
   type PackSlot = {
     extension: ExtensionInfo;
     group: PstreamPickerGroup | null;
     failure: PackFailure | null;
     settled: boolean;
+    verify: VerifyPhase;
+  };
+
+  /**
+   * One token's answer. The rows are copied after verification, so an
+   * autoplay decision can only ever read the resolve that owns its token.
+   */
+  type ResolveSnapshot = {
+    token: number;
+    groups: PstreamPickerGroup[];
+    embeds: PlayableEmbed[];
   };
 
   type PlayableEmbed = {
@@ -75,26 +90,32 @@
   let pendingAutoplay = $state<number | null>(null);
   let lastAutoplayToken = 0;
   let seq = 0;
+  // Each autoplay token owns its own resolve promise. A late result from an
+  // older query can never answer a newer token's settle decision.
+  const autoplayResolves = new Map<number, Promise<ResolveSnapshot>>();
 
   const desktop = $derived(isTauri());
-  const streams = $derived(groups.flatMap((group) => group.streams));
-  const embeds = $derived(
+  const visibleStreams = $derived(
     groups.flatMap((group) =>
-      group.embeds.map((url, embedIndex) => ({
-        url,
-        embedIndex,
-        extensionId: group.extensionId,
-        extensionName: group.extensionName,
-        canPlay: (() => {
-          const resolver = extensionMeta[group.embedResolvers[embedIndex] ?? group.extensionId];
-          return resolver?.enabled === true && resolver.embedResolver;
-        })(),
-      })),
+      group.streams.filter((item) => item.verifyState !== "dead"),
     ),
   );
+  const deadCount = $derived(
+    groups.reduce(
+      (total, group) =>
+        total + group.streams.filter((item) => item.verifyState === "dead").length,
+      0,
+    ),
+  );
+  const hasAnyRows = $derived(
+    groups.some((group) => group.streams.length > 0 || group.embeds.length > 0),
+  );
+  const embeds = $derived(embedsFrom(groups));
   const playableEmbeds = $derived(embeds.filter((item) => item.canPlay).length);
-  const proxyCount = $derived(streams.filter((item) => item.needsProxy).length);
-  const subtitleCount = $derived(streams.filter((item) => item.hasCaptions).length);
+  const proxyCount = $derived(visibleStreams.filter((item) => item.needsProxy).length);
+  const subtitleCount = $derived(
+    visibleStreams.filter((item) => item.hasCaptions).length,
+  );
   // extension_list has no separate provider count field. A pack can state its
   // internal count in its name (the Youplex pack does: "Youplex sources
   // (5 providers)"), so the loading line names the pack and the detail line
@@ -138,8 +159,28 @@
     return item.qualityLabel?.trim() || pstreamQualityLabel(item);
   }
 
+  function embedsFrom(list: PstreamPickerGroup[]): PlayableEmbed[] {
+    return list.flatMap((group) =>
+      group.embeds.map((url, embedIndex) => ({
+        url,
+        embedIndex,
+        extensionId: group.extensionId,
+        extensionName: group.extensionName,
+        canPlay: (() => {
+          const resolver = extensionMeta[group.embedResolvers[embedIndex] ?? group.extensionId];
+          return resolver?.enabled === true && resolver.embedResolver;
+        })(),
+      })),
+    );
+  }
+
   $effect(() => {
-    void load(tmdbId, mediaType, season, episode, imdbId);
+    const resolve = load(tmdbId, mediaType, season, episode, imdbId);
+    // A prop change while an episode is settling must update that token's
+    // answer too. Untracked so the effect does not depend on the pending flag.
+    const waiting = untrack(() => pendingAutoplay);
+    if (waiting !== null) autoplayResolves.set(waiting, resolve);
+    void resolve;
   });
 
   // A row Play can ask for the season and number the picker already shows.
@@ -149,7 +190,9 @@
     if (token === lastAutoplayToken) return;
     lastAutoplayToken = token;
     pendingAutoplay = token;
-    void load(tmdbId, mediaType, season, episode, imdbId);
+    const resolve = load(tmdbId, mediaType, season, episode, imdbId);
+    autoplayResolves.set(token, resolve);
+    void settleAutoplay(token);
   });
 
   async function load(
@@ -158,7 +201,7 @@
     seasonValue: number | null,
     episodeValue: number | null,
     imdb: string | null,
-  ): Promise<void> {
+  ): Promise<ResolveSnapshot> {
     const current = ++seq;
     status = "loading";
     error = "";
@@ -166,15 +209,10 @@
     groups = [];
     packages = [];
     failures = [];
-    if (!desktop) {
+    const empty = (): ResolveSnapshot => ({ token: current, groups: [], embeds: [] });
+    if (!desktop || tmdb === null || tmdb <= 0) {
       status = "ready";
-      void settleAutoplay();
-      return;
-    }
-    if (tmdb === null || tmdb <= 0) {
-      status = "ready";
-      void settleAutoplay();
-      return;
+      return empty();
     }
     try {
       const installed = await extensionList();
@@ -184,37 +222,107 @@
           entry.apiVersion === "1.1" &&
           entry.capabilities.includes("pstream"),
       );
-      if (current !== seq) return;
+      if (current !== seq) return empty();
       const meta: Record<string, ExtensionInfo> = {};
       for (const entry of installed) meta[entry.id] = entry;
       extensionMeta = meta;
       packages = pstreamExtensions.map((entry) => entry.name);
       if (pstreamExtensions.length === 0) {
-        if (current !== seq) return;
         groups = [];
         status = "ready";
-        void settleAutoplay();
-        return;
+        return empty();
       }
       const slots: PackSlot[] = pstreamExtensions.map((extension) => ({
         extension,
         group: null,
         failure: null,
         settled: false,
+        verify: "idle",
       }));
-      // The host allows four concurrent calls and one call per extension id,
-      // so both packages are queried at once. Each slot fills as its package
-      // settles and the shared view is rebuilt from the slots.
-      for (const slot of slots) {
-        void runPackage(current, slot, tmdb, type, seasonValue, episodeValue, imdb, slots);
+      // Each package settles on its own and fills the shared view as it
+      // answers. This promise is the one an autoplay token awaits.
+      await Promise.allSettled(
+        slots.map((slot) => runPackage(current, slot, tmdb, type, seasonValue, episodeValue, imdb, slots)),
+      );
+      if (current !== seq) return empty();
+      if (slots.every((slot) => slot.group === null) && slots.some((slot) => slot.failure !== null)) {
+        error = failures[0]?.message ?? "The package did not answer.";
+        status = "error";
+        return empty();
       }
+      status = "ready";
+      await verifySlots(current, slots);
+      if (current !== seq) return empty();
+      return snapshot(current);
     } catch (caught) {
-      if (current !== seq) return;
+      if (current !== seq) return empty();
       error = describeApiError(caught);
       offline = isOfflineError(caught);
       status = "error";
-      void settleAutoplay();
+      return empty();
     }
+  }
+
+  /** Rows appear in the checking state, then one verify call per package. */
+  async function verifySlots(current: number, slots: PackSlot[]): Promise<void> {
+    const checking = slots.filter((slot) => slot.group && slot.group.streams.length > 0);
+    if (checking.length === 0) return;
+    for (const slot of checking) slot.verify = "checking";
+    for (const group of groups) {
+      if (!checking.some((slot) => slot.extension.id === group.extensionId)) continue;
+      for (const stream of group.streams) stream.verifyState = "checking";
+    }
+    groups = [...groups];
+    await Promise.all(checking.map((slot) => verifySlot(current, slot)));
+  }
+
+  function applyVerification(extensionId: string, alive: Set<number>): void {
+    // Update the live state group, not the slot's pre-state object. The page
+    // renders this array, so the badge and the hidden rows follow it.
+    const live = groups.find((group) => group.extensionId === extensionId);
+    if (!live) return;
+    for (const stream of live.streams) {
+      stream.verifyState = alive.has(stream.streamIndex) ? "alive" : "dead";
+    }
+  }
+
+  async function verifySlot(current: number, slot: PackSlot): Promise<void> {
+    const group = slot.group;
+    if (!group) return;
+    try {
+      const result: ExtensionVerifyResult = await extensionVerify({
+        extensionId: group.extensionId,
+        tmdbId: tmdbId ?? 0,
+        type: mediaType,
+        season: mediaType === "series" ? (season ?? 0) : null,
+        episode: mediaType === "series" ? (episode ?? 1) : null,
+        imdbId,
+      });
+      if (current !== seq) return;
+      applyVerification(
+        group.extensionId,
+        new Set(result.results.filter((row) => row.alive).map((row) => row.index)),
+      );
+    } catch {
+      // Without an answer a row cannot be proven to work, so it is not served.
+      if (current !== seq) return;
+      applyVerification(group.extensionId, new Set());
+    } finally {
+      if (current !== seq) return;
+      slot.verify = "done";
+      groups = [...groups];
+    }
+  }
+
+  /** A token's answer copied after verification, immune to later queries. */
+  function snapshot(token: number): ResolveSnapshot {
+    const copied = groups.map((group) => ({
+      ...group,
+      streams: group.streams.map((stream) => ({ ...stream })),
+      embeds: [...group.embeds],
+      embedResolvers: [...group.embedResolvers],
+    }));
+    return { token, groups: copied, embeds: embedsFrom(copied) };
   }
 
   async function runPackage(
@@ -252,6 +360,7 @@
         extensionId: extension.id,
         extensionName: extension.name,
         streamIndex: index,
+        verifyState: "checking",
       }));
       slot.group = {
         extensionId: extension.id,
@@ -268,7 +377,6 @@
         error = describeApiError(caught);
         offline = true;
         status = "error";
-        void settleAutoplay();
         seq += 1;
         return;
       }
@@ -302,45 +410,46 @@
     }
     groups = nextGroups;
     failures = nextFailures;
-    // streams, embeds, playableEmbeds, proxyCount and subtitleCount are
-    // derived from groups, so this assignment rebuilds all of them in the
-    // same reactive update.
+    // visibleStreams, embeds and the counts are derived from groups, so this
+    // assignment rebuilds all of them in the same reactive update.
     const pending = slots.some((slot) => !slot.settled);
     const hasRows = nextGroups.some(
       (group) => group.streams.length > 0 || group.embeds.length > 0,
     );
     if (pending && !hasRows) return;
-    if (!pending && nextGroups.length === 0 && nextFailures.length > 0) {
-      error = nextFailures[0]?.message ?? "The package did not answer.";
-      status = "error";
-      void settleAutoplay();
-      return;
-    }
     status = "ready";
-    void settleAutoplay();
   }
 
   function retry(): void {
     void load(tmdbId, mediaType, season, episode, imdbId);
   }
 
-  function firstPlayableRow(): PlayableRow | null {
-    const firstStream = streams[0];
-    if (firstStream) return { kind: "stream", item: firstStream };
-    const firstEmbed = embeds.find((item) => item.canPlay);
-    return firstEmbed ? { kind: "embed", item: firstEmbed } : null;
+  function firstPlayableRow(resolved: ResolveSnapshot): PlayableRow | null {
+    const stream = resolved.groups
+      .flatMap((group) => group.streams)
+      .find((item) => item.verifyState !== "dead");
+    if (stream) return { kind: "stream", item: stream };
+    const embed = resolved.embeds.find((item) => item.canPlay);
+    return embed ? { kind: "embed", item: embed } : null;
   }
 
   /**
-   * A row Play plans through the same functions as the picker's Play buttons.
-   * The page sends an index, never a URL; the player owns extension_plan.
+   * Wait for this token's own resolve before deciding. The rows come from the
+   * snapshot that resolve copied, never from whatever is currently on screen.
+   * A newer token's settle cannot be answered by an older query's rows.
    */
-  async function settleAutoplay(): Promise<void> {
-    if (pendingAutoplay === null) return;
-    const token = pendingAutoplay;
+  async function settleAutoplay(token: number): Promise<void> {
+    const resolve = autoplayResolves.get(token);
+    if (!resolve) return;
+    autoplayResolves.delete(token);
+    const resolved = await resolve;
+    if (pendingAutoplay !== token) return;
     pendingAutoplay = null;
-    await tick();
-    const row = firstPlayableRow();
+    if (resolved.token !== token) {
+      onAutoplaySettled?.({ token, found: false });
+      return;
+    }
+    const row = firstPlayableRow(resolved);
     if (row) {
       if (row.kind === "stream") playStream(row.item);
       else playEmbed(row.item);
@@ -350,6 +459,24 @@
 
   function streamKey(item: PstreamPickerStream): string {
     return `${item.extensionId}:${item.streamIndex}:${item.kind}`;
+  }
+
+  function groupStreams(group: PstreamPickerGroup): PstreamPickerStream[] {
+    return group.streams.filter((item) => item.verifyState !== "dead");
+  }
+
+  function groupDead(group: PstreamPickerGroup): number {
+    return group.streams.length - groupStreams(group).length;
+  }
+
+  function groupSettled(group: PstreamPickerGroup): boolean {
+    return group.streams.every(
+      (item) => item.verifyState === "alive" || item.verifyState === "dead",
+    );
+  }
+
+  function groupEmbeds(group: PstreamPickerGroup): PlayableEmbed[] {
+    return embeds.filter((item) => item.extensionId === group.extensionId);
   }
 
   function playStream(item: PstreamPickerStream): void {
@@ -451,7 +578,7 @@
         <p>P-Stream packages search by TMDB id. This title has none yet, so no package can be queried.</p>
       </div>
     </div>
-  {:else if streams.length === 0 && embeds.length === 0}
+  {:else if !hasAnyRows}
     <div class="pstream-empty">
       <span class="empty-icon" aria-hidden="true"><Icon name={packages.length === 0 ? "info" : "search"} size={18} /></span>
       <div>
@@ -468,9 +595,9 @@
       </div>
     </div>
   {:else}
-    <p class="pstream-meta num">
-      <strong class="pstream-total">{streams.length}</strong>
-      {streams.length === 1 ? "stream" : "streams"} · {proxyCount} via proxy · {subtitleCount} with subtitles · {embeds.length} source {embeds.length === 1 ? "link" : "links"}
+    <p class="pstream-meta">
+      <strong class="pstream-total num">{visibleStreams.length}</strong>
+      {visibleStreams.length === 1 ? "stream" : "streams"} · <span class="num">{proxyCount}</span> via proxy · <span class="num">{subtitleCount}</span> with subtitles · <span class="num">{embeds.length}</span> source {embeds.length === 1 ? "link" : "links"}{#if deadCount > 0} · <span class="num">{deadCount}</span> unavailable{/if}
     </p>
     {#each failures as failure (failure.extensionId)}
       <p class="pstream-warning" role="status">
@@ -478,94 +605,116 @@
         <span><b>{failure.extensionName}</b> did not answer. {failure.message} Results below come from the packages that did.</span>
       </p>
     {/each}
-    {#if streams.length > 0}
-      <ul class="pstream-list">
-        {#each streams as item (streamKey(item))}
-          <li class="pstream-row">
-            <div class="pstream-main">
-              <span class="pstream-quality">{rowTitle(item)}</span>
-              <span class="pstream-addon">{item.sourceLabel}</span>
-              <span class="pstream-tags">
-                <span class="tag kind">{item.kind.toUpperCase()}</span>
-                {#if item.needsProxy}
-                  <span class="tag proxy">Via proxy</span>
-                {:else}
-                  <span class="tag direct">Direct</span>
-                {/if}
-                {#if item.hasCaptions}
-                  <span class="tag subs">Subtitles ({item.captions.length})</span>
-                {/if}
-                <span class="tag handoff-note">Plays in Marquee</span>
-              </span>
-            </div>
-            <button
-              class="button-line pstream-open"
-              type="button"
-              onclick={() => playStream(item)}
-              disabled={openingId !== null}
-              aria-label={`Play ${rowTitle(item)} from ${item.sourceLabel} in Marquee`}
-              title="Play this P-Stream file in Marquee. Proxy streams never expose headers to the page."
-            >
-              <Icon name="play" size={14} />
-              <span>Play</span>
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
     {#if embeds.length > 0}
       <p class="pstream-sub">
         {#if playableEmbeds > 0}
-          {playableEmbeds} of {embeds.length} source {embeds.length === 1 ? "link plays" : "links play"} in Marquee. The rest open in your browser.
+          <span class="num">{playableEmbeds}</span> of <span class="num">{embeds.length}</span> source {embeds.length === 1 ? "link plays" : "links play"} in Marquee. The rest open in your browser.
         {:else}
           Source links open in your browser. These packages find a link but do not define <code>pstream.embed</code>, so Marquee cannot turn one into a file.
         {/if}
       </p>
-      <ul class="pstream-list">
-        {#each embeds as embed (embed.extensionId + embed.url)}
-          <li class="pstream-row">
-            <div class="pstream-main">
-              <span class="pstream-quality">Source link</span>
-              <span class="pstream-addon">{embed.extensionName}</span>
-              <span class="pstream-tags">
-                <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
-                {#if embed.canPlay}
-                  <span class="tag handoff-note">Plays in Marquee</span>
-                {:else}
-                  <span class="tag handoff-note">Opens in browser</span>
-                {/if}
-              </span>
-            </div>
-            <div class="pstream-actions">
-              {#if embed.canPlay}
+    {/if}
+    {#each groups as group (group.extensionId)}
+      <div class="pstream-group">
+        {#if groupStreams(group).length > 0}
+          <ul class="pstream-list">
+            {#each groupStreams(group) as item (streamKey(item))}
+              <li class="pstream-row">
+                <div class="pstream-main">
+                  <span class="pstream-quality">{rowTitle(item)}</span>
+                  <span class="pstream-addon">{item.sourceLabel}</span>
+                  <span class="pstream-tags">
+                    <span class="tag kind">{item.kind.toUpperCase()}</span>
+                    {#if item.needsProxy}
+                      <span class="tag proxy">Via proxy</span>
+                    {:else}
+                      <span class="tag direct">Direct</span>
+                    {/if}
+                    {#if item.hasCaptions}
+                      <span class="tag subs">Subtitles (<span class="num">{item.captions.length}</span>)</span>
+                    {/if}
+                    {#if item.verifyState === "checking"}
+                      <span class="tag checking" role="status">Checking</span>
+                    {/if}
+                    <span class="tag handoff-note">Plays in Marquee</span>
+                  </span>
+                </div>
                 <button
                   class="button-line pstream-open"
                   type="button"
-                  onclick={() => playEmbed(embed)}
-                  disabled={openingId !== null}
-                  aria-label={`Play the source link from ${embed.extensionName} in Marquee`}
-                  title="Resolve this source link and play it in Marquee. The page sends the index, never the URL."
+                  onclick={() => playStream(item)}
+                  disabled={openingId !== null || item.verifyState === "checking"}
+                  aria-label={`Play ${rowTitle(item)} from ${item.sourceLabel} in Marquee`}
+                  title={item.verifyState === "checking"
+                    ? "This source is being checked. It plays once the check answers."
+                    : "Play this P-Stream file in Marquee. Proxy streams never expose headers to the page."}
                 >
                   <Icon name="play" size={14} />
                   <span>Play</span>
                 </button>
-              {/if}
-              <button
-                class="button-line pstream-open"
-                type="button"
-                onclick={() => void openEmbed(embed.extensionId, embed.url)}
-                disabled={openingId !== null}
-                aria-label={`Open source link from ${embed.extensionName} in your browser`}
-                title="Open the source link in your browser. It never plays inside Marquee."
-              >
-                <Icon name="external" size={14} />
-                <span>Open link</span>
-              </button>
+              </li>
+            {/each}
+          </ul>
+        {:else if group.streams.length > 0 && groupSettled(group)}
+          <div class="pstream-empty">
+            <span class="empty-icon" aria-hidden="true"><Icon name="alert" size={18} /></span>
+            <div>
+              <h4>{group.extensionName} sources did not answer</h4>
+              <p>Every file this package found for this title is unavailable right now. No source was served. Try another episode, or use an official handoff below.</p>
             </div>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+          </div>
+        {/if}
+        {#if groupEmbeds(group).length > 0}
+          <ul class="pstream-list">
+            {#each groupEmbeds(group) as embed (embed.extensionId + embed.url)}
+              <li class="pstream-row">
+                <div class="pstream-main">
+                  <span class="pstream-quality">Source link</span>
+                  <span class="pstream-addon">{embed.extensionName}</span>
+                  <span class="pstream-tags">
+                    <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
+                    {#if embed.canPlay}
+                      <span class="tag handoff-note">Plays in Marquee</span>
+                    {:else}
+                      <span class="tag handoff-note">Opens in browser</span>
+                    {/if}
+                  </span>
+                </div>
+                <div class="pstream-actions">
+                  {#if embed.canPlay}
+                    <button
+                      class="button-line pstream-open"
+                      type="button"
+                      onclick={() => playEmbed(embed)}
+                      disabled={openingId !== null}
+                      aria-label={`Play the source link from ${embed.extensionName} in Marquee`}
+                      title="Resolve this source link and play it in Marquee. The page sends the index, never the URL."
+                    >
+                      <Icon name="play" size={14} />
+                      <span>Play</span>
+                    </button>
+                  {/if}
+                  <button
+                    class="button-line pstream-open"
+                    type="button"
+                    onclick={() => void openEmbed(embed.extensionId, embed.url)}
+                    disabled={openingId !== null}
+                    aria-label={`Open source link from ${embed.extensionName} in your browser`}
+                    title="Open the source link in your browser. It never plays inside Marquee."
+                  >
+                    <Icon name="external" size={14} />
+                    <span>Open link</span>
+                  </button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if groupDead(group) > 0}
+          <p class="pstream-unavailable" role="status"><span class="num">{groupDead(group)}</span> sources unavailable right now</p>
+        {/if}
+      </div>
+    {/each}
     <p class="pstream-foot">Proxy streams load through the loopback proxy. The page never sends custom headers.</p>
   {/if}
 </div>
@@ -752,6 +901,23 @@
     letter-spacing: 0;
   }
 
+  .tag.checking {
+    border-color: var(--line-strong);
+    color: var(--muted);
+    animation: checking-pulse 1400ms ease-in-out infinite;
+  }
+
+  .pstream-group + .pstream-group {
+    margin-top: 14px;
+  }
+
+  .pstream-unavailable {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
   .pstream-open {
     flex: none;
     min-height: 36px;
@@ -821,10 +987,27 @@
     }
   }
 
+  @keyframes checking-pulse {
+    0%,
+    100% {
+      opacity: 0.55;
+      transform: translateY(0);
+    }
+    50% {
+      opacity: 1;
+      transform: translateY(-1px);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pstream-spinner {
       animation: none;
       border-top-color: var(--muted);
+    }
+
+    .tag.checking {
+      animation: none;
+      opacity: 1;
     }
 
     .pstream-row,

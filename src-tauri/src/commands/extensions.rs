@@ -2,7 +2,7 @@ use serde_json::Value;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::domain::ProgressSummary;
+use crate::domain::{ExtVerifyInput, ExtVerifyResult, ProgressSummary};
 use crate::error::{AppError, AppResult};
 use crate::ext::aether::AetherImportResult;
 use crate::ext::install::ExtensionInspect;
@@ -107,6 +107,17 @@ pub async fn extension_plan(
     state
         .extensions
         .plan(state.pstream_proxy.clone(), input)
+        .await
+}
+
+#[tauri::command]
+pub async fn extension_verify(
+    input: ExtVerifyInput,
+    state: State<'_, AppState>,
+) -> AppResult<ExtVerifyResult> {
+    state
+        .extensions
+        .verify(state.pstream_proxy.clone(), input)
         .await
 }
 

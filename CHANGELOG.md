@@ -15,6 +15,18 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Added
 
+- Source verification serves only working P-Stream rows. `extension_verify`
+  takes ids only, re-runs the package resolve in Rust and probes every returned
+  file row server side. Headered and proxy rows go through the loopback proxy
+  so their headers and playlist rewrite apply, headerless HLS fetches direct
+  and MP4 asks for one byte. A row gets five seconds, four run at once and the
+  whole check ends inside twelve seconds. Results cache for 120 seconds and
+  clear when a package is removed. The picker and the player's Source menu show
+  a Checking badge while a row is probed, hide dead rows behind one
+  "sources unavailable right now" line, and name the package when all of its
+  sources fail. No URL, header or upstream body crosses the bridge or reaches a
+  log.
+
 - The player has a real quality menu for Jellyfin, Plex and P-Stream sources.
   Jellyfin and Plex list the plan variants and switch them client side. P-Stream
   lists the file rows from the source picker and switches with the existing
@@ -84,6 +96,11 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Fixed
 
+- Episode autoplay no longer plays a previous query's first row. Each autoplay
+  token now owns the resolve it started and waits for that resolve to finish
+  verification before choosing a row from a snapshot copied after the answer.
+  If no source survives verification, the episode row says no source is working
+  for that episode right now.
 - HLS rows from the youplex proxy now rewrite in the loopback proxy. A master
   served as `text/html` behind a `/proxy?url=` wrapper is recognised by its
   `#EXTM3U` body, so its variants and segments become loopback URLs instead of

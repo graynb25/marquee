@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
+use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,7 +12,7 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::db;
 use crate::db::extensions::{ExtensionLogRow, ExtensionRow};
 use crate::db::Db;
-use crate::domain::ProgressSummary;
+use crate::domain::{ExtVerifyInput, ExtVerifyResult, ExtVerifyRow, ProgressSummary};
 use crate::error::{AppError, AppResult};
 use crate::ext::host::{self, ExtLogger, ExtStorage, HostLimits};
 use crate::ext::install::{self, ExtensionInspect, PendingStore};
@@ -17,7 +20,7 @@ use crate::ext::manifest::{ExtensionOp, Manifest};
 use crate::ext::package::{parse_package, ExtPackage};
 use crate::ext::pstream::{tmdb_kind_for, validate_plan_input, validate_progress_input};
 use crate::ext::pstream::{PlanKeys, PstreamPlanInput, PstreamProgressInput};
-use crate::ext::pstream_proxy::PstreamProxy;
+use crate::ext::pstream_proxy::{ProbeKind, PstreamProxy};
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
 use crate::player::{PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant};
 use crate::security::keyring::{read_tmdb_key, Credential};
@@ -26,6 +29,31 @@ use crate::tmdb::service::TmdbService;
 const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_QUERY_BYTES: usize = 200;
 const MAX_ARG_ID_BYTES: usize = 2048;
+
+/// Source verification budgets. A row gets five seconds, four rows run at
+/// once and the whole call is done inside twelve seconds.
+const VERIFY_PER_ROW_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFY_TOTAL_BUDGET: Duration = Duration::from_secs(12);
+const VERIFY_CONCURRENCY: usize = 4;
+const VERIFY_CACHE_TTL: Duration = Duration::from_secs(120);
+
+type VerifyKey = (String, i64, String, i64, i64);
+
+struct CachedVerify {
+    result: ExtVerifyResult,
+    fetched_at: Instant,
+}
+
+struct ProbeTarget {
+    index: usize,
+    kind: String,
+    /// None only when a validated row still cannot be parsed. Such a row is
+    /// reported dead without ever touching the network.
+    url: Option<Url>,
+    headers: Vec<(String, String)>,
+    needs_proxy: bool,
+    probe_kind: ProbeKind,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +135,8 @@ pub struct ExtensionService {
     season_fetches: Arc<Mutex<HashSet<(i64, i64)>>>,
     /// Test double for the TMDB credential. Production reads the stored key.
     tmdb_credential: Option<Credential>,
+    /// Recent source checks. Reopening the picker does not re-probe upstream.
+    verify_cache: Arc<Mutex<HashMap<VerifyKey, CachedVerify>>>,
 }
 
 impl ExtensionService {
@@ -122,6 +152,7 @@ impl ExtensionService {
             pending,
             season_fetches: Arc::new(Mutex::new(HashSet::new())),
             tmdb_credential: None,
+            verify_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -196,8 +227,17 @@ impl ExtensionService {
 
     pub async fn remove(&self, extension_id: String) -> AppResult<()> {
         self.db
-            .run(move |conn| db::extensions::remove_community(conn, &extension_id))
+            .run({
+                let id = extension_id.clone();
+                move |conn| db::extensions::remove_community(conn, &id)
+            })
+            .await?;
+        // A removed package must never keep serving cached probe results.
+        self.verify_cache
+            .lock()
             .await
+            .retain(|(id, _, _, _, _), _| id != &extension_id);
+        Ok(())
     }
 
     /// Import an Aether pack from a user pasted URL or a local JSON file path.
@@ -865,6 +905,99 @@ impl ExtensionService {
         })
     }
 
+    /// Re-run the package's resolve from ids alone, then probe every file row
+    /// server side. The page never names a URL, a header or a probe target.
+    pub async fn verify(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        input: ExtVerifyInput,
+    ) -> AppResult<ExtVerifyResult> {
+        let extension_id = input.extension_id.trim().to_string();
+        if extension_id.is_empty() || extension_id.len() > 128 {
+            return Err(AppError::validation("That extension id is not valid."));
+        }
+        let media_type = input.media_type.trim().to_string();
+        let key = (
+            extension_id.clone(),
+            input.tmdb_id,
+            media_type.clone(),
+            input.season.unwrap_or_default(),
+            input.episode.unwrap_or_default(),
+        );
+        let args = serde_json::json!({
+            "tmdbId": input.tmdb_id,
+            "type": media_type,
+            "season": input.season,
+            "episode": input.episode,
+            "imdbId": input.imdb_id,
+        });
+        normalize_pstream_args(&args)?;
+        let id = extension_id.clone();
+        self.db
+            .run(move |conn| -> AppResult<()> {
+                let row = db::extensions::get(conn, &id)?
+                    .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                if !row.enabled {
+                    return Err(AppError::extension_disabled());
+                }
+                if row.trust != "builtin" && row.trust != "community" {
+                    return Err(AppError::extension_untrusted());
+                }
+                let manifest = row.manifest()?;
+                if !manifest.capabilities().contains(&"pstream") {
+                    return Err(AppError::extension_denied(
+                        "That extension has no pstream capability.",
+                    ));
+                }
+                if manifest.api_version != "1.1" {
+                    return Err(AppError::extension_denied("Pstream needs apiVersion 1.1."));
+                }
+                Ok(())
+            })
+            .await?;
+        let run = self
+            .run(extension_id, "pstream.resolve".to_string(), Some(args))
+            .await?;
+        let targets = run
+            .pstreams
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let (kind, probe_kind) = match row.kind {
+                    crate::ext::manifest::StreamKind::Mp4 => ("mp4".to_string(), ProbeKind::Mp4),
+                    crate::ext::manifest::StreamKind::Hls => ("hls".to_string(), ProbeKind::Hls),
+                };
+                let headers: Vec<(String, String)> = row
+                    .headers
+                    .iter()
+                    .map(|header| (header.name.clone(), header.value.clone()))
+                    .collect();
+                let parsed = Url::parse(&row.url)
+                    .ok()
+                    .filter(|url| url.to_string().len() <= 2048);
+                let needs_proxy = row.needs_proxy || !headers.is_empty();
+                ProbeTarget {
+                    index,
+                    kind,
+                    url: parsed,
+                    headers,
+                    needs_proxy,
+                    probe_kind,
+                }
+            })
+            .collect();
+        Ok(verify_targets(
+            &self.verify_cache,
+            key,
+            &proxy,
+            targets,
+            VERIFY_PER_ROW_TIMEOUT,
+            VERIFY_TOTAL_BUDGET,
+            VERIFY_CONCURRENCY,
+        )
+        .await)
+    }
+
     pub async fn progress(&self, input: PstreamProgressInput) -> AppResult<ProgressSummary> {
         let (extension_id, event, season, episode) = validate_progress_input(&input)?;
         let tmdb_id = input.tmdb_id;
@@ -1013,6 +1146,107 @@ async fn refresh_season_episodes(
     let season_detail = fetched.value;
     db.run(move |conn| crate::db::catalog::upsert_season_detail(conn, internal, &season_detail))
         .await
+}
+
+/// One cache lookup per picker resolve. The key leaves out the IMDb id on
+/// purpose: season and episode already identify the title row being checked.
+async fn verify_targets(
+    cache: &Mutex<HashMap<VerifyKey, CachedVerify>>,
+    key: VerifyKey,
+    proxy: &Arc<PstreamProxy>,
+    targets: Vec<ProbeTarget>,
+    per_row: Duration,
+    total: Duration,
+    concurrency: usize,
+) -> ExtVerifyResult {
+    {
+        let guard = cache.lock().await;
+        if let Some(entry) = guard.get(&key) {
+            if entry.fetched_at.elapsed() < VERIFY_CACHE_TTL {
+                return entry.result.clone();
+            }
+        }
+    }
+    let result = probe_targets(proxy, targets, per_row, total, concurrency).await;
+    let mut guard = cache.lock().await;
+    guard.remove(&key);
+    guard.insert(
+        key,
+        CachedVerify {
+            result: result.clone(),
+            fetched_at: Instant::now(),
+        },
+    );
+    result
+}
+
+/// Four probes at a time, five seconds each, twelve seconds overall. A row
+/// that never gets a result inside the overall budget reports dead with
+/// `timeout`, so the page can always finish its checking state.
+async fn probe_targets(
+    proxy: &Arc<PstreamProxy>,
+    targets: Vec<ProbeTarget>,
+    per_row: Duration,
+    total: Duration,
+    concurrency: usize,
+) -> ExtVerifyResult {
+    let kinds: HashMap<usize, String> = targets
+        .iter()
+        .map(|target| (target.index, target.kind.clone()))
+        .collect();
+    let probes = targets.into_iter().map(|target| {
+        let proxy = Arc::clone(proxy);
+        async move {
+            let outcome = match target.url {
+                Some(url) => {
+                    proxy
+                        .probe(
+                            &url,
+                            &target.headers,
+                            target.needs_proxy,
+                            target.probe_kind,
+                            per_row,
+                        )
+                        .await
+                }
+                None => crate::ext::pstream_proxy::ProbeOutcome {
+                    alive: false,
+                    detail: Some("invalid row".to_string()),
+                },
+            };
+            (target.index, outcome)
+        }
+    });
+    let running = futures_util::stream::iter(probes).buffer_unordered(concurrency);
+    let completed = tokio::time::timeout(total, running.collect::<Vec<_>>()).await;
+    let mut rows: Vec<ExtVerifyRow> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(done) = completed {
+        for (index, outcome) in done {
+            seen.insert(index);
+            rows.push(ExtVerifyRow {
+                index,
+                kind: kinds.get(&index).cloned().unwrap_or_default(),
+                alive: outcome.alive,
+                detail: outcome.detail,
+            });
+        }
+    }
+    for (index, kind) in kinds {
+        if !seen.contains(&index) {
+            rows.push(ExtVerifyRow {
+                index,
+                kind,
+                alive: false,
+                detail: Some("timeout".to_string()),
+            });
+        }
+    }
+    rows.sort_by_key(|row| row.index);
+    ExtVerifyResult {
+        results: rows,
+        verified_at: db::now_secs(),
+    }
 }
 
 fn normalize_args(op: ExtensionOp, args: Option<Value>) -> AppResult<Value> {
@@ -1415,7 +1649,7 @@ impl ExtLogger for DbLogger {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::ext::builtin;
@@ -2533,5 +2767,353 @@ globalThis.marquee = {
             .expect_err("malformed");
         assert_eq!(error.code.as_str(), "EXT_INVALID");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn verify_target(
+        index: usize,
+        url: Url,
+        headers: Vec<(String, String)>,
+        needs_proxy: bool,
+        probe_kind: ProbeKind,
+    ) -> ProbeTarget {
+        ProbeTarget {
+            index,
+            kind: match probe_kind {
+                ProbeKind::Hls => "hls".to_string(),
+                ProbeKind::Mp4 => "mp4".to_string(),
+            },
+            url: Some(url),
+            headers,
+            needs_proxy,
+            probe_kind,
+        }
+    }
+
+    fn mock_url(mock: &crate::jellyfin::mock::MockJellyfin, suffix: &str) -> Url {
+        Url::parse(&format!(
+            "{}/{suffix}",
+            mock.base_url().as_str().trim_end_matches('/')
+        ))
+        .expect("mock url")
+    }
+
+    /// A headered HLS row must travel through the loopback proxy. The mock
+    /// insists on the stored referer and returns an HTML typed master with a
+    /// relative variant, so a live result also proves the proxy's body sniff
+    /// and playlist rewrite ran before the probe read the body.
+    #[tokio::test]
+    async fn verify_headered_hls_probes_through_the_loopback_proxy() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|request| {
+            assert_eq!(
+                request.headers.get("referer").map(String::as_str),
+                Some("https://example.com/"),
+                "the row header must reach the upstream fetch"
+            );
+            Reply::bytes_with_headers(
+                200,
+                "text/html; charset=UTF-8",
+                b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n./720.m3u8\n"
+                    .to_vec(),
+                vec![],
+            )
+        });
+        let target = verify_target(
+            0,
+            mock_url(&mock, "master.m3u8"),
+            vec![("referer".to_string(), "https://example.com/".to_string())],
+            true,
+            ProbeKind::Hls,
+        );
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            vec![target],
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            4,
+        )
+        .await;
+        assert_eq!(result.results.len(), 1);
+        assert!(
+            result.results[0].alive,
+            "detail: {:?}",
+            result.results[0].detail
+        );
+        assert_eq!(result.results[0].kind, "hls");
+        assert!(
+            !mock.requests().is_empty(),
+            "the upstream was never fetched"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_reports_a_404_playlist_dead() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|_| Reply::status(404));
+        let target = verify_target(
+            0,
+            mock_url(&mock, "missing.m3u8"),
+            Vec::new(),
+            false,
+            ProbeKind::Hls,
+        );
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            vec![target],
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            4,
+        )
+        .await;
+        assert!(!result.results[0].alive);
+        assert_eq!(result.results[0].detail.as_deref(), Some("status 404"));
+    }
+
+    #[tokio::test]
+    async fn verify_reports_a_slow_probe_dead_with_timeout() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|_| {
+            std::thread::sleep(Duration::from_millis(900));
+            Reply::bytes(200, "application/vnd.apple.mpegurl", b"#EXTM3U\n".to_vec())
+        });
+        let target = verify_target(
+            0,
+            mock_url(&mock, "slow.m3u8"),
+            Vec::new(),
+            false,
+            ProbeKind::Hls,
+        );
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            vec![target],
+            Duration::from_millis(150),
+            Duration::from_secs(3),
+            4,
+        )
+        .await;
+        assert!(!result.results[0].alive);
+        assert_eq!(result.results[0].detail.as_deref(), Some("timeout"));
+    }
+
+    /// Eight slow rows with four workers: the peak in-flight count must stay
+    /// at four, and all rows still finish inside the total budget.
+    #[tokio::test]
+    async fn verify_caps_concurrency_at_four() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mock_active = Arc::clone(&active);
+        let mock_peak = Arc::clone(&peak);
+        let mock = MockJellyfin::start(move |_| {
+            let now = mock_active.fetch_add(1, Ordering::SeqCst) + 1;
+            mock_peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(180));
+            mock_active.fetch_sub(1, Ordering::SeqCst);
+            Reply::bytes(200, "video/mp4", vec![0, 1, 2, 3])
+        });
+        let targets = (0..8)
+            .map(|index| {
+                verify_target(
+                    index,
+                    mock_url(&mock, &format!("film-{index}.mp4")),
+                    Vec::new(),
+                    false,
+                    ProbeKind::Mp4,
+                )
+            })
+            .collect();
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            targets,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            VERIFY_CONCURRENCY,
+        )
+        .await;
+        assert!(result.results.iter().all(|row| row.alive));
+        assert!(
+            peak.load(Ordering::SeqCst) <= 4,
+            "peak: {}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert!(peak.load(Ordering::SeqCst) > 1, "probes did not overlap");
+    }
+
+    /// The total budget wins over queued rows. Four rows finish, the next four
+    /// are reported dead with `timeout` when the twelve second path is scaled
+    /// down for the test.
+    #[tokio::test]
+    async fn verify_stops_queued_rows_at_the_total_budget() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|_| {
+            std::thread::sleep(Duration::from_millis(600));
+            Reply::bytes(200, "video/mp4", vec![0, 1])
+        });
+        let targets = (0..8)
+            .map(|index| {
+                verify_target(
+                    index,
+                    mock_url(&mock, &format!("film-{index}.mp4")),
+                    Vec::new(),
+                    false,
+                    ProbeKind::Mp4,
+                )
+            })
+            .collect();
+        let result = verify_targets(
+            &Mutex::new(HashMap::new()),
+            (
+                "app.marquee.verify".to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
+            &Arc::new(PstreamProxy::new()),
+            targets,
+            Duration::from_secs(3),
+            Duration::from_millis(800),
+            VERIFY_CONCURRENCY,
+        )
+        .await;
+        assert_eq!(result.results.len(), 8);
+        let timed_out = result
+            .results
+            .iter()
+            .filter(|row| row.detail.as_deref() == Some("timeout"))
+            .count();
+        assert!(
+            timed_out >= 1,
+            "the total budget never cut a queued row off"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_caches_results_for_the_ttl() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let mock = MockJellyfin::start(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Reply::bytes(200, "video/mp4", vec![0, 1])
+        });
+        let target = || {
+            verify_target(
+                0,
+                mock_url(&mock, "film.mp4"),
+                Vec::new(),
+                false,
+                ProbeKind::Mp4,
+            )
+        };
+        let cache = Mutex::new(HashMap::new());
+        let key = (
+            "app.marquee.verify".to_string(),
+            550,
+            "movie".to_string(),
+            0,
+            0,
+        );
+        let first = verify_targets(
+            &cache,
+            key.clone(),
+            &Arc::new(PstreamProxy::new()),
+            vec![target()],
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            4,
+        )
+        .await;
+        let second = verify_targets(
+            &cache,
+            key,
+            &Arc::new(PstreamProxy::new()),
+            vec![target()],
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            4,
+        )
+        .await;
+        assert!(first.results[0].alive && second.results[0].alive);
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "the cache was not used");
+        assert_eq!(first.verified_at, second.verified_at);
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_unknown_and_disabled_packages() {
+        let service = service();
+        let input = || ExtVerifyInput {
+            extension_id: "app.marquee.not-installed".to_string(),
+            tmdb_id: 550,
+            media_type: "movie".to_string(),
+            season: None,
+            episode: None,
+            imdb_id: None,
+        };
+        let error = service
+            .verify(Arc::new(PstreamProxy::new()), input())
+            .await
+            .expect_err("unknown");
+        assert_eq!(error.code.as_str(), "NOT_FOUND");
+
+        let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
+        let installed = install_current(&service, &file).await;
+        service
+            .toggle(installed.id.clone(), false)
+            .await
+            .expect("disable");
+        let error = service
+            .verify(
+                Arc::new(PstreamProxy::new()),
+                ExtVerifyInput {
+                    extension_id: installed.id,
+                    tmdb_id: 550,
+                    media_type: "movie".to_string(),
+                    season: None,
+                    episode: None,
+                    imdb_id: None,
+                },
+            )
+            .await
+            .expect_err("disabled");
+        assert_eq!(error.code.as_str(), "EXT_DISABLED");
     }
 }

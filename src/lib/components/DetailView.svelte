@@ -788,7 +788,7 @@
                       {#if !canQuerySources}
                         <span class="ep-play-note">{sourceDisabledReason}</span>
                       {:else if noSource}
-                        <span class="ep-play-note" role="status">No source has this episode yet</span>
+                        <span class="ep-play-note" role="status">No source is working for this episode right now</span>
                       {/if}
                     </div>
                     <button

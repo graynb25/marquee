@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -44,6 +45,38 @@ const FORWARDED_HEADERS: &[&str] = &[
 struct ProxyEntry {
     url: Url,
     headers: Vec<(String, String)>,
+}
+
+/// What a source check asks for. A headered row takes the loopback route so
+/// the stored headers and the playlist rewrite apply. A headerless HLS row is
+/// fetched directly. An MP4 row asks for one byte, not a whole film.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeKind {
+    Hls,
+    Mp4,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeOutcome {
+    pub alive: bool,
+    /// One safe word or a status number. Never a URL, header or upstream body.
+    pub detail: Option<String>,
+}
+
+impl ProbeOutcome {
+    fn alive() -> Self {
+        Self {
+            alive: true,
+            detail: None,
+        }
+    }
+
+    fn dead(detail: impl Into<String>) -> Self {
+        Self {
+            alive: false,
+            detail: Some(detail.into()),
+        }
+    }
 }
 
 struct ProxyBase {
@@ -146,6 +179,92 @@ impl PstreamProxy {
             });
         }
         Ok(base_url)
+    }
+
+    /// Probe one validated source row. The URL and headers come from Rust's
+    /// resolve result, never from the page. A probe that runs past its budget
+    /// reports dead with `timeout` and produces no log line.
+    pub async fn probe(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        needs_proxy: bool,
+        kind: ProbeKind,
+        timeout: Duration,
+    ) -> ProbeOutcome {
+        match tokio::time::timeout(timeout, self.probe_fetch(url, headers, needs_proxy, kind)).await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => ProbeOutcome::dead("timeout"),
+        }
+    }
+
+    async fn probe_fetch(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        needs_proxy: bool,
+        kind: ProbeKind,
+    ) -> ProbeOutcome {
+        let fetch_url = if needs_proxy || !headers.is_empty() {
+            let id = self.register(url.clone(), headers.to_vec());
+            match self.proxy_url_for(&id).await {
+                Ok(fetch_url) => fetch_url,
+                Err(_) => return ProbeOutcome::dead("proxy unavailable"),
+            }
+        } else {
+            url.to_string()
+        };
+        let mut request = self
+            .client
+            .get(&fetch_url)
+            .header(ACCEPT_ENCODING, "identity");
+        if kind == ProbeKind::Mp4 {
+            request = request.header(RANGE, "bytes=0-0");
+        }
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => return ProbeOutcome::dead("request failed"),
+        };
+        let status = response.status();
+        match kind {
+            ProbeKind::Hls => {
+                if status != reqwest::StatusCode::OK {
+                    return ProbeOutcome::dead(format!("status {}", status.as_u16()));
+                }
+                // The proxy has already rewritten this playlist. Its body is
+                // the same one the player will get, so sniff it here.
+                let prefix = take_prefix(&mut response, PLAYLIST_PEEK_BYTES).await;
+                if playlist_prefix(&prefix) {
+                    ProbeOutcome::alive()
+                } else {
+                    ProbeOutcome::dead("not a playlist")
+                }
+            }
+            ProbeKind::Mp4 => {
+                if status != reqwest::StatusCode::OK
+                    && status != reqwest::StatusCode::PARTIAL_CONTENT
+                {
+                    return ProbeOutcome::dead(format!("status {}", status.as_u16()));
+                }
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let video_ish = content_type.contains("video/")
+                    || content_type.contains("application/octet-stream")
+                    || content_type.contains("mp4")
+                    || content_type.contains("webm");
+                let prefix = take_prefix(&mut response, 1).await;
+                if video_ish || !prefix.is_empty() {
+                    ProbeOutcome::alive()
+                } else {
+                    ProbeOutcome::dead("empty response")
+                }
+            }
+        }
     }
 }
 

@@ -41,6 +41,7 @@
     extensionPlan,
     extensionProgressSet,
     extensionRunPstream,
+    extensionVerify,
     isOfflineError,
     mediaPlaybackOpen,
     mediaProgressSet,
@@ -82,6 +83,7 @@
     kind: "mp4" | "hls";
     needsProxy: boolean;
     captionCount: number;
+    verifyState: "checking" | "alive" | "dead";
   }
 
   interface SwitchContext {
@@ -96,7 +98,7 @@
     applied: boolean;
   }
 
-  type PstreamRowsStatus = "idle" | "loading" | "ready" | "error";
+  type PstreamRowsStatus = "idle" | "loading" | "verifying" | "ready" | "error";
   type ErrorPanelKind = "transcode" | "source" | "generic";
 
   const SWITCH_PLAN_TIMEOUT = Symbol("switch-plan-timeout");
@@ -145,6 +147,7 @@
   let pstreamSelection = $state<PstreamPendingSelection | null>(null);
   let pstreamRows = $state<PstreamMenuRow[]>([]);
   let pstreamRowsStatus = $state<PstreamRowsStatus>("idle");
+  let pstreamUnavailable = $state(0);
   let pstreamEmbedIndex = $state<number | null>(null);
   let pstreamImdbId = $state<string | null>(null);
   let switchBusy = $state(false);
@@ -300,8 +303,14 @@
     if (pstreamRowsStatus === "idle" || pstreamRowsStatus === "loading") {
       return "Reading source options.";
     }
+    if (pstreamRowsStatus === "verifying") {
+      return "Checking sources.";
+    }
     if (pstreamRowsStatus === "error") {
       return "Source options could not load. Go back and press Play again.";
+    }
+    if (pstreamRows.length === 0 && pstreamUnavailable > 0) {
+      return `${pstreamUnavailable} sources unavailable right now.`;
     }
     if (pstreamRows.length === 0) {
       return "This package finds links only. Open the source link from the detail page.";
@@ -910,11 +919,13 @@
     const selection = pstreamSelection;
     if (!selection) {
       pstreamRows = [];
+      pstreamUnavailable = 0;
       pstreamRowsStatus = "ready";
       return;
     }
     const generation = ++pstreamRowsGeneration;
     pstreamRowsStatus = "loading";
+    pstreamUnavailable = 0;
     try {
       const result = await extensionRunPstream(selection.extensionId, {
         tmdbId: selection.tmdbId,
@@ -925,7 +936,7 @@
       });
       if (cancelled || generation !== pstreamRowsGeneration) return;
       const sourceLabel = pstreamExtensionName(plan);
-      pstreamRows = result.pstreams.map((stream, index) => ({
+      const resolved: PstreamMenuRow[] = result.pstreams.map((stream, index) => ({
         streamIndex: index,
         extensionId: selection.extensionId,
         sourceLabel,
@@ -933,11 +944,35 @@
         kind: stream.kind,
         needsProxy: stream.needsProxy,
         captionCount: stream.captions.length,
+        verifyState: "checking",
       }));
+      pstreamRows = resolved;
+      pstreamRowsStatus = "verifying";
+      try {
+        const verified = await extensionVerify({
+          extensionId: selection.extensionId,
+          tmdbId: selection.tmdbId,
+          type: selection.type,
+          season: selection.season,
+          episode: selection.episode,
+          imdbId: pstreamImdbId,
+        });
+        if (cancelled || generation !== pstreamRowsGeneration) return;
+        const alive = new Set(
+          verified.results.filter((row) => row.alive).map((row) => row.index),
+        );
+        pstreamRows = resolved.filter((row) => alive.has(row.streamIndex));
+        pstreamUnavailable = resolved.length - pstreamRows.length;
+      } catch {
+        if (cancelled || generation !== pstreamRowsGeneration) return;
+        pstreamRows = [];
+        pstreamUnavailable = resolved.length;
+      }
       pstreamRowsStatus = "ready";
     } catch {
       if (cancelled || generation !== pstreamRowsGeneration) return;
       pstreamRows = [];
+      pstreamUnavailable = 0;
       pstreamRowsStatus = "error";
     }
   }
@@ -993,7 +1028,11 @@
         );
         return;
       }
-      if (pstreamRowsStatus === "loading" || pstreamRowsStatus === "idle") {
+      if (
+        pstreamRowsStatus === "loading" ||
+        pstreamRowsStatus === "idle" ||
+        pstreamRowsStatus === "verifying"
+      ) {
         return;
       }
       if (pstreamRowsStatus === "error") {
@@ -1002,7 +1041,9 @@
       }
       if (pstreamRows.length === 0) {
         app.announce(
-          "This package finds links only. Open the source link from the detail page.",
+          pstreamUnavailable > 0
+            ? `${pstreamUnavailable} sources unavailable right now.`
+            : "This package finds links only. Open the source link from the detail page.",
         );
         return;
       }
@@ -2619,7 +2660,7 @@
                         </span>
                       </span>
                     </button>
-                  {:else if pstreamRowsStatus === "ready"}
+                  {:else if pstreamRowsStatus === "ready" || pstreamRowsStatus === "verifying"}
                     {#each pstreamRows as row (row.streamIndex)}
                       {@const checked = pstreamActiveRow?.streamIndex === row.streamIndex}
                       <button
@@ -2628,6 +2669,8 @@
                         type="button"
                         role="menuitemradio"
                         aria-checked={checked}
+                        aria-disabled={row.verifyState === "checking"}
+                        disabled={row.verifyState === "checking"}
                         title={pstreamRowLabel(row)}
                         onclick={() => void switchPstreamRow(row)}
                       >
@@ -2635,7 +2678,12 @@
                           {#if checked}<Icon name="check" size={13} />{/if}
                         </span>
                         <span class="source-body">
-                          <span class="source-line1">{pstreamRowLabel(row)}</span>
+                          <span class="source-line1">
+                            {pstreamRowLabel(row)}
+                            {#if row.verifyState === "checking"}
+                              <span class="source-checking" role="status">Checking</span>
+                            {/if}
+                          </span>
                           <span class="source-line2">
                             {row.needsProxy ? "Via proxy" : "Direct"}, {row.captionCount > 0
                               ? `Subtitles (${row.captionCount})`
@@ -2644,6 +2692,9 @@
                         </span>
                       </button>
                     {/each}
+                    {#if pstreamUnavailable > 0}
+                      <p class="menu-unavailable" role="status"><span class="num">{pstreamUnavailable}</span> sources unavailable right now</p>
+                    {/if}
                   {/if}
                   {#if qualityHint}
                     <p class="menu-hint">{qualityHint}</p>
@@ -3223,6 +3274,34 @@
     line-height: 1.4;
   }
 
+  .source-checking {
+    margin-left: 6px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+    animation: source-checking-pulse 1400ms ease-in-out infinite;
+  }
+
+  .menu-unavailable {
+    padding: 8px 14px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  @keyframes source-checking-pulse {
+    0%,
+    100% {
+      opacity: 0.6;
+      transform: translateY(0);
+    }
+    50% {
+      opacity: 1;
+      transform: translateY(-1px);
+    }
+  }
+
   .cc-wrap {
     position: relative;
   }
@@ -3467,6 +3546,11 @@
     .spinner {
       animation: none;
       border-color: var(--muted);
+    }
+
+    .source-checking {
+      animation: none;
+      opacity: 1;
     }
   }
 </style>
