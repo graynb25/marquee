@@ -200,6 +200,21 @@ extension watch and Up next fixes, the release stack, and this release commit.
   by title, use `tmdbId` or define `pstream.embed`. Recorded in
   `docs/EXTENSION-API.md` 10.2 and 10.3.
 
+### Verified
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (375 passed, 1 ignored live TMDB smoke test), `pnpm check` (0 errors, 0
+  warnings) and `pnpm build` on the release commit.
+- Signed NSIS build at 0.126.0: `Marquee_0.126.0_x64-setup.exe` (8,179,344
+  bytes), its `.sig` whose trusted comment carries `version:0.126.0`,
+  `latest.json` without a BOM whose signature matches the `.sig`, and
+  `Marquee_0.126.0_x64-portable.zip`.
+- Published to the public `graynb25/marquee-releases` repository as release
+  `v0.126.0` with the installer, signature, portable zip, manifest and
+  `SHA256SUMS.txt`. Anonymous checks with no token: the feed URL returns 200
+  with version 0.126.0, and the installer and portable zip download and match
+  their SHA-256 hashes.
+
 ## 0.106.0 - 2026-11-23
 
 ### Added
