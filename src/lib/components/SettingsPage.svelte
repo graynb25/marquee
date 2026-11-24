@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { check, Update } from "@tauri-apps/plugin-updater";
   import {
     describeApiError,
     getDemoJellyfinState,
@@ -24,6 +25,18 @@
   import { getAppInfo, isTauri, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import {
+    UPDATE_FEED_MISSING,
+    downloadLabel,
+    downloadPercent,
+    formatReleaseDate,
+    initialDownloadProgress,
+    missingReleaseFeed,
+    releaseNotesExcerpt,
+    trackDownload,
+    type DownloadProgress,
+    type UpdatePhase,
+  } from "../updater";
   import AttributionFooter from "./AttributionFooter.svelte";
   import Icon from "./Icon.svelte";
   import ProviderMark from "./ProviderMark.svelte";
@@ -99,6 +112,41 @@
     plexUrl.trim().length > 0 &&
       plexToken.trim().length > 0 &&
       (!plexPrivate || plexGrant),
+  );
+
+  type ReleaseInfo = { version: string; date?: string; body?: string };
+
+  let updatePhase = $state<UpdatePhase>("idle");
+  let updateMessage = $state(UPDATE_FEED_MISSING);
+  let updateInfo = $state<ReleaseInfo | null>(null);
+  let updateSoftError = $state(false);
+  let download = $state<DownloadProgress>(initialDownloadProgress());
+  let activeUpdate: Update | null = null;
+  let updaterDisposed = false;
+
+  const currentVersion = $derived(
+    app.appVersion || appInfo?.version || __APP_VERSION__,
+  );
+  const updateBusy = $derived(
+    updatePhase === "checking" ||
+      updatePhase === "downloading" ||
+      updatePhase === "installing",
+  );
+  const updateTone = $derived(
+    updatePhase === "error"
+      ? updateSoftError
+        ? "warning"
+        : "error"
+      : updatePhase === "current" || updatePhase === "installed"
+        ? "success"
+        : "muted",
+  );
+  const updateStatus = $derived(
+    updatePhase === "downloading" ? downloadLabel(download) : updateMessage,
+  );
+  const updatePercent = $derived(downloadPercent(download));
+  const updateNotes = $derived(
+    updateInfo ? releaseNotesExcerpt(updateInfo.body) : "",
   );
 
   onMount(() => {
@@ -474,6 +522,99 @@
     await app.previewFirstRun();
     router.navigate("/home");
   }
+
+  async function closeActiveUpdate(): Promise<void> {
+    const previous = activeUpdate;
+    activeUpdate = null;
+    if (!previous) return;
+    try {
+      await previous.close();
+    } catch {
+      // The plugin releases the resource when the app closes.
+    }
+  }
+
+  async function checkForUpdates(): Promise<void> {
+    if (!desktop || updateBusy) return;
+    updatePhase = "checking";
+    updateMessage = "Checking the signed release feed.";
+    updateInfo = null;
+    updateSoftError = false;
+    download = initialDownloadProgress();
+    await closeActiveUpdate();
+    try {
+      const found = await check();
+      if (updaterDisposed) {
+        if (found) await found.close().catch(() => {});
+        return;
+      }
+      if (!found) {
+        updatePhase = "current";
+        updateMessage = "You are up to date.";
+        return;
+      }
+      activeUpdate = found;
+      updateInfo = { version: found.version, date: found.date, body: found.body };
+      updatePhase = "available";
+      updateMessage = `Marquee ${found.version} is available.`;
+    } catch (error) {
+      if (updaterDisposed) return;
+      const absent = missingReleaseFeed(error);
+      updatePhase = "error";
+      updateSoftError = absent;
+      updateMessage = absent
+        ? UPDATE_FEED_MISSING
+        : `Update check failed. ${describeApiError(error)}`;
+    }
+  }
+
+  async function downloadUpdate(): Promise<void> {
+    const update = activeUpdate;
+    if (!update || updateBusy) return;
+    const version = updateInfo?.version ?? update.version;
+    updateSoftError = false;
+    updatePhase = "downloading";
+    updateMessage = `Downloading Marquee ${version}.`;
+    download = initialDownloadProgress();
+    try {
+      await update.download((event) => {
+        download = trackDownload(download, event);
+      });
+      if (updaterDisposed) return;
+      updatePhase = "ready";
+      updateMessage = `Marquee ${version} is downloaded. Install it to finish.`;
+    } catch (error) {
+      if (updaterDisposed) return;
+      updatePhase = "error";
+      updateSoftError = false;
+      updateMessage = `Update download failed. ${describeApiError(error)}`;
+    }
+  }
+
+  async function installUpdate(): Promise<void> {
+    const update = activeUpdate;
+    if (!update || updateBusy) return;
+    const version = updateInfo?.version ?? update.version;
+    updateSoftError = false;
+    updatePhase = "installing";
+    updateMessage = `Installing Marquee ${version}. Marquee closes and reopens when the installer finishes.`;
+    try {
+      await update.install({ restartAfterInstall: true });
+      if (updaterDisposed) return;
+      updatePhase = "installed";
+      updateMessage = `Marquee ${version} is installed. Marquee reopens when the installer finishes.`;
+    } catch (error) {
+      if (updaterDisposed) return;
+      updatePhase = "error";
+      updateSoftError = false;
+      updateMessage = `Update install failed. ${describeApiError(error)}`;
+    }
+  }
+
+  onDestroy(() => {
+    updaterDisposed = true;
+    void closeActiveUpdate();
+  });
 </script>
 
 <div class="page">
@@ -1143,6 +1284,115 @@
         </p>
       </section>
 
+      <section class="panel" aria-labelledby="updates-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="updates-title">Updates</h2>
+            <p>Signed releases from GitHub, checked before install.</p>
+          </div>
+          <span class="key-status">Signed updates</span>
+        </div>
+
+        {#if !desktop}
+          <div class="update-status preview" role="status">
+            <span class="update-flag">PREVIEW</span>
+            <span>Browser preview. The update check runs in the desktop app.</span>
+          </div>
+          <div class="update-actions">
+            <button
+              class="button-line"
+              disabled
+              title="Update checks run in the desktop app."
+            >
+              <Icon name="refresh" size={15} />
+              Check for updates
+            </button>
+          </div>
+          <p class="panel-note">
+            This page has no update feed and never contacts one. The desktop
+            build checks the signed release feed when you ask it to.
+          </p>
+        {:else}
+          <div class="update-head">
+            <div>
+              <span class="update-label">Installed</span>
+              <span class="update-version num">{currentVersion}</span>
+            </div>
+            <button
+              class="button-line"
+              disabled={updateBusy}
+              title={updateBusy
+                ? "An update step is already running."
+                : "Check the signed release feed for a newer version."}
+              onclick={() => void checkForUpdates()}
+            >
+              <Icon name="refresh" size={15} />
+              {updatePhase === "checking" ? "Checking..." : "Check for updates"}
+            </button>
+          </div>
+
+          <div
+            class="update-status"
+            class:success={updateTone === "success"}
+            class:warning={updateTone === "warning"}
+            class:error={updateTone === "error"}
+            role={updateTone === "error" ? "alert" : "status"}
+            aria-live={updateTone === "error" ? "assertive" : "polite"}
+          >
+            <p class="update-message">{updateStatus}</p>
+
+            {#if updatePhase === "available" && updateInfo}
+              <div class="update-release">
+                <div class="update-release-head">
+                  <b>Marquee {updateInfo.version}</b>
+                  {#if updateInfo.date}
+                    <span>Published {formatReleaseDate(updateInfo.date)}</span>
+                  {/if}
+                </div>
+                {#if updateNotes}
+                  <p class="update-notes">{updateNotes}</p>
+                {/if}
+                <div class="update-actions">
+                  <button
+                    class="button-line"
+                    disabled={updateBusy}
+                    onclick={() => void downloadUpdate()}
+                  >
+                    <Icon name="download" size={15} />
+                    Download update
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if updatePhase === "downloading" && updatePercent !== null}
+              <div class="update-progress" aria-hidden="true">
+                <i style:width="{updatePercent}%"></i>
+              </div>
+            {/if}
+
+            {#if updatePhase === "ready" && updateInfo}
+              <div class="update-actions">
+                <button
+                  class="button-line"
+                  disabled={updateBusy}
+                  onclick={() => void installUpdate()}
+                >
+                  <Icon name="check" size={15} />
+                  Install and restart
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <p class="panel-note">
+            Updates are signed and checked before install. The feed is empty
+            while this repository is private, so a check reports no public
+            release instead of an error.
+          </p>
+        {/if}
+      </section>
+
       <section class="panel" aria-labelledby="setup-title">
         <div class="panel-head">
           <div>
@@ -1746,6 +1996,132 @@
 
   .key-message.success {
     color: #b7d6a8;
+  }
+
+  .update-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .update-label {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .update-version {
+    display: block;
+    color: var(--ink);
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .update-status {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--bg-2);
+  }
+
+  .update-status.preview {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .update-flag {
+    flex: none;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+  }
+
+  .update-status.warning,
+  .update-status.success,
+  .update-status.error {
+    border-color: var(--line-strong);
+  }
+
+  .update-message {
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .update-status.success .update-message {
+    color: #b7d6a8;
+  }
+
+  .update-status.error .update-message {
+    color: #e7a08b;
+  }
+
+  .update-release {
+    margin-top: 10px;
+  }
+
+  .update-release-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .update-release-head b {
+    color: var(--ink);
+    font-size: 14px;
+  }
+
+  .update-release-head span {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .update-notes {
+    margin-top: 6px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
+  .update-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .update-actions button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .update-head button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .update-progress {
+    height: 4px;
+    margin-top: 10px;
+    overflow: hidden;
+    border-radius: 4px;
+    background: var(--line);
+  }
+
+  .update-progress i {
+    display: block;
+    height: 100%;
+    border-radius: 4px;
+    background: var(--ember);
   }
 
   .source-group h3 {

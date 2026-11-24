@@ -108,7 +108,9 @@ The browser preview never contacts TMDB, Jellyfin or Plex. It uses the demo cata
 
 Active development, Windows first. The current build covers the UI foundation, TMDB catalogue, tracking, official handoff, calendar, public-domain player, Jellyfin browsing plus direct playback, Plex browsing plus direct playback, HLS transcodes and progress, the quality selector, color-coded ratings, the TMDB disk image cache, the QuickJS extension host with a built-in Public Domain provider, unsigned `.mqx` sideloading with a permission sheet, and Stremio, P-Stream and Aether sources through user-installed packs.
 
-Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, image subtitle burn-in, search, resume, timeline, scrobble and stop. Plex sign-in with a short code is implemented. The source contract for a Stremio, P-Stream or Aether pack is in [Extension API](docs/EXTENSION-API.md). Still open: live Jellyfin verification, Plex next-up, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats, backup and the updater.
+Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, image subtitle burn-in, search, resume, timeline, scrobble and stop. Plex sign-in with a short code is implemented. The source contract for a Stremio, P-Stream or Aether pack is in [Extension API](docs/EXTENSION-API.md). Still open: live Jellyfin verification, Plex next-up, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats and backup.
+
+Signed auto update is wired through Tauri's updater with a pinned public key and `requireSignedVersion`. The repository is private, so the release feed is empty and a check reports no public release. `pnpm package:portable` builds an installer-free zip beside the installer. The portable build keeps the normal per-user data folder, so settings and the library survive replacing it. The release steps are in [Releasing](docs/RELEASING.md).
 
 ## Docs
 
@@ -117,6 +119,7 @@ Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, H
 - [Security](SECURITY.md): token handling, threat model and extension policy.
 - [Privacy](PRIVACY.md): local data, network calls and deletion.
 - [Changelog](CHANGELOG.md): every commit through the current release.
+- [Releasing](docs/RELEASING.md): signed build, portable zip, manifest, keys and publishing.
 - [Research](docs/RESEARCH.md): data sources, legal boundary, extension landscape.
 - [Plan](docs/PLAN.md): the wider product, schema, IPC and extension roadmap.
 - [Decisions](docs/DECISIONS.md): baseline choices and defaults.

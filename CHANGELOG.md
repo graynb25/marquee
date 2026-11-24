@@ -15,6 +15,21 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
 
 ### Added
 
+- Signed auto update is wired through `tauri-plugin-updater` with a pinned
+  Minisign public key, `requireSignedVersion`, and the GitHub feed at
+  `releases/latest/download/latest.json`. Settings has an Updates panel with
+  check, download, install and restart states. The repository is private, so the
+  feed is empty today and the panel says "No public release feed yet." instead
+  of showing an error. The browser preview shows a labelled preview state and
+  never calls the feed.
+- `pnpm package:portable` builds `Marquee_<version>_x64-portable.zip` beside the
+  installer from the release exe. The zip keeps the normal per-user data folder,
+  so settings and the library survive replacing it. `pnpm release:manifest`
+  writes `latest.json` from the signed installer and refuses a signature whose
+  trusted comment carries another version.
+- `docs/RELEASING.md` records the release runbook: version bump, changelog,
+  signing key custody under `%APPDATA%\marquee-signing`, the signed build, the
+  portable zip, the manifest, the asset list and the private repository caveat.
 - P-Stream sources can now pair a discovered embed link with an installed
   embed package by index. Rust owns the target selection and link, so the page
   still sends neither a URL nor a package id. The resolver receives the local

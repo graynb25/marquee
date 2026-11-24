@@ -34,9 +34,17 @@
       }
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBBMzRBOTkzRUY0MDRCNTcKUldSWFMwRHZrNmswQ2l5YzdOLzVaQzc1aWlXMjlsL3ZUWTczclJ4SGJSM2JES3V3dms2OUdyM2MK",
+      "endpoints": ["https://github.com/graynb25/marquee/releases/latest/download/latest.json"],
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "category": "Entertainment",
     "shortDescription": "A warm cinema shelf for everything you watch.",

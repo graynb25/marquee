@@ -25,6 +25,11 @@ patched.
 - No token belongs in SQLite, the repository, a URL, a log line, a diagnostics
   bundle or a screenshot.
 - The WebView never receives a TMDB or Jellyfin token.
+- The updater signing private key and password live outside the repository in
+  `%APPDATA%\marquee-signing`, with inherited ACLs removed and only the current
+  Windows user granted full control. The public key is in
+  `src-tauri/tauri.conf.json`. Never copy the private key into the repository, a
+  build log or an issue.
 
 ## Threat model
 
@@ -50,6 +55,9 @@ Mitigations:
   include row contents, URLs, cookies or tokens.
 - Dependency versions are pinned in `Cargo.lock` and `pnpm-lock.yaml`. Run the
   audit commands before a public release.
+- Updates are signed. The updater checks the Minisign signature against the
+  public key in `tauri.conf.json` and the signed version against the manifest
+  before it installs anything.
 
 ## Data at rest
 

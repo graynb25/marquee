@@ -151,5 +151,9 @@
     <path d="M3 5v5h5" />
     <path d="M4 13a8 8 0 0 0 14 4l3-3" />
     <path d="M21 19v-5h-5" />
+  {:else if name === "download"}
+    <path d="M12 3v12" />
+    <path d="m7 10 5 5 5-5" />
+    <path d="M4 21h16" />
   {/if}
 </svg>

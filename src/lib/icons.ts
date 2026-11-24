@@ -39,4 +39,5 @@ export type IconName =
   | "server"
   | "layers"
   | "external"
-  | "refresh";
+  | "refresh"
+  | "download";

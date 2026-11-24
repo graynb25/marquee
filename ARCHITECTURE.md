@@ -364,6 +364,13 @@ The private build uses `0.<commit-count>.0`. `pnpm version:bump` counts the
 current commits, sets the version to the next commit count and syncs the files.
 `CHANGELOG.md` records every commit through that release.
 
+The release stack mirrors the verified Kaminari pattern. The Tauri updater is
+pinned to a Minisign public key, requires the signed version in the manifest and
+reads the GitHub feed at `releases/latest/download/latest.json`.
+`pnpm package:portable` writes the installer-free zip from the release exe.
+`pnpm release:manifest` writes `latest.json` from the installer signature. The
+runbook and key custody are in `docs/RELEASING.md`.
+
 ## Tests
 
 - Rust unit and integration tests cover migrations, settings, TMDB parsing and
@@ -409,5 +416,6 @@ current commits, sets the version to the next commit count and syncs the files.
   captions. A source that only returns links and defines no `pstream.embed`
   cannot play in-app and stays a browser handoff. Nothing is bundled and no
   host is hardcoded.
-- No stats, backup/restore or updater yet.
+- No stats or backup/restore yet. Signed auto update is wired, but the private
+  repository serves no public feed, so a check reports no public release.
 - Light theme is not in this build.

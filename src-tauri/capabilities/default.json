@@ -11,6 +11,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
     "dialog:allow-open",
-    "opener:deny-open-url"
+    "opener:deny-open-url",
+    "updater:default"
   ]
 }

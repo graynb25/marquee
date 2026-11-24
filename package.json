@@ -7,6 +7,8 @@
   "scripts": {
     "version:sync": "node scripts/sync-version.mjs",
     "version:bump": "node scripts/bump-version.mjs",
+    "package:portable": "node scripts/package-portable.mjs",
+    "release:manifest": "node scripts/write-latest-json.mjs",
     "predev": "node scripts/sync-version.mjs",
     "prebuild": "node scripts/sync-version.mjs",
     "pretauri": "node scripts/sync-version.mjs",
@@ -19,6 +21,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-dialog": "^2.8.4",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "hls.js": "^1.7.4"
   },
   "devDependencies": {

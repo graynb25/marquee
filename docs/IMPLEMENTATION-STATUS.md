@@ -1024,7 +1024,11 @@ Reference screenshots live in `docs/screenshots/`:
   redirect policy and the bridge are tested offline; the built-in sample makes
   no network request. No public registry, Plex extension or tracking extension
   exists.
-- Trakt, AniList, sync, stats, backup and updater.
+- Trakt, AniList, sync, stats and backup.
+- A public update feed. The updater, signed install artifact, portable zip and
+  manifest are implemented. The repository is private, so the GitHub endpoint
+  serves no release and the Updates panel says so. A real check, download,
+  install and restart still needs a published signed release.
 - Calendar broadcast times. TMDB gives a date only, so the calendar shows a
   local date and countdown and never invents a clock time.
 - Calendar for Jellyfin and Plex libraries. The current feed covers TMDB
@@ -1059,7 +1063,8 @@ Reference screenshots live in `docs/screenshots/`:
 4. Wrap Jellyfin and Plex proxy images in the disk cache, then add optional
    blurhash placeholders.
 5. Add a signed extension registry with revocation and update rollback, then
-   Trakt and AniList sync, stats, backup and the updater.
+   Trakt and AniList sync, stats and backup. Publish a signed update release
+   when the repository can serve a public feed.
 
 ## Demo data
 
