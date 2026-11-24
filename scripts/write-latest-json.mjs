@@ -38,7 +38,7 @@ const valueFor = (name) => {
 const notes = valueFor("--notes") ?? `Marquee ${version} release. See CHANGELOG.md for details.`;
 const url =
   valueFor("--url") ??
-  `https://github.com/graynb25/marquee/releases/download/v${version}/Marquee_${version}_x64-setup.exe`;
+  `https://github.com/graynb25/marquee-releases/releases/download/v${version}/Marquee_${version}_x64-setup.exe`;
 
 const manifest = {
   version,

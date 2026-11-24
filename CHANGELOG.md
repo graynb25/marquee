@@ -11,7 +11,10 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
-## Unreleased
+## 0.126.0 - 2026-11-24
+
+The 126th commit. It contains the source verification and player work below, the
+extension watch and Up next fixes, the release stack, and this release commit.
 
 ### Added
 
@@ -48,13 +51,13 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   service and honest empty, error and offline states. ALL, demo, Jellyfin and
   Plex behaviour is unchanged.
 
-- Signed auto update is wired through `tauri-plugin-updater` with a pinned
-  Minisign public key, `requireSignedVersion`, and the GitHub feed at
-  `releases/latest/download/latest.json`. Settings has an Updates panel with
-  check, download, install and restart states. The repository is private, so the
-  feed is empty today and the panel says "No public release feed yet." instead
-  of showing an error. The browser preview shows a labelled preview state and
-  never calls the feed.
+- Signed auto update runs through `tauri-plugin-updater` with a pinned Minisign
+  public key and `requireSignedVersion`. The source repository is private, so
+  the signed feed and the release assets are published to the public
+  `graynb25/marquee-releases` repository, and the updater reads
+  `releases/latest/download/latest.json` from there. Settings has an Updates
+  panel with check, download, install and restart states. The browser preview
+  shows a labelled preview state and never calls the feed.
 - `pnpm package:portable` builds `Marquee_<version>_x64-portable.zip` beside the
   installer from the release exe. The zip keeps the normal per-user data folder,
   so settings and the library survive replacing it. `pnpm release:manifest`
@@ -62,7 +65,8 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   trusted comment carries another version.
 - `docs/RELEASING.md` records the release runbook: version bump, changelog,
   signing key custody under `%APPDATA%\marquee-signing`, the signed build, the
-  portable zip, the manifest, the asset list and the private repository caveat.
+  portable zip, the manifest, the asset list and the public feed, private source
+  split.
 - P-Stream sources can now pair a discovered embed link with an installed
   embed package by index. Rust owns the target selection and link, so the page
   still sends neither a URL nor a package id. The resolver receives the local

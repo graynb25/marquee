@@ -366,7 +366,9 @@ current commits, sets the version to the next commit count and syncs the files.
 
 The release stack mirrors the verified Kaminari pattern. The Tauri updater is
 pinned to a Minisign public key, requires the signed version in the manifest and
-reads the GitHub feed at `releases/latest/download/latest.json`.
+reads the GitHub feed at `releases/latest/download/latest.json`. The feed and the
+release assets live in the public `graynb25/marquee-releases` repository while
+the source stays private, so unauthenticated installs can update.
 `pnpm package:portable` writes the installer-free zip from the release exe.
 `pnpm release:manifest` writes `latest.json` from the installer signature. The
 runbook and key custody are in `docs/RELEASING.md`.

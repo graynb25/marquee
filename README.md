@@ -110,7 +110,7 @@ Active development, Windows first. The current build covers the UI foundation, T
 
 Plex playback is verified against a real Plex Media Server 1.43.5: direct MP4, HLS transcode, text subtitles, image subtitle burn-in, search, resume, timeline, scrobble and stop. Plex sign-in with a short code is implemented. The source contract for a Stremio, P-Stream or Aether pack is in [Extension API](docs/EXTENSION-API.md). Still open: live Jellyfin verification, Plex next-up, Jellyfin transcoding, libmpv, AniList and Trakt, a signed registry, stats and backup.
 
-Signed auto update is wired through Tauri's updater with a pinned public key and `requireSignedVersion`. The repository is private, so the release feed is empty and a check reports no public release. `pnpm package:portable` builds an installer-free zip beside the installer. The portable build keeps the normal per-user data folder, so settings and the library survive replacing it. The release steps are in [Releasing](docs/RELEASING.md).
+Signed auto update is wired through Tauri's updater with a pinned public key and `requireSignedVersion`. The source repository is private; the signed feed and the release assets live in the public `graynb25/marquee-releases` repository, so installs can check and update without a token. `pnpm package:portable` builds an installer-free zip beside the installer. The portable build keeps the normal per-user data folder, so settings and the library survive replacing it. The release steps are in [Releasing](docs/RELEASING.md).
 
 ## Docs
 

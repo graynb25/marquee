@@ -1,8 +1,9 @@
 # Releasing Marquee
 
-Status: the updater is wired to a signed GitHub feed. The repository is private,
-so the feed is empty and a check reports no public release. The first signed
-release published from a public repository turns the feed on.
+Status: the updater reads a signed public feed from the `graynb25/marquee-releases`
+repository. The source repository stays private; the release assets and
+`latest.json` are published publicly, which is what lets installs update without
+a token.
 
 ## What a release contains
 
@@ -136,7 +137,7 @@ The manifest shape:
   "platforms": {
     "windows-x86_64": {
       "signature": "<contents of the .sig file>",
-      "url": "https://github.com/graynb25/marquee/releases/download/v<version>/Marquee_<version>_x64-setup.exe"
+      "url": "https://github.com/graynb25/marquee-releases/releases/download/v<version>/Marquee_<version>_x64-setup.exe"
     }
   }
 }
@@ -199,7 +200,8 @@ Get-FileHash $installer, $signature, $manifestPath, $portable -Algorithm SHA256 
 
 ## Publish
 
-1. Create a GitHub release tagged `v<version>` from the release commit.
+1. Create a GitHub release tagged `v<version>` in `graynb25/marquee-releases`,
+   from the release commit, and mark it latest.
 2. Upload the NSIS installer, `Marquee_<version>_x64-setup.exe.sig`,
    `Marquee_<version>_x64-portable.zip`, `latest.json` and
    `SHA256SUMS.txt`.
@@ -208,29 +210,31 @@ Get-FileHash $installer, $signature, $manifestPath, $portable -Algorithm SHA256 
    invisible to it.
 4. Download every asset back from the release and compare it with
    `SHA256SUMS.txt`. Confirm that
-   `https://github.com/graynb25/marquee/releases/latest/download/latest.json`
+   `https://github.com/graynb25/marquee-releases/releases/latest/download/latest.json`
    returns the same manifest.
 
 A release whose feed and assets disagree is broken. Fix it with a new version.
 Never replace assets in place.
 
-## Private repository caveat
+## Public feed, private source
 
 The endpoint in `src-tauri/tauri.conf.json` is:
 
-`https://github.com/graynb25/marquee/releases/latest/download/latest.json`
+`https://github.com/graynb25/marquee-releases/releases/latest/download/latest.json`
 
-While the repository is private, GitHub serves release assets only to
-authenticated clients. The updater sends no token, so this URL returns 404 and
-the feed stays empty. The Updates panel reports "No public release feed yet."
-That is the intended state, not a failure. Do not point the endpoint at a URL
-that needs authentication, and do not add a token to the updater request.
+Release assets on a private repository are served only to authenticated clients,
+and the updater sends no token, so the feed lives on the public
+`graynb25/marquee-releases` repository while the source stays private. Keep the
+two straight:
 
-The feed starts working when all of these are true:
+- `graynb25/marquee`: source, tags and history. Private.
+- `graynb25/marquee-releases`: signed installer, portable zip, `latest.json`,
+  `SHA256SUMS.txt` and release notes. Public, and the only place the updater
+  reads from.
 
-- The repository is public, or the manifest is hosted at a public address.
-- A release marked latest contains `latest.json`.
-- `latest.json` and the installer were built from the same signed build.
+Every release must publish the manifest and the assets from the same signed
+build to the same release in `marquee-releases`. Do not point the endpoint at a
+URL that needs authentication and do not add a token to the updater request.
 
 ## After an update
 

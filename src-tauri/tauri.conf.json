@@ -37,7 +37,7 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBBMzRBOTkzRUY0MDRCNTcKUldSWFMwRHZrNmswQ2l5YzdOLzVaQzc1aWlXMjlsL3ZUWTczclJ4SGJSM2JES3V3dms2OUdyM2MK",
-      "endpoints": ["https://github.com/graynb25/marquee/releases/latest/download/latest.json"],
+      "endpoints": ["https://github.com/graynb25/marquee-releases/releases/latest/download/latest.json"],
       "requireSignedVersion": true
     }
   },
