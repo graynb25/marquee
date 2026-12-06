@@ -46,6 +46,21 @@ dash fix that made transcodes start, and this release commit.
   host, another session, a token query and a path escape. Every variant URL is
   token free.
 
+### Verified
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (398 passed, 1 ignored live TMDB smoke test), `pnpm check` (0 errors, 0
+  warnings), `pnpm build` and `pack_check` on the release commit.
+- Signed NSIS build at 0.139.0 with its `.sig` carrying `version:0.139.0`, a
+  `latest.json` without a BOM that matches the signature, and the portable zip.
+- Published to `graynb25/marquee-releases` as `v0.139.0` with the installer,
+  signature, portable zip, manifest and `SHA256SUMS.txt`. Anonymous checks: the
+  feed returns 200 with version 0.139.0, and the installer downloads and
+  matches its SHA-256.
+- Desktop pass on the release commit: the Alya episode plays as a Jellyfin
+  transcode, and switching between 1080p, 720p and 480p keeps the position,
+  restarts the transcode and leaves text subtitles selectable.
+
 ## 0.135.0 - 2026-12-06
 
 The 135th commit. It contains the Quick Connect and transcode start fixes from
