@@ -83,6 +83,7 @@ impl fmt::Debug for QuickConnectInitiate {
     }
 }
 
+#[derive(Debug)]
 pub enum QuickConnectStatus {
     Waiting,
     Approved(AuthSession),
@@ -98,6 +99,16 @@ pub struct RawItemPage {
 pub struct PlaybackInfo {
     pub media_sources: Vec<PlaybackMediaSource>,
     pub play_session_id: Option<String>,
+}
+
+/// The server's answer to a PlaybackInfo request made with Marquee's device
+/// profile. `transcoding_url` is the path and query Jellyfin built itself, so
+/// the app never hand-builds a master playlist URL.
+#[derive(Debug, Clone)]
+pub struct TranscodePlaybackInfo {
+    pub transcoding_url: Option<String>,
+    pub play_session_id: Option<String>,
+    pub supports_transcoding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -281,13 +292,41 @@ impl JellyfinClient {
         })
     }
 
-    /// Poll once. `Authenticated: false` is a normal waiting answer. An approved
-    /// answer carries the same user and token shape as `AuthenticateByName`.
+    /// Poll once. Jellyfin answers `QuickConnect/Connect` with a
+    /// `QuickConnectResult`. It carries `Authenticated`, not a token. Awaiting
+    /// approval returns 200 with `Authenticated: false`. An unknown or expired
+    /// secret returns 404, and a server with the feature switched off returns
+    /// 401. After approval the token comes from a separate call to
+    /// `Users/AuthenticateWithQuickConnect`.
     pub async fn quick_connect_connect(&self, secret: &str) -> AppResult<QuickConnectStatus> {
         let mut url = self.endpoint("QuickConnect/Connect")?;
         url.query_pairs_mut().append_pair("secret", secret);
-        let value = self
-            .send_json::<QuickConnectConnectRaw>(Method::GET, url, None, None, false)
+        let response = self
+            .http
+            .request(Method::GET, url)
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, self.authorization_header())
+            .send()
+            .await
+            .map_err(network_error)?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(AppError::not_found(
+                "Jellyfin no longer recognises this Quick Connect request. Start again.",
+            ));
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(AppError::media_server_invalid(
+                QUICK_CONNECT_DISABLED_MESSAGE,
+            ));
+        }
+        if !status.is_success() {
+            return Err(AppError::media_server_invalid(
+                "Jellyfin did not complete Quick Connect. Start again.",
+            ));
+        }
+        let value = response
+            .json::<QuickConnectConnectRaw>()
             .await
             .map_err(|_| {
                 AppError::media_server_invalid(
@@ -297,23 +336,31 @@ impl JellyfinClient {
         if !value.authenticated {
             return Ok(QuickConnectStatus::Waiting);
         }
-        let token = value.access_token.unwrap_or_default();
-        let user = value.user.ok_or_else(|| {
-            AppError::media_server_invalid(
-                "The Jellyfin server returned an incomplete Quick Connect response.",
-            )
-        })?;
-        if token.trim().is_empty() || user.id.trim().is_empty() {
+        Ok(QuickConnectStatus::Approved(
+            self.quick_connect_authenticate(secret).await?,
+        ))
+    }
+
+    /// Exchange an approved Quick Connect secret for an `AuthenticationResult`.
+    /// Jellyfin uses the same user, token and server id shape as password
+    /// sign-in. The secret goes in the body and never in a URL or a log.
+    pub async fn quick_connect_authenticate(&self, secret: &str) -> AppResult<AuthSession> {
+        let url = self.endpoint("Users/AuthenticateWithQuickConnect")?;
+        let body = json!({ "Secret": secret });
+        let value = self
+            .send_json::<AuthResponseRaw>(Method::POST, url, None, Some(body), true)
+            .await?;
+        if value.access_token.trim().is_empty() || value.user.id.trim().is_empty() {
             return Err(AppError::media_server_invalid(
                 "The Jellyfin server returned an incomplete Quick Connect response.",
             ));
         }
-        Ok(QuickConnectStatus::Approved(AuthSession {
-            user_id: user.id,
-            user_name: user.name.unwrap_or_default(),
+        Ok(AuthSession {
+            user_id: value.user.id,
+            user_name: value.user.name.unwrap_or_default(),
             server_id: value.server_id,
-            token,
-        }))
+            token: value.access_token,
+        })
     }
 
     /// Tell the server to forget a pending request. The local record is dropped
@@ -467,44 +514,53 @@ impl JellyfinClient {
             .await
     }
 
-    /// Start a Jellyfin HLS transcode. The access token travels only in the
-    /// request header; the query carries ids and transcode settings, never a
-    /// secret. The server returns the master playlist, which the service checks
-    /// before it hands a proxy URL to the player.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_hls_transcode(
+    /// Ask Jellyfin for a transcode URL. Real clients POST PlaybackInfo with a
+    /// device profile and a media source id, then use the returned
+    /// `TranscodingUrl`. The access token stays in the request header. Resume
+    /// goes in `StartTimeTicks`. Direct play is already ruled out by the time
+    /// this is called, so the profile's direct-play entries exist only to keep
+    /// the device honest about what the player can handle.
+    pub async fn transcode_playback_info(
         &self,
         token: &str,
+        user_id: &str,
         item_id: &str,
         media_source_id: &str,
-        device_id: &str,
-        play_session_id: &str,
         start_time_ticks: i64,
-        transcode_reasons: &str,
-    ) -> AppResult<String> {
-        let mut url = self.endpoint(&format!("Videos/{}/master.m3u8", safe_item_id(item_id)?))?;
-        {
-            let mut query = url.query_pairs_mut();
-            if !media_source_id.is_empty() {
-                query.append_pair("MediaSourceId", safe_item_id(media_source_id)?);
-            }
-            query.append_pair("DeviceId", device_id);
-            query.append_pair("PlaySessionId", play_session_id);
-            query.append_pair("Container", "ts");
-            query.append_pair("VideoCodec", "h264");
-            query.append_pair("AudioCodec", "aac");
-            query.append_pair("TranscodeReasons", transcode_reasons);
-            query.append_pair("StartTimeTicks", &start_time_ticks.max(0).to_string());
-        }
-        let body = self
-            .send_text(Method::POST, url, Some(token), false)
+    ) -> AppResult<TranscodePlaybackInfo> {
+        let url = self.endpoint(&format!("Items/{}/PlaybackInfo", safe_item_id(item_id)?))?;
+        let body = json!({
+            "UserId": safe_user_id(user_id)?,
+            "MediaSourceId": safe_item_id(media_source_id)?,
+            "StartTimeTicks": start_time_ticks.max(0),
+            "MaxStreamingBitrate": 8_000_000,
+            "MaxAudioChannels": 6,
+            "EnableDirectPlay": false,
+            "EnableDirectStream": false,
+            "EnableTranscoding": true,
+            "DeviceProfile": marquee_device_profile(),
+        });
+        let value = self
+            .send_json::<PlaybackInfoRaw>(Method::POST, url, Some(token), Some(body), false)
             .await?;
-        if !body.trim_start().starts_with("#EXTM3U") {
-            return Err(AppError::media_playback_failed(
-                "Jellyfin did not return a transcode playlist.",
-            ));
-        }
-        Ok(body)
+        let source = value
+            .media_sources
+            .into_iter()
+            .find(|source| source.id.as_deref() == Some(media_source_id));
+        Ok(TranscodePlaybackInfo {
+            transcoding_url: source
+                .as_ref()
+                .and_then(|source| source.transcoding_url.as_deref())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string),
+            supports_transcoding: source
+                .as_ref()
+                .and_then(|source| source.supports_transcoding)
+                .unwrap_or(false),
+            play_session_id: value
+                .play_session_id
+                .filter(|value| !value.trim().is_empty()),
+        })
     }
 
     /// End a Jellyfin transcode. An already-ended encoding answers 404 and is
@@ -619,29 +675,6 @@ impl JellyfinClient {
             .await?;
         response.json::<T>().await.map_err(|_| {
             AppError::media_server_invalid("Jellyfin returned an unexpected response.")
-        })
-    }
-
-    async fn send_text(
-        &self,
-        method: Method,
-        url: Url,
-        token: Option<&str>,
-        authenticate: bool,
-    ) -> AppResult<String> {
-        let response = self
-            .send_response(
-                method,
-                url,
-                token,
-                None,
-                authenticate,
-                Some("application/vnd.apple.mpegurl, */*"),
-                false,
-            )
-            .await?;
-        response.text().await.map_err(|_| {
-            AppError::media_playback_failed("Jellyfin returned an unreadable transcode playlist.")
         })
     }
 
@@ -875,6 +908,51 @@ fn network_error(error: reqwest::Error) -> AppError {
     }
 }
 
+/// Marquee's smallest honest device profile. Its direct-play entries mirror
+/// the matrix in the service: MP4/M4V with H.264 and AAC or Opus, and WebM
+/// with VP9 and AAC or Opus. Its one video transcode is HLS in TS with H.264
+/// and AAC, which is what hls.js in the player can decode. The server picks
+/// direct play whenever the file fits, and builds the transcode URL itself
+/// only when it does not.
+fn marquee_device_profile() -> Value {
+    json!({
+        "Name": "Marquee Desktop",
+        "MaxStreamingBitrate": 8_000_000,
+        "MaxStaticBitrate": 20_000_000,
+        "DirectPlayProfiles": [
+            {
+                "Container": "mp4,m4v",
+                "Type": "Video",
+                "VideoCodec": "h264",
+                "AudioCodec": "aac,opus"
+            },
+            {
+                "Container": "webm",
+                "Type": "Video",
+                "VideoCodec": "vp9",
+                "AudioCodec": "aac,opus"
+            }
+        ],
+        "TranscodingProfiles": [
+            {
+                "Container": "ts",
+                "Type": "Video",
+                "VideoCodec": "h264",
+                "AudioCodec": "aac",
+                "Context": "Streaming",
+                "Protocol": "hls",
+                "MaxAudioChannels": "6",
+                "MinSegments": 1,
+                "BreakOnNonKeyFrames": true,
+                "EnableAudioVbrEncoding": true
+            }
+        ],
+        "ContainerProfiles": [],
+        "CodecProfiles": [],
+        "SubtitleProfiles": []
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PublicInfoRaw {
@@ -906,14 +984,15 @@ struct QuickConnectInitiateRaw {
     authenticated: bool,
 }
 
+/// The poll endpoint returns Jellyfin's `QuickConnectResult`: `Secret`, `Code`,
+/// `DateAdded`, `DeviceId`, `DeviceName`, `AppName`, `AppVersion` and
+/// `Authenticated`. Only `Authenticated` is needed here. The token is not part
+/// of this response and is fetched from `AuthenticateWithQuickConnect`.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct QuickConnectConnectRaw {
     #[serde(default)]
     authenticated: bool,
-    access_token: Option<String>,
-    user: Option<AuthUserRaw>,
-    server_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -974,6 +1053,8 @@ struct PlaybackSourceRaw {
     bitrate: Option<i64>,
     supports_direct_play: Option<bool>,
     supports_direct_stream: Option<bool>,
+    supports_transcoding: Option<bool>,
+    transcoding_url: Option<String>,
     #[serde(default)]
     media_streams: Vec<PlaybackStreamRaw>,
 }
@@ -1210,77 +1291,88 @@ mod tests {
         assert!(!request.path.contains("tok-secret-123"));
     }
 
+    const TRANSCODE_PLAYBACK_INFO: &str = r#"{
+        "PlaySessionId":"abcdef0123456789abcdef0123456789",
+        "MediaSources":[{
+            "Id":"source-1",
+            "Container":"mkv",
+            "SupportsTranscoding":true,
+            "TranscodingUrl":"/Videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=abcdef0123456789abcdef0123456789&ApiKey=server-token&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported"
+        }]
+    }"#;
+
     #[tokio::test]
-    async fn hls_start_posts_expected_params_with_the_token_only_in_the_header() {
+    async fn transcode_info_posts_the_profile_and_parses_the_server_url() {
         let server = MockJellyfin::start(|request| {
-            if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
-                Reply::bytes(
-                    200,
-                    "application/vnd.apple.mpegurl",
-                    b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
-                )
+            if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
+                Reply::json(200, TRANSCODE_PLAYBACK_INFO)
             } else {
                 Reply::status(404)
             }
         });
-        let body = client(&server)
-            .start_hls_transcode(
+        let info = client(&server)
+            .transcode_playback_info(
                 "tok-secret-123",
+                "user-1",
                 "movie-1",
                 "source-1",
-                DEVICE_ID,
-                "abcdef0123456789abcdef0123456789",
                 120 * TICKS_PER_SECOND,
-                "ContainerNotSupported",
             )
             .await
-            .expect("start");
-        assert!(body.starts_with("#EXTM3U"));
+            .expect("transcode info");
+        assert!(info.supports_transcoding);
+        assert_eq!(
+            info.play_session_id.as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        assert!(info
+            .transcoding_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("/Videos/movie-1/master.m3u8?")));
 
-        let request = server.requests().pop().expect("start request");
+        let request = server.requests().pop().expect("playback info request");
         assert_eq!(request.method, "POST");
-        assert!(request.path.starts_with("/Videos/movie-1/master.m3u8?"));
-        for (name, value) in [
-            ("MediaSourceId", "source-1"),
-            ("DeviceId", DEVICE_ID),
-            ("PlaySessionId", "abcdef0123456789abcdef0123456789"),
-            ("Container", "ts"),
-            ("VideoCodec", "h264"),
-            ("AudioCodec", "aac"),
-            ("TranscodeReasons", "ContainerNotSupported"),
-            ("StartTimeTicks", "1200000000"),
-        ] {
-            assert!(
-                query_param(request.path.split_once('?').expect("query").1, name)
-                    .is_some_and(|found| found == value),
-                "missing {name}={value}"
-            );
-        }
+        assert!(request.path.starts_with("/Items/movie-1/PlaybackInfo"));
         assert_eq!(
             request.headers.get("x-emby-token").map(String::as_str),
             Some("tok-secret-123")
         );
         assert!(!request.path.contains("tok-secret-123"));
-        assert!(!request.path.to_ascii_lowercase().contains("api_key"));
+        assert!(!request.body.contains("tok-secret-123"));
+        let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
+        assert_eq!(body["MediaSourceId"], "source-1");
+        assert_eq!(body["UserId"], "user-1");
+        assert_eq!(body["StartTimeTicks"], 1_200_000_000i64);
+        assert_eq!(body["EnableDirectPlay"], false);
+        assert_eq!(body["EnableDirectStream"], false);
+        assert_eq!(body["EnableTranscoding"], true);
+        assert_eq!(body["MaxAudioChannels"], 6);
+        let profile = &body["DeviceProfile"];
+        assert_eq!(profile["DirectPlayProfiles"][0]["Container"], "mp4,m4v");
+        assert_eq!(profile["DirectPlayProfiles"][0]["VideoCodec"], "h264");
+        assert_eq!(profile["DirectPlayProfiles"][1]["Container"], "webm");
+        assert_eq!(profile["DirectPlayProfiles"][1]["VideoCodec"], "vp9");
+        assert_eq!(profile["TranscodingProfiles"][0]["Container"], "ts");
+        assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "hls");
+        assert_eq!(profile["TranscodingProfiles"][0]["VideoCodec"], "h264");
+        assert_eq!(profile["TranscodingProfiles"][0]["AudioCodec"], "aac");
     }
 
     #[tokio::test]
-    async fn hls_start_without_a_playlist_is_typed() {
-        let server = MockJellyfin::start(|_| Reply::bytes(200, "text/plain", b"nope".to_vec()));
-        let error = client(&server)
-            .start_hls_transcode(
-                "tok",
-                "movie-1",
-                "source-1",
-                DEVICE_ID,
-                "abcdef0123456789abcdef0123456789",
-                0,
-                "ContainerNotSupported",
+    async fn transcode_info_without_a_server_url_is_empty_and_typed() {
+        let server = MockJellyfin::start(|_| {
+            Reply::json(
+                200,
+                r#"{"PlaySessionId":"session-1","MediaSources":[{"Id":"source-1","SupportsTranscoding":false}]}"#,
             )
+        });
+        let info = client(&server)
+            .transcode_playback_info("tok", "user-1", "movie-1", "source-1", 0)
             .await
-            .expect_err("no playlist");
-        assert_eq!(error.code, crate::error::ErrorCode::MediaPlaybackFailed);
-        assert!(!error.message.contains("tok"));
+            .expect("policy refusal is still a valid answer");
+        assert!(!info.supports_transcoding);
+        assert!(info.transcoding_url.is_none());
+        assert_eq!(info.play_session_id.as_deref(), Some("session-1"));
     }
 
     #[tokio::test]
@@ -1438,29 +1530,39 @@ mod tests {
         }
     }
 
+    /// The real `QuickConnectResult` from Initiate and Connect. Jellyfin puts
+    /// `Authenticated` in this body, never `AccessToken` or `User`.
+    fn quick_connect_result(secret: &str, code: &str, authenticated: bool) -> String {
+        format!(
+            r#"{{"Secret":"{secret}","Code":"{code}","DateAdded":"2026-12-06T10:00:00.0000000Z","DeviceId":"marquee-desktop","DeviceName":"Marquee Desktop","AppName":"Marquee","AppVersion":"0.1.0","Authenticated":{authenticated}}}"#
+        )
+    }
+
+    /// The real `AuthenticationResult` from `Users/AuthenticateWithQuickConnect`.
+    fn quick_connect_auth_result(token: &str) -> String {
+        format!(
+            r#"{{"User":{{"Id":"user-1","Name":"alex"}},"SessionInfo":{{"Id":"session-1"}},"AccessToken":"{token}","ServerId":"srv-1"}}"#
+        )
+    }
+
     #[tokio::test]
     async fn quick_connect_initiate_waiting_and_approved_store_a_redacted_session() {
         let connect_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&connect_calls);
+        let auth_handler_calls = Arc::clone(&auth_calls);
         let server = MockJellyfin::start(move |request| {
             if request.path == "/QuickConnect/Initiate" {
-                Reply::json(
-                    200,
-                    r#"{"Secret":"secret-qc-123","Code":"ABC123","Authenticated":false}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-qc-123", "ABC123", false))
             } else if request.path.starts_with("/QuickConnect/Connect") {
                 let call = handler_calls.fetch_add(1, Ordering::Relaxed);
-                if call < 2 {
-                    Reply::json(
-                        200,
-                        r#"{"Secret":"secret-qc-123","Code":"ABC123","Authenticated":false}"#,
-                    )
-                } else {
-                    Reply::json(
-                        200,
-                        r#"{"Authenticated":true,"AccessToken":"tok-qc-456","ServerId":"srv-1","User":{"Id":"user-1","Name":"alex"}}"#,
-                    )
-                }
+                Reply::json(
+                    200,
+                    quick_connect_result("secret-qc-123", "ABC123", call >= 2),
+                )
+            } else if request.path == "/Users/AuthenticateWithQuickConnect" {
+                auth_handler_calls.fetch_add(1, Ordering::Relaxed);
+                Reply::json(200, quick_connect_auth_result("tok-qc-456"))
             } else if request.path.starts_with("/QuickConnect/Cancel") {
                 Reply::status(204)
             } else {
@@ -1498,6 +1600,9 @@ mod tests {
                 .expect("waiting poll");
             assert!(matches!(outcome, JellyfinQuickConnectPoll::Waiting));
         }
+        // A pending poll only reads Authenticated. It never calls the token endpoint.
+        assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
+        assert!(store.tokens.lock().expect("tokens").is_empty());
         let outcome = service
             .poll_quick_connect(&started.handle, "0.1.0", store.clone())
             .await
@@ -1510,6 +1615,7 @@ mod tests {
         assert_eq!(summary.version.as_deref(), Some("10.10.7"));
         assert!(summary.token_present);
         assert_eq!(connect_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(auth_calls.load(Ordering::Relaxed), 1);
 
         let tokens = store.tokens.lock().expect("tokens");
         assert_eq!(tokens.len(), 1);
@@ -1530,6 +1636,13 @@ mod tests {
         assert!(connect.path.contains("secret=secret-qc-123"));
         assert!(!connect.path.contains("tok-qc-456"));
         assert!(!connect.headers.contains_key("x-emby-token"));
+        let exchange = requests
+            .iter()
+            .find(|request| request.path == "/Users/AuthenticateWithQuickConnect")
+            .expect("token exchange request");
+        assert_eq!(exchange.method, "POST");
+        assert_eq!(exchange.body, r#"{"Secret":"secret-qc-123"}"#);
+        assert!(!exchange.body.contains("tok-qc-456"));
         assert_eq!(service.pending_quick_connect_count(), 0);
     }
 
@@ -1538,10 +1651,7 @@ mod tests {
         assert_eq!(QUICK_CONNECT_TTL, Duration::from_secs(180));
         let server = MockJellyfin::start(|request| {
             if request.path == "/QuickConnect/Initiate" {
-                Reply::json(
-                    200,
-                    r#"{"Secret":"secret-expire","Code":"ABC999","Authenticated":false}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-expire", "ABC999", false))
             } else {
                 Reply::status(404)
             }
@@ -1584,18 +1694,14 @@ mod tests {
         let handler_calls = Arc::clone(&connect_calls);
         let server = MockJellyfin::start(move |request| {
             if request.path == "/QuickConnect/Initiate" {
-                Reply::json(
-                    200,
-                    r#"{"Secret":"secret-cancel","Code":"ABC111","Authenticated":false}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-cancel", "ABC111", false))
             } else if request.path.starts_with("/QuickConnect/Cancel") {
                 Reply::status(204)
             } else if request.path.starts_with("/QuickConnect/Connect") {
                 handler_calls.fetch_add(1, Ordering::Relaxed);
-                Reply::json(
-                    200,
-                    r#"{"Authenticated":true,"AccessToken":"tok-cancel","User":{"Id":"user-1","Name":"alex"}}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-cancel", "ABC111", true))
+            } else if request.path == "/Users/AuthenticateWithQuickConnect" {
+                Reply::json(200, quick_connect_auth_result("tok-cancel"))
             } else {
                 Reply::status(404)
             }
@@ -1633,15 +1739,11 @@ mod tests {
     async fn quick_connect_unknown_and_reused_handles_are_typed_errors() {
         let server = MockJellyfin::start(|request| {
             if request.path == "/QuickConnect/Initiate" {
-                Reply::json(
-                    200,
-                    r#"{"Secret":"secret-reuse","Code":"ABC222","Authenticated":false}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-reuse", "ABC222", false))
             } else if request.path.starts_with("/QuickConnect/Connect") {
-                Reply::json(
-                    200,
-                    r#"{"Authenticated":true,"AccessToken":"tok-reuse","User":{"Id":"user-1","Name":"alex"}}"#,
-                )
+                Reply::json(200, quick_connect_result("secret-reuse", "ABC222", true))
+            } else if request.path == "/Users/AuthenticateWithQuickConnect" {
+                Reply::json(200, quick_connect_auth_result("tok-reuse"))
             } else {
                 Reply::status(404)
             }
@@ -1683,8 +1785,9 @@ mod tests {
 
     #[tokio::test]
     async fn quick_connect_disabled_maps_to_the_fixed_typed_message() {
+        // Jellyfin answers Initiate with 401 when Quick Connect is switched off.
         let server = MockJellyfin::start(|_| {
-            Reply::json(500, r#"{"detail":"secret secret-qc-123 tok-raw-body"}"#)
+            Reply::json(401, r#"{"detail":"secret secret-qc-123 tok-raw-body"}"#)
         });
         let error = client(&server)
             .quick_connect_initiate()
@@ -1698,12 +1801,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_or_expired_secret_is_a_typed_not_found() {
+        // Jellyfin's QuickConnectManager expires pending requests before it
+        // looks them up, so an expired secret and an unknown secret both return
+        // 404 from QuickConnect/Connect.
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(200, quick_connect_result("secret-404", "ABC444", false))
+            } else if request.path.starts_with("/QuickConnect/Connect") {
+                Reply::json(404, r#"{"detail":"Unknown secret"}"#)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        let started = service
+            .start_quick_connect(
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+        let error = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect_err("404 from the server");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(!error.message.contains("secret-404"));
+        assert!(!error.message.contains("Unknown secret"));
+        assert!(store.tokens.lock().expect("tokens").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_authentication_result_is_typed_and_the_poll_shape_is_not_blamed() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(200, quick_connect_result("secret-empty", "ABC555", false))
+            } else if request.path.starts_with("/QuickConnect/Connect") {
+                Reply::json(200, quick_connect_result("secret-empty", "ABC555", true))
+            } else if request.path == "/Users/AuthenticateWithQuickConnect" {
+                Reply::json(200, r#"{"User":{"Id":"user-1"},"AccessToken":""}"#)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let error = client(&server)
+            .quick_connect_connect("secret-empty")
+            .await
+            .expect_err("empty token");
+        assert_eq!(error.code, ErrorCode::MediaServerInvalid);
+        assert_eq!(
+            error.message,
+            "The Jellyfin server returned an incomplete Quick Connect response."
+        );
+        assert!(!error.message.contains("secret-empty"));
+    }
+
+    #[tokio::test]
     async fn private_network_rule_applies_before_quick_connect_initiate() {
         let server = MockJellyfin::start(|_| {
-            Reply::json(
-                200,
-                r#"{"Secret":"secret-private","Code":"ABC333","Authenticated":false}"#,
-            )
+            Reply::json(200, quick_connect_result("secret-private", "ABC333", false))
         });
         let raw_url = server.base_url().as_str();
         let denied = normalize_server_url(raw_url, false).expect_err("private denied");

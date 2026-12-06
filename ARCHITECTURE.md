@@ -202,18 +202,26 @@ completion rule marks the film watched at 90 percent.
    Rust keeps the secret in a pending record keyed by a random hex handle with a
    180 second expiry, one record per server URL. The page receives the handle
    and the six character code only. It polls every 2 seconds; a terminal answer
-   stops the interval.
-3. An approved poll stores the returned token with the same keyring and server
-   row writes as `AuthenticateByName`. Password sign-in and Quick Connect share
+   stops the interval. Jellyfin's `QuickConnect/Connect` response is a
+   `QuickConnectResult` with `Authenticated`, not a token. Waiting and approved
+   both answer 200, an unknown or expired secret answers 404, and a disabled
+   server answers 401.
+3. An approved poll posts the secret to `Users/AuthenticateWithQuickConnect`
+   and stores the `AccessToken` from the returned `AuthenticationResult` with
+   the same keyring and server row writes as `AuthenticateByName`. Password sign-in and Quick Connect share
    one completion function, so the duplicate rule and rollback cannot drift.
    Cancel and expiry drop the record before a token can be written.
 4. `media_playback_plan` loads direct-play media sources and returns variants.
    A source outside the direct-play matrix starts an HLS transcode instead.
-   Rust POSTs `/Videos/{itemId}/master.m3u8` with `MediaSourceId`, `DeviceId`,
-   `PlaySessionId`, `Container=ts`, `VideoCodec=h264`, `AudioCodec=aac`,
-   `TranscodeReasons` and `StartTimeTicks` from the resume position. The token
-   is only in the `X-Emby-Token` header. The plan has one `Transcode` variant
-   over the loopback proxy, with the same session, duration and resume.
+   Rust POSTs `/Items/{itemId}/PlaybackInfo` with the chosen `MediaSourceId`,
+   `StartTimeTicks` from the resume position and a Marquee device profile. Its
+   direct-play entries mirror the MP4/H.264/AAC or Opus and WebM/VP9/AAC or
+   Opus matrix, and its one transcode entry is HLS in TS with H.264 and AAC.
+   Rust takes the server's `TranscodingUrl` and `PlaySessionId`, strips Jellyfin's
+   `ApiKey` and every other token query name, keeps the server's settings, adds
+   the ids, codecs and resume ticks the proxy checks, then registers the path
+   with the loopback proxy. The token is only in the `X-Emby-Token` header. The
+   plan has one `Transcode` variant with the same session, duration and resume.
 5. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
    only to the stored server. It strips inbound auth, adds `X-Emby-Token`,
    supports Range and rejects cross-origin redirects. A Jellyfin transcode
@@ -406,7 +414,8 @@ runbook and key custody are in `docs/RELEASING.md`.
 - Rust unit and integration tests cover migrations, settings, TMDB parsing and
   caching, provider normalization, library rules, continue queries, calendar
   windows, URL allowlists, the Jellyfin client and mock server, Jellyfin
-  direct-play selection, HLS start query and stop, transcode reports, proxy
+  direct-play selection, Quick Connect poll shapes, PlaybackInfo transcode URL,
+  start and stop, transcode reports, proxy
   auth and Range forwarding, Jellyfin HLS session scoping, playlist rewriting,
   segment forwarding and token query rejection, playback plans, quality
   selection, the Plex client and
@@ -428,9 +437,11 @@ runbook and key custody are in `docs/RELEASING.md`.
 
 - Jellyfin direct play and HLS transcode, and Plex direct play or HLS
   transcode, with Plex text subtitle tracks and Plex image subtitle burn-in on
-  both. Jellyfin HLS transcoding is implemented with offline tests but has not
-  been played against a real server yet. hls.js level selection and libmpv
-  are next.
+  both. Jellyfin HLS transcoding was refused by a real 10.11.11 server because
+  the start was hand-built; it now uses the server's PlaybackInfo
+  `TranscodingUrl`. The fix and the full proxy path pass offline tests, but a
+  real server retest is still needed. hls.js level selection and libmpv are
+  next.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.

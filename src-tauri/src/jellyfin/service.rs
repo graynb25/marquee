@@ -657,39 +657,61 @@ impl JellyfinService {
                     duration_sec <= 0 || (*position as f64) < (duration_sec as f64) * 0.95
                 })
         };
-        let play_session_id = random_hex(16);
         let start_time_ticks = resume_position_sec
             .unwrap_or(0)
             .saturating_mul(TICKS_PER_SECOND);
         let reasons = source
             .map(transcode_reasons)
             .unwrap_or_else(|| "ContainerNotSupported".to_string());
-        if let Err(error) = client
-            .start_hls_transcode(
-                token,
-                &item.item_id,
-                &source_id,
-                DEVICE_ID,
-                &play_session_id,
-                start_time_ticks,
-                &reasons,
-            )
-            .await
-        {
-            tracing::warn!(
-                code = error.code.as_str(),
-                "Jellyfin transcode start failed; keeping the web fallback"
-            );
-            return Err(AppError::jellyfin_transcode_required(
+        let fallback = || {
+            AppError::jellyfin_transcode_required(
                 format!(
                     "Jellyfin could not start a transcode for {}. Open it in Jellyfin instead.",
                     item.title
                 ),
                 web_url,
-            ));
-        }
-        let query = transcode_query(&source_id, &play_session_id, start_time_ticks, &reasons);
-        let url = format!("{proxy_base}/Videos/{}/master.m3u8?{query}", item.item_id);
+            )
+        };
+        let reply = client
+            .transcode_playback_info(
+                token,
+                &server.user_id,
+                &item.item_id,
+                &source_id,
+                start_time_ticks,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "Jellyfin transcode info failed; keeping the web fallback"
+                );
+                fallback()
+            })?;
+        // A user policy without transcoding permission still answers 200, but
+        // the source has no TranscodingUrl. That is a failed start, not an
+        // unsupported file, so it gets the same honest panel as any refusal.
+        let returned_url = reply.transcoding_url.clone().filter(|value| {
+            !value.trim().is_empty() && reply.supports_transcoding && value.len() <= 4096
+        });
+        let Some(returned_url) = returned_url else {
+            return Err(fallback());
+        };
+        let play_session_id = reply
+            .play_session_id
+            .filter(|value| value.len() <= 128 && safe_session_id(value))
+            .unwrap_or_else(|| random_hex(16));
+        let url = proxy_transcode_url(
+            base,
+            proxy_base,
+            &returned_url,
+            &item.item_id,
+            &source_id,
+            &play_session_id,
+            start_time_ticks,
+            &reasons,
+        )
+        .map_err(|_| fallback())?;
         let poster = item
             .poster_url
             .as_deref()
@@ -798,24 +820,97 @@ impl JellyfinService {
     }
 }
 
-/// The query every Jellyfin HLS plan carries. Ids and settings only, never a
-/// token. `StartTimeTicks` comes from the resume position Rust already chose.
-fn transcode_query(
+/// Query names that carry a media-server token. Jellyfin writes `ApiKey` into
+/// `TranscodingUrl`, so it is removed before the URL reaches the player. The
+/// proxy adds the real token back in `X-Emby-Token` on the upstream request.
+const TRANSCODE_TOKEN_QUERY_NAMES: &[&str] = &[
+    "api_key",
+    "apikey",
+    "x-emby-token",
+    "x-plex-token",
+    "token",
+    "access_token",
+];
+
+fn upsert_query(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some((_, found)) = pairs.iter_mut().find(|(key, _)| key == name) {
+        *found = value.to_string();
+    } else {
+        pairs.push((name.to_string(), value.to_string()));
+    }
+}
+
+/// Turn the `TranscodingUrl` Jellyfin built into one loopback proxy URL. Only
+/// its path and query are used. A foreign host, a different item or a non HLS
+/// path is refused. The query keeps the server's settings, drops every token
+/// name, and pins the ids, codecs and resume position the proxy checks.
+#[allow(clippy::too_many_arguments)]
+fn proxy_transcode_url(
+    base: &Url,
+    proxy_base: &str,
+    returned: &str,
+    item_id: &str,
     source_id: &str,
     play_session_id: &str,
     start_time_ticks: i64,
     reasons: &str,
-) -> String {
+) -> AppResult<String> {
+    let absolute = Url::parse(returned)
+        .or_else(|_| base.join(returned))
+        .map_err(|_| {
+            AppError::media_playback_failed("Jellyfin returned an invalid transcode URL.")
+        })?;
+    if absolute.scheme() != base.scheme()
+        || absolute.host_str() != base.host_str()
+        || absolute.port_or_known_default() != base.port_or_known_default()
+        || absolute.fragment().is_some()
+    {
+        return Err(AppError::media_playback_failed(
+            "Jellyfin returned a transcode URL outside the stored server.",
+        ));
+    }
+    let path = absolute.path().trim_start_matches('/');
+    let prefix = base.path().trim_matches('/');
+    let relative = if prefix.is_empty() {
+        path.to_string()
+    } else {
+        path.strip_prefix(&format!("{prefix}/"))
+            .unwrap_or(path)
+            .to_string()
+    };
+    // Jellyfin writes `/videos/...` with a lower case v. The proxy uses the
+    // canonical route path, and ASP.NET routing is case insensitive.
+    let expected = format!("Videos/{item_id}/master.m3u8");
+    if !relative.eq_ignore_ascii_case(&expected) {
+        return Err(AppError::media_playback_failed(
+            "Jellyfin returned a transcode URL for another item.",
+        ));
+    }
+    let relative = expected;
+    let mut pairs: Vec<(String, String)> =
+        url::form_urlencoded::parse(absolute.query().unwrap_or_default().as_bytes())
+            .filter(|(name, _)| {
+                !TRANSCODE_TOKEN_QUERY_NAMES.contains(&name.to_ascii_lowercase().as_str())
+            })
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+    upsert_query(&mut pairs, "MediaSourceId", source_id);
+    upsert_query(&mut pairs, "DeviceId", DEVICE_ID);
+    upsert_query(&mut pairs, "PlaySessionId", play_session_id);
+    upsert_query(&mut pairs, "Container", "ts");
+    upsert_query(&mut pairs, "VideoCodec", "h264");
+    upsert_query(&mut pairs, "AudioCodec", "aac");
+    upsert_query(
+        &mut pairs,
+        "StartTimeTicks",
+        &start_time_ticks.max(0).to_string(),
+    );
+    upsert_query(&mut pairs, "TranscodeReasons", reasons);
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("MediaSourceId", source_id);
-    serializer.append_pair("DeviceId", DEVICE_ID);
-    serializer.append_pair("PlaySessionId", play_session_id);
-    serializer.append_pair("Container", "ts");
-    serializer.append_pair("VideoCodec", "h264");
-    serializer.append_pair("AudioCodec", "aac");
-    serializer.append_pair("TranscodeReasons", reasons);
-    serializer.append_pair("StartTimeTicks", &start_time_ticks.to_string());
-    serializer.finish()
+    for (name, value) in &pairs {
+        serializer.append_pair(name, value);
+    }
+    Ok(format!("{proxy_base}/{relative}?{}", serializer.finish()))
 }
 
 /// Jellyfin names the reason it is asked to transcode. The values mirror the
@@ -1173,6 +1268,20 @@ mod tests {
         assert_eq!(mock.requests().len(), before);
     }
 
+    /// A real shaped PlaybackInfo answer with the server's own HLS URL. The
+    /// `ApiKey` in it must never survive into a plan or a proxy request.
+    const TRANSCODE_INFO: &str = r#"{
+        "PlaySessionId":"play-session-1",
+        "MediaSources":[{
+            "Id":"source-1",
+            "Container":"mkv",
+            "RunTimeTicks":72000000000,
+            "SupportsTranscoding":true,
+            "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0}],
+            "TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&VideoBitrate=8000000&AudioBitrate=128000&PlaySessionId=play-session-1&ApiKey=server-token-xyz&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=false&EnableAudioVbrEncoding=true&TranscodeReasons=ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported"
+        }]
+    }"#;
+
     fn playback_mock(playback_info: &'static str) -> MockJellyfin {
         MockJellyfin::start(move |request| {
             if request.path.starts_with("/Users/user-1/Items/movie-1") {
@@ -1183,7 +1292,11 @@ mod tests {
                         "UserData":{"PlayedPercentage":1.5,"PlaybackPositionTicks":150000000}}"#,
                 )
             } else if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
-                Reply::json(200, playback_info)
+                if request.method == "POST" {
+                    Reply::json(200, TRANSCODE_INFO)
+                } else {
+                    Reply::json(200, playback_info)
+                }
             } else if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
                 Reply::bytes(
                     200,
@@ -1375,7 +1488,10 @@ mod tests {
             .url
             .starts_with(&format!("{proxy_base}/Videos/movie-1/master.m3u8?")));
         assert!(!plan.url.contains("tok-secret"));
+        assert!(!plan.url.contains("server-token-xyz"));
         assert!(!plan.url.to_ascii_lowercase().contains("api_key"));
+        assert!(!plan.url.to_ascii_lowercase().contains("apikey"));
+        assert_eq!(plan.play_session_id.as_deref(), Some("play-session-1"));
         for (name, value) in [
             ("MediaSourceId", "source-1"),
             ("DeviceId", DEVICE_ID),
@@ -1391,6 +1507,9 @@ mod tests {
                 "ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported",
             ),
             ("StartTimeTicks", "1200000000"),
+            ("SegmentContainer", "ts"),
+            ("VideoBitrate", "8000000"),
+            ("AudioBitrate", "128000"),
         ] {
             let query = plan.url.split_once('?').expect("query").1;
             assert!(
@@ -1401,17 +1520,183 @@ mod tests {
         }
 
         let requests = mock.requests();
-        let start = requests
+        let info = requests
             .iter()
-            .find(|request| request.path.starts_with("/Videos/movie-1/master.m3u8?"))
-            .expect("start request");
-        assert_eq!(start.method, "POST");
+            .find(|request| {
+                request.method == "POST" && request.path.starts_with("/Items/movie-1/PlaybackInfo")
+            })
+            .expect("PlaybackInfo request");
         assert_eq!(
-            start.headers.get("x-emby-token").map(String::as_str),
+            info.headers.get("x-emby-token").map(String::as_str),
             Some("tok-secret")
         );
-        assert!(!start.path.contains("tok-secret"));
-        assert!(!start.path.to_ascii_lowercase().contains("api_key"));
+        assert!(!info.path.contains("tok-secret"));
+        assert!(!info.body.contains("tok-secret"));
+        assert!(info.body.contains("DeviceProfile"));
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.starts_with("/Videos/movie-1/master.m3u8?")));
+    }
+
+    #[tokio::test]
+    async fn a_transcode_plan_uses_the_server_url_and_the_proxy_chain() {
+        use crate::proxy::ProxyManager;
+
+        let mock = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Users/user-1/Items/movie-1") {
+                Reply::json(
+                    200,
+                    r#"{"Id":"movie-1","Name":"A Film","Type":"Movie","RunTimeTicks":72000000000}"#,
+                )
+            } else if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
+                if request.method == "POST" {
+                    Reply::json(200, TRANSCODE_INFO)
+                } else {
+                    Reply::json(
+                        200,
+                        r#"{"PlaySessionId":"play-session-1","MediaSources":[{
+                            "Id":"source-1","Container":"mkv","RunTimeTicks":72000000000,
+                            "SupportsDirectPlay":true,
+                            "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0}]
+                        }]}"#,
+                    )
+                }
+            } else if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1\n".to_vec(),
+                )
+            } else if request.path.starts_with("/Videos/movie-1/hls/00000.m3u8?") {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    b"#EXTM3U\n#EXTINF:6,\n/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1\n".to_vec(),
+                )
+            } else if request.path.starts_with("/Videos/movie-1/hls/00000.ts?")
+                && request.headers.get("range").map(String::as_str) == Some("bytes=0-3")
+            {
+                Reply::bytes_with_headers(
+                    206,
+                    "video/mp2t",
+                    b"TS!!".to_vec(),
+                    vec![
+                        ("Content-Range".to_string(), "bytes 0-3/16".to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let manager = ProxyManager::new();
+        let proxy_base = manager
+            .ensure(
+                "jf_test",
+                mock.base_url().as_str(),
+                "tok-secret",
+                "jellyfin",
+            )
+            .await
+            .expect("proxy");
+        let service = JellyfinService::new();
+        let row = server(mock.base_url().as_str().trim_end_matches('/'));
+        let plan = service
+            .playback_plan(
+                &row,
+                "tok-secret",
+                "movie-1",
+                &proxy_base,
+                None,
+                "auto",
+                "0.1.0",
+            )
+            .await
+            .expect("transcode plan");
+        assert_eq!(plan.kind, PlaybackKind::Hls);
+        assert!(!plan.url.contains("server-token-xyz"));
+        manager
+            .register_jellyfin_transcode(
+                &row.id,
+                plan.play_session_id.as_deref().expect("session"),
+                plan.item_id.as_deref().expect("item"),
+            )
+            .expect("register");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client");
+
+        let master = http.get(&plan.url).send().await.expect("master playlist");
+        assert_eq!(master.status(), 200);
+        let master_body = master.text().await.expect("master body");
+        assert!(master_body.contains(&format!(
+            "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1"
+        )));
+
+        let child = http
+            .get(format!(
+                "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1"
+            ))
+            .send()
+            .await
+            .expect("child playlist");
+        assert_eq!(child.status(), 200);
+        let child_body = child.text().await.expect("child body");
+        assert!(child_body.contains(&format!(
+            "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1"
+        )));
+
+        let segment = http
+            .get(format!(
+                "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1"
+            ))
+            .header("range", "bytes=0-3")
+            .send()
+            .await
+            .expect("segment");
+        assert_eq!(segment.status(), 206);
+        assert_eq!(
+            segment
+                .headers()
+                .get("content-range")
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        assert_eq!(
+            segment.bytes().await.expect("segment body").as_ref(),
+            b"TS!!"
+        );
+
+        let other_session = http
+            .get(
+                plan.url
+                    .replace("play-session-1", "ffffffffffffffffffffffffffffffff"),
+            )
+            .send()
+            .await
+            .expect("other session");
+        assert_eq!(other_session.status(), 400);
+        let foreign_host = http
+            .get(&plan.url)
+            .header("host", "evil.example")
+            .send()
+            .await
+            .expect("foreign host");
+        assert_eq!(foreign_host.status(), 403);
+
+        for request in mock.requests() {
+            if request.path.starts_with("/Items/") || request.path.starts_with("/Videos/") {
+                assert_eq!(
+                    request.headers.get("x-emby-token").map(String::as_str),
+                    Some("tok-secret")
+                );
+            }
+            assert!(!request.path.contains("tok-secret"));
+            assert!(!request.path.to_ascii_lowercase().contains("apikey"));
+            assert!(!request.body.contains("tok-secret"));
+        }
+        manager.shutdown_all();
     }
 
     #[tokio::test]
@@ -1442,10 +1727,9 @@ mod tests {
             .expect("direct plan");
         assert_eq!(plan.kind, PlaybackKind::Mp4);
         assert_eq!(plan.default_variant_id, "direct-1");
-        assert!(!mock
-            .requests()
-            .iter()
-            .any(|request| request.path.starts_with("/Videos/movie-1/master.m3u8?")));
+        assert!(!mock.requests().iter().any(|request| {
+            request.method == "POST" && request.path.starts_with("/Items/movie-1/PlaybackInfo")
+        }));
     }
 
     #[tokio::test]
@@ -1457,11 +1741,22 @@ mod tests {
                     r#"{"Id":"movie-1","Name":"A Film","Type":"Movie","RunTimeTicks":72000000}"#,
                 )
             } else if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
-                Reply::json(
-                    200,
-                    r#"{"MediaSources":[{"Id":"source-1","Container":"mkv",
+                if request.method == "POST" {
+                    // User policy disallows transcoding. Jellyfin still answers
+                    // 200, but the source has no TranscodingUrl.
+                    Reply::json(
+                        200,
+                        r#"{"PlaySessionId":"play-session-1","MediaSources":[{
+                            "Id":"source-1","Container":"mkv","SupportsTranscoding":false,
+                            "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0}]}]}"#,
+                    )
+                } else {
+                    Reply::json(
+                        200,
+                        r#"{"MediaSources":[{"Id":"source-1","Container":"mkv",
                         "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0}]}]}"#,
-                )
+                    )
+                }
             } else {
                 Reply::status(404)
             }
@@ -1485,6 +1780,7 @@ mod tests {
             crate::error::ErrorCode::JellyfinTranscodeRequired
         );
         assert!(error.message.contains("could not start a transcode"));
+        assert!(!error.message.to_ascii_lowercase().contains("unsupported"));
         let external = error.external_url.expect("web link");
         assert!(external.contains("/web/#/details?id=movie-1"));
         assert!(!external.contains("tok-secret"));

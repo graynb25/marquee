@@ -14,9 +14,9 @@ full-window player, and see progress on the server. Jellyfin images, streams and
 subtitles use an in-process loopback proxy. The access token stays in Windows
 Credential Manager and never enters a URL, SQLite, the page store or a log. A
 file outside the direct-play matrix starts a Jellyfin HLS transcode through the
-same proxy and plays in the same player with hls.js. Only a failed start or a
-playlist that never yields a segment shows the honest panel and Open in
-Jellyfin button.
+same proxy, using the server's own PlaybackInfo `TranscodingUrl`, and plays in
+the same player with hls.js. Only a failed start or a playlist that never yields
+a segment shows the honest panel and Open in Jellyfin button.
 Every direct-play source is a labelled quality variant, the player switches
 between them without losing position or play state, and Settings stores a
 default quality that bootstrap restores. A user can also add a Plex server with
@@ -132,18 +132,28 @@ transcodes. libmpv remains the next advanced-format step.
   restoring the file and rescanning, the item played. A 30 second HLS startup
   timeout now catches a playlist that never produces a playable segment
 - Jellyfin HLS transcode: direct play is still preferred, and only a source
-  outside the matrix builds a plan. A mock Jellyfin server verifies the POST
-  start query (`MediaSourceId`, `DeviceId`, `PlaySessionId`, `Container=ts`,
-  `VideoCodec=h264`, `AudioCodec=aac`, `TranscodeReasons`, `StartTimeTicks`
-  from the 120 second resume), the token only in `X-Emby-Token`, a typed
-  fallback when the playlist is missing, and a `Transcode` PlayMethod report
-  with the session id. A failed start keeps `JELLYFIN_TRANSCODE_REQUIRED`
-  with a token-free web link. The proxy rewrites master and child playlists,
-  strips `api_key`, forwards Range with 206, injects the token header upstream,
-  and rejects another session, a foreign host, a path escape and a token
-  query. Stop calls `Videos/ActiveEncodings` with both ids, treats 404 as
-  stopped and clears the scope. No real Jellyfin server has played the
-  transcode yet
+  outside the matrix posts PlaybackInfo. A mock Jellyfin server verifies the
+  posted Marquee device profile, `MediaSourceId`, `StartTimeTicks` from the
+  120 second resume, the token only in `X-Emby-Token`, and the parsed
+  `TranscodingUrl` and `PlaySessionId`. Jellyfin's `ApiKey` query is removed
+  before the plan reaches the player. The plan's proxy URLs are checked end to
+  end: rewritten master and child playlists, a segment with Range and 206,
+  another session and a foreign host refused, and every upstream request
+  carrying the token in `X-Emby-Token`. A `Transcode` PlayMethod report and a
+  stop with both ids still pass. A user policy with no transcoding permission
+  answers 200 with no URL and maps to `JELLYFIN_TRANSCODE_REQUIRED` with the
+  "could not start a transcode" copy and a token-free web link. The 10.11.11
+  live server that found both bugs has not yet replayed the fixed flow, so a
+  real server retest is still open
+- Jellyfin Quick Connect: the mock uses the real 10.11.11 shapes. Initiate and
+  both poll states return `QuickConnectResult` with `Authenticated`; the poll
+  carries 200 for waiting and approved, 404 for an unknown or expired secret
+  and 401 when disabled. Only an approved poll posts the secret to
+  `Users/AuthenticateWithQuickConnect`, whose `AuthenticationResult` supplies
+  `AccessToken` and `User.Id`. Tests check a pending poll stays waiting without
+  a token exchange, a correct approval stores the token with no incomplete
+  error, an empty token result is typed, and no secret or token reaches a URL,
+  a log or an IPC value
 - Plex PIN sign-in: PIN start, pending poll, auth token parsing, owned resource
   filtering, connection preference, private HTTP grant and token redaction pass
   offline. The Settings panel showed a real 4 character code and waited for the
@@ -593,9 +603,13 @@ Reference screenshots live in `docs/screenshots/`:
   `System/Info/Public`, then calls `QuickConnect/Initiate`. Rust keeps the
   secret in one pending record per server URL, keyed by 32 hex characters and
   expiring after 180 seconds. The page gets only the handle and code and polls
-  every 2 seconds. Poll calls `QuickConnect/Connect`, returns a typed waiting,
-  approved or expired outcome, and writes the approved token through the same
-  completion function as password sign-in. Cancel calls `QuickConnect/Cancel`
+  every 2 seconds. Poll calls `QuickConnect/Connect`, which returns a
+  `QuickConnectResult` with `Authenticated` and no token: 200 while waiting or
+  after approval, 404 for an unknown or expired secret, and 401 when the
+  feature is disabled. An approved poll posts the secret to
+  `Users/AuthenticateWithQuickConnect` and writes the token from its
+  `AuthenticationResult` through the same completion function as password
+  sign-in. Cancel calls `QuickConnect/Cancel`
   best effort and drops the record locally. Unknown, reused and canceled
   handles return `NOT_FOUND`; an initiate rejection returns the fixed disabled
   message. No secret or token appears in an IPC value, debug output, log or
@@ -632,12 +646,18 @@ Reference screenshots live in `docs/screenshots/`:
   that height before falling back to the smallest source above it. Higher
   bitrate breaks a tie. Transcode sources never become variants.
 - A source outside that matrix starts a Jellyfin HLS transcode. Rust POSTs
-  `/Videos/{itemId}/master.m3u8` with the ids, `ts`/`h264`/`aac`, the reason
-  it is transcoding and `StartTimeTicks` from the resume position. The token
-  stays in `X-Emby-Token`. The plan carries one `Transcode` variant over the
-  loopback proxy, the session ids, duration, proxied poster, text subtitles and
-  resume position. A failure keeps `JELLYFIN_TRANSCODE_REQUIRED` with a
-  readable message and a token-free Jellyfin web item link. The full-window
+  `/Items/{itemId}/PlaybackInfo` with the chosen `MediaSourceId`,
+  `StartTimeTicks` from the resume position and a Marquee device profile. The
+  profile's direct-play entries mirror the MP4/H.264/AAC or Opus and
+  WebM/VP9/AAC or Opus matrix, and its one transcode entry is HLS in TS with
+  H.264 and AAC. Rust reads the server's `TranscodingUrl` and `PlaySessionId`,
+  strips `ApiKey` and every other token query name, keeps the server's
+  settings, and adds the ids, codecs and resume ticks the proxy checks. The
+  token stays in `X-Emby-Token`. The plan carries one `Transcode` variant over
+  the loopback proxy, the session ids, duration, proxied poster, text subtitles
+  and resume position. A missing URL, including a user policy that disallows
+  transcoding, keeps `JELLYFIN_TRANSCODE_REQUIRED` with the "could not start a
+  transcode" message and a token-free Jellyfin web item link. The full-window
   player shows "This file needs transcoding" and an Open in Jellyfin button
   only on that fallback.
 - The player branch uses the same Ember controls, keyboard map, buffering,
