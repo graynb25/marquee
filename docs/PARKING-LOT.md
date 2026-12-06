@@ -336,7 +336,12 @@ otherwise.
    shows the fallback. Plex HLS returns one variant, so an hls.js level picker
    has nothing to select.
 2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
-   the transcode panel against a real Jellyfin server.
+   the transcode panel against a real Jellyfin server. The first live attempt
+   against `jellyfin.bros.ninja` found the account has no local password, and
+   Jellyfin rejects `AuthenticateByName` whenever a password is sent for a
+   passwordless account, while Marquee's form requires one. Quick Connect
+   sign-in is specced in Project knowledge (Jellyfin Quick Connect sign-in) for
+   SSO and passwordless accounts, with API key sign-in as a later option.
 3. Verify the desktop `.mqx` flow against a packaged build: file picker,
    permission sheet, install, update with an added host, toggle, health, logs and
    remove, then confirm the community sample catalog appears in the host. Import
