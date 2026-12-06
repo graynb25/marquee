@@ -11,7 +11,10 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
-## Unreleased
+## 0.132.0 - 2026-12-05
+
+The 132nd commit. It contains Quick Connect, Jellyfin HLS transcoding, the
+episode still fix, and this release commit.
 
 ### Added
 
@@ -47,6 +50,13 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   failed start or a playlist that yields no segment in 30 seconds keeps the
   honest "This file needs transcoding" panel with Open in Jellyfin, with copy
   that never claims Plex.
+
+### Fixed
+
+- Jellyfin episode rows show each episode's own still. The row requested the
+  episode backdrop, which Jellyfin does not attach to episodes, so every row
+  fell back to the series banner. The row now prefers the episode Primary
+  image, then the backdrop, then the banner.
 
 ### Tests
 
