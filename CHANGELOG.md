@@ -72,6 +72,18 @@ episode still fix, and this release commit.
   the header, another session, a foreign host, a path escape, scope clearing
   and a start with no playlist.
 
+### Verified
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (393 passed, 1 ignored live TMDB smoke test), `pnpm check` (0 errors, 0
+  warnings), `pnpm build` and `pack_check` on the release commit.
+- Signed NSIS build at 0.132.0 with its `.sig` carrying `version:0.132.0`, a
+  `latest.json` without a BOM that matches the signature, and the portable zip.
+- Published to `graynb25/marquee-releases` as `v0.132.0` with the installer,
+  signature, portable zip, manifest and `SHA256SUMS.txt`. Anonymous checks: the
+  feed returns 200 with version 0.132.0, and the installer downloads and
+  matches its SHA-256.
+
 ## 0.126.0 - 2026-11-24
 
 The 126th commit. It contains the source verification and player work below, the
