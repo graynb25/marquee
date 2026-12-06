@@ -11,7 +11,10 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
-## Unreleased
+## 0.139.0 - 2026-12-06
+
+The 139th commit. It contains the Jellyfin transcode quality selector, the GUID
+dash fix that made transcodes start, and this release commit.
 
 ### Added
 
@@ -29,6 +32,10 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   switch keeps the current stream with the existing failed-switch chip and typed
   announcement. Back, unmount and end still stop the active session. Plex,
   direct play, pstream and the honest fallback panel are unchanged.
+
+### Fixed
+
+- Jellyfin transcode URLs that spell the item GUID with dashes are accepted. Jellyfin returns item ids without dashes but builds the master playlist path with them, so the path check rejected the server's own URL and every transcode fell back to the panel. The comparison now canonicalizes both forms.
 
 ### Tests
 

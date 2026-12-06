@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "marquee"
-version = "0.132.0"
+version = "0.139.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
