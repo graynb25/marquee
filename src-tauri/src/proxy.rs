@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -96,8 +96,33 @@ impl From<JellyfinTranscodeKind> for TranscodeKind {
 
 #[derive(Debug, Clone)]
 struct JellyfinTranscode {
+    /// The default session for child URLs that omit one. Quality switches add
+    /// their own session ids here so a new playlist can load before the old
+    /// transcode is stopped.
     session: String,
+    sessions: HashSet<String>,
     item_id: String,
+}
+
+impl JellyfinTranscode {
+    fn has_session(&self, session: &str) -> bool {
+        self.sessions.contains(session)
+    }
+
+    fn remove_session(&mut self, session: &str) {
+        self.sessions.remove(session);
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.session == session {
+            self.session = self
+                .sessions
+                .iter()
+                .min()
+                .cloned()
+                .unwrap_or_else(|| session.to_string());
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -411,16 +436,28 @@ impl ProxyManager {
         }
     }
 
-    /// Scope Jellyfin HLS paths to one server, item and session. Registering a
-    /// new transcode replaces the old scope, so a stale session cannot serve a
-    /// later playlist or segment.
-    pub fn register_jellyfin_transcode(
+    /// Scope Jellyfin HLS paths to one server, item and set of quality sessions.
+    /// Registering a new transcode replaces the old scope, so a stale session
+    /// cannot serve a later playlist or segment. A switch can probe
+    /// the next playlist before the current transcode is stopped.
+    pub fn register_jellyfin_transcodes(
         &self,
         server_id: &str,
-        session_id: &str,
+        session_ids: &[String],
         item_id: &str,
     ) -> AppResult<()> {
-        if !safe_jellyfin_segment(session_id) || !safe_jellyfin_segment(item_id) {
+        let (first, _) = session_ids.split_first().ok_or_else(|| {
+            AppError::media_playback_proxy("The Jellyfin transcode session id is not valid.")
+        })?;
+        if !safe_jellyfin_segment(first) || !safe_jellyfin_segment(item_id) {
+            return Err(AppError::media_playback_proxy(
+                "The Jellyfin transcode session id is not valid.",
+            ));
+        }
+        if session_ids
+            .iter()
+            .any(|session| !safe_jellyfin_segment(session))
+        {
             return Err(AppError::media_playback_proxy(
                 "The Jellyfin transcode session id is not valid.",
             ));
@@ -438,30 +475,44 @@ impl ProxyManager {
             ));
         }
         session.set_jellyfin_transcode(Some(JellyfinTranscode {
-            session: session_id.to_string(),
+            session: first.clone(),
+            sessions: session_ids.iter().cloned().collect(),
             item_id: item_id.to_string(),
         }));
         Ok(())
     }
 
-    pub fn clear_jellyfin_transcode(&self, server_id: &str) {
+    /// A quality switch stops only the session it leaves behind. The other
+    /// qualities stay registered until the player stops the active one.
+    pub fn clear_jellyfin_transcode_session(&self, server_id: &str, session_id: &str) {
         if let Ok(sessions) = self.sessions.lock() {
             if let Some(session) = sessions.get(server_id) {
-                session.set_jellyfin_transcode(None);
+                if let Some(mut scope) = session.state.jellyfin_transcode() {
+                    scope.remove_session(session_id);
+                    if scope.sessions.is_empty() {
+                        session.set_jellyfin_transcode(None);
+                    } else {
+                        session.set_jellyfin_transcode(Some(scope));
+                    }
+                }
             }
         }
     }
 
     /// Used by progress reporting so a Jellyfin session reports `Transcode`
-    /// only while its HLS plan is active. The WebView cannot set this flag.
-    pub fn jellyfin_transcode_session(&self, server_id: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .ok()?
-            .get(server_id)?
+    /// only while one of its HLS quality sessions is active. The WebView cannot
+    /// set this flag.
+    pub fn jellyfin_transcode_has_session(&self, server_id: &str, session: &str) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
+            return false;
+        };
+        let Some(proxy_session) = sessions.get(server_id) else {
+            return false;
+        };
+        proxy_session
             .state
             .jellyfin_transcode()
-            .map(|scope| scope.session)
+            .is_some_and(|scope| scope.has_session(session))
     }
 
     pub fn shutdown(&self, server_id: &str) {
@@ -522,7 +573,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
         if let Some(session) = query_param(query, "PlaySessionId") {
             if jellyfin
                 .as_ref()
-                .is_none_or(|scope| scope.session != session)
+                .is_none_or(|scope| !scope.has_session(&session))
             {
                 return plain(
                     StatusCode::BAD_REQUEST,
@@ -539,11 +590,17 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             }
         }
     }
+    let jellyfin_request_session = query_param(query, "PlaySessionId")
+        .or_else(|| jellyfin.as_ref().map(|scope| scope.session.clone()));
     let scope = match state.auth {
         ProxyAuth::Plex => active.as_deref().map(PlaylistScope::Plex),
-        ProxyAuth::Jellyfin => jellyfin.as_ref().map(|scope| PlaylistScope::Jellyfin {
-            session: &scope.session,
-            item_id: &scope.item_id,
+        ProxyAuth::Jellyfin => jellyfin.as_ref().and_then(|scope| {
+            jellyfin_request_session
+                .as_deref()
+                .map(|session| PlaylistScope::Jellyfin {
+                    session,
+                    item_id: &scope.item_id,
+                })
         }),
     };
     let transcode_kind = match scope {
@@ -2313,6 +2370,7 @@ mod tests {
         let proxy = session(base).await;
         proxy.set_jellyfin_transcode(Some(JellyfinTranscode {
             session: JELLYFIN_SESSION.to_string(),
+            sessions: [JELLYFIN_SESSION.to_string()].into_iter().collect(),
             item_id: "movie-1".to_string(),
         }));
         proxy
@@ -2530,17 +2588,124 @@ mod tests {
             .await
             .expect("jellyfin proxy");
         manager
-            .register_jellyfin_transcode("jf-test", JELLYFIN_SESSION, "movie-1")
+            .register_jellyfin_transcodes("jf-test", &[JELLYFIN_SESSION.to_string()], "movie-1")
             .expect("register");
-        assert_eq!(
-            manager.jellyfin_transcode_session("jf-test").as_deref(),
-            Some(JELLYFIN_SESSION)
-        );
+        assert!(manager.jellyfin_transcode_has_session("jf-test", JELLYFIN_SESSION));
         assert!(manager
-            .register_jellyfin_transcode("jf-test", "../escape", "movie-1")
+            .register_jellyfin_transcodes("jf-test", &["../escape".to_string()], "movie-1")
             .is_err());
-        manager.clear_jellyfin_transcode("jf-test");
-        assert!(manager.jellyfin_transcode_session("jf-test").is_none());
+        manager.clear_jellyfin_transcode_session("jf-test", JELLYFIN_SESSION);
+        assert!(!manager.jellyfin_transcode_has_session("jf-test", JELLYFIN_SESSION));
+    }
+
+    fn jellyfin_master_query(session: &str, max_height: i64, bitrate: i64) -> String {
+        format!(
+            "MediaSourceId=source-1&DeviceId={DEVICE_ID}&PlaySessionId={session}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=0&MaxHeight={max_height}&VideoBitrate={bitrate}"
+        )
+    }
+
+    #[tokio::test]
+    async fn jellyfin_quality_switches_accept_both_queries_and_stop_only_the_old_session() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let manager = ProxyManager::new();
+        let proxy_base = manager
+            .ensure(
+                "jf-test",
+                server.base_url().as_str(),
+                "tok-secret-123",
+                "jellyfin",
+            )
+            .await
+            .expect("proxy");
+        let sessions = crate::jellyfin::service::jellyfin_transcode_session_ids("switch-session");
+        manager
+            .register_jellyfin_transcodes("jf-test", &sessions, "movie-1")
+            .expect("register three qualities");
+        assert_eq!(sessions.len(), 3);
+        assert!(manager.jellyfin_transcode_has_session("jf-test", &sessions[0]));
+        let http = client();
+        for (index, height, bitrate) in [(0usize, 1080, 8_000_000), (2, 480, 1_500_000)] {
+            let query = jellyfin_master_query(&sessions[index], height, bitrate);
+            let response = http
+                .get(format!("{proxy_base}/Videos/movie-1/master.m3u8?{query}"))
+                .send()
+                .await
+                .expect("quality master playlist");
+            assert_eq!(response.status(), 200, "quality {height}");
+        }
+        let requests = server.requests();
+        assert!(requests
+            .iter()
+            .any(|request| request.path.contains("MaxHeight=1080&VideoBitrate=8000000")));
+        assert!(requests
+            .iter()
+            .any(|request| request.path.contains("MaxHeight=480&VideoBitrate=1500000")));
+
+        // The switch stops the session it left, not the one it loaded.
+        manager.clear_jellyfin_transcode_session("jf-test", &sessions[0]);
+        assert!(!manager.jellyfin_transcode_has_session("jf-test", &sessions[0]));
+        assert!(manager.jellyfin_transcode_has_session("jf-test", &sessions[2]));
+        let old = http
+            .get(format!(
+                "{proxy_base}/Videos/movie-1/master.m3u8?{}",
+                jellyfin_master_query(&sessions[0], 1080, 8_000_000)
+            ))
+            .send()
+            .await
+            .expect("old session");
+        assert_eq!(old.status(), 400);
+        let current = http
+            .get(format!(
+                "{proxy_base}/Videos/movie-1/master.m3u8?{}",
+                jellyfin_master_query(&sessions[2], 480, 1_500_000)
+            ))
+            .send()
+            .await
+            .expect("new session");
+        assert_eq!(current.status(), 200);
+
+        let other = "ffffffffffffffffffffffffffffffff";
+        for path in [
+            format!(
+                "Videos/movie-1/master.m3u8?{}",
+                jellyfin_master_query(other, 1080, 8_000_000)
+            ),
+            format!(
+                "Videos/movie-1/%2e%2e/secret.ts?PlaySessionId={}",
+                sessions[2]
+            ),
+            format!(
+                "Videos/movie-1/master.m3u8?{}&api_key=tok",
+                jellyfin_master_query(&sessions[2], 1080, 8_000_000)
+            ),
+        ] {
+            let response = http
+                .get(format!("{proxy_base}/{path}"))
+                .send()
+                .await
+                .expect("refused path");
+            assert_eq!(response.status(), 400, "{path}");
+        }
+        let foreign = http
+            .get(format!(
+                "{proxy_base}/Videos/movie-1/master.m3u8?{}",
+                jellyfin_master_query(&sessions[2], 1080, 8_000_000)
+            ))
+            .header(HOST, "evil.example")
+            .send()
+            .await
+            .expect("foreign host");
+        assert_eq!(foreign.status(), 403);
     }
 
     #[test]

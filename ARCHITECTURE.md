@@ -221,24 +221,32 @@ completion rule marks the film watched at 90 percent.
    `ApiKey` and every other token query name, keeps the server's settings, adds
    the ids, codecs and resume ticks the proxy checks, then registers the path
    with the loopback proxy. The token is only in the `X-Emby-Token` header. The
-   plan has one `Transcode` variant with the same session, duration and resume.
+   plan has three `Hls` variants: 1080p at 8 Mbps, 720p at 4 Mbps and 480p at
+   1.5 Mbps. Each upserts `MaxHeight` and `VideoBitrate` on the server URL and
+   carries its own PlaySessionId, derived from the base id with a stable suffix.
+   The default is the highest variant at or below the source height, or 1080p
+   when the height is unknown. The proxy holds all three sessions for the one
+   item, so a quality switch can load before the old session stops.
 5. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
    only to the stored server. It strips inbound auth, adds `X-Emby-Token`,
    supports Range and rejects cross-origin redirects. A Jellyfin transcode
-   session is scoped to one server, item and random session id. Master and
+   session is scoped to one server, item and its quality session ids. Master and
    child playlists are buffered and rewritten to proxy URLs, query token names
    are stripped, segments keep Range and 206, and another session, a foreign
    host or a path escape is refused.
 6. The player receives a proxy URL, not a Jellyfin token URL. It attaches
    hls.js to HLS plans, honours resume with a post-metadata seek, and reports
    `playing`, `progress` and `stopped` to Jellyfin with the transcode session's
-   `PlaySessionId` and `PlayMethod: Transcode` while it is active.
+   `PlaySessionId` and `PlayMethod: Transcode` while it is active. The quality
+   menu lists 1080p, 720p and 480p and the badge shows the selected height. A
+   switch probes the next playlist first, seeks on loadedmetadata, restores
+   play state and only then stops the session it left.
 7. A transcode that fails to start, returns no playlist or yields no segment
    within 30 seconds falls back to `JELLYFIN_TRANSCODE_REQUIRED` with a
    token-free Jellyfin web link and the honest Open in Jellyfin panel.
    `media_transcode_stop` calls `DELETE /Videos/ActiveEncodings` with the
-   device and play session ids, treats 404 as stopped and clears the proxy
-   session.
+   device and play session ids, treats 404 as stopped and clears only that
+   session from the proxy scope.
 
 ### Plex
 
@@ -440,8 +448,8 @@ runbook and key custody are in `docs/RELEASING.md`.
   both. Jellyfin HLS transcoding was refused by a real 10.11.11 server because
   the start was hand-built; it now uses the server's PlaybackInfo
   `TranscodingUrl`. The fix and the full proxy path pass offline tests, but a
-  real server retest is still needed. hls.js level selection and libmpv are
-  next.
+  real server retest is still needed. Jellyfin now restarts its transcode when
+  the quality changes instead of using hls.js levels. libmpv is next.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.

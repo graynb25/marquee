@@ -15,7 +15,9 @@ subtitles use an in-process loopback proxy. The access token stays in Windows
 Credential Manager and never enters a URL, SQLite, the page store or a log. A
 file outside the direct-play matrix starts a Jellyfin HLS transcode through the
 same proxy, using the server's own PlaybackInfo `TranscodingUrl`, and plays in
-the same player with hls.js. Only a failed start or a playlist that never yields
+the same player with hls.js. That transcode offers 1080p, 720p and 480p; each
+quality has its own proxy URL and PlaySessionId and switches by restarting the
+transcode at the current position. Only a failed start or a playlist that never yields
 a segment shows the honest panel and Open in Jellyfin button.
 Every direct-play source is a labelled quality variant, the player switches
 between them without losing position or play state, and Settings stores a
@@ -145,6 +147,14 @@ transcodes. libmpv remains the next advanced-format step.
   "could not start a transcode" copy and a token-free web link. The 10.11.11
   live server that found both bugs has not yet replayed the fixed flow, so a
   real server retest is still open
+- Jellyfin transcode quality: the plan emits 1080p at 8 Mbps, 720p at 4 Mbps
+  and 480p at 1.5 Mbps with per-variant `MaxHeight`, `VideoBitrate` and distinct
+  PlaySessionIds. Tests check the labels, heights, bitrates and the default from
+  the source height. The proxy accepts the same item path with both quality
+  queries, holds all three sessions, stops only the session a switch leaves and
+  still refuses a foreign host, another session, a token query and a path
+  escape. Every variant URL is token free. The maintainer has not yet changed
+  quality on a real Jellyfin episode.
 - Jellyfin Quick Connect: the mock uses the real 10.11.11 shapes. Initiate and
   both poll states return `QuickConnectResult` with `Authenticated`; the poll
   carries 200 for waiting and approved, 404 for an unknown or expired secret
@@ -653,13 +663,23 @@ Reference screenshots live in `docs/screenshots/`:
   H.264 and AAC. Rust reads the server's `TranscodingUrl` and `PlaySessionId`,
   strips `ApiKey` and every other token query name, keeps the server's
   settings, and adds the ids, codecs and resume ticks the proxy checks. The
-  token stays in `X-Emby-Token`. The plan carries one `Transcode` variant over
-  the loopback proxy, the session ids, duration, proxied poster, text subtitles
-  and resume position. A missing URL, including a user policy that disallows
+  token stays in `X-Emby-Token`. The plan carries three HLS variants over
+  the loopback proxy: 1080p at 8 Mbps, 720p at 4 Mbps and 480p at 1.5 Mbps. Each
+  sets `MaxHeight` and `VideoBitrate` and carries its own PlaySessionId, with
+  the base session, duration, proxied poster, text subtitles and resume position
+  on the plan. The default is the highest quality at or below the source height,
+  or 1080p when unknown. A missing URL, including a user policy that disallows
   transcoding, keeps `JELLYFIN_TRANSCODE_REQUIRED` with the "could not start a
   transcode" message and a token-free Jellyfin web item link. The full-window
   player shows "This file needs transcoding" and an Open in Jellyfin button
   only on that fallback.
+- The Q badge on a Jellyfin transcode shows the selected height instead of HLS.
+  The quality menu lists 1080p, 720p and 480p. Switching probes the next
+  playlist before touching playback, then swaps the variant, seeks on
+  loadedmetadata and restores play state with a "Switched to" chip. The old
+  transcode is stopped only after the new playlist answers; a refused switch
+  keeps the current stream with the failed-switch chip and typed announcement.
+  Back, unmount and end stop the active session.
 - The player branch uses the same Ember controls, keyboard map, buffering,
   error, resume and ended states as the built-in player. It reports playing,
   progress every 10 seconds, pause and stop to `Sessions/Playing`,

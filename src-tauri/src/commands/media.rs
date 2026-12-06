@@ -15,8 +15,8 @@ use crate::domain::{
 use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::{JellyfinClient, PlaybackReport, PlaybackReportEvent, PublicInfo};
 use crate::jellyfin::service::{
-    complete_jellyfin_sign_in, jellyfin_web_url, page_items, rewrite_page_image_urls,
-    JellyfinSessionStore, JellyfinSignInContext,
+    complete_jellyfin_sign_in, jellyfin_transcode_session_ids, jellyfin_web_url, page_items,
+    rewrite_page_image_urls, JellyfinSessionStore, JellyfinSignInContext,
 };
 use crate::jellyfin::url::normalize_server_url;
 use crate::player::{PlaybackPlan, PlaybackSourceLink};
@@ -652,10 +652,11 @@ pub async fn media_playback_plan(
                     )
                 })?;
                 let proxied_item_id = plan.item_id.as_deref().unwrap_or(&item_id);
+                let session_ids = jellyfin_transcode_session_ids(session_id);
                 if let Err(error) =
                     state
                         .proxy
-                        .register_jellyfin_transcode(&row.id, session_id, proxied_item_id)
+                        .register_jellyfin_transcodes(&row.id, &session_ids, proxied_item_id)
                 {
                     tracing::warn!(
                         code = error.code.as_str(),
@@ -669,9 +670,11 @@ pub async fn media_playback_plan(
                         })?,
                         state.version,
                     )?;
-                    let _ = client
-                        .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, session_id)
-                        .await;
+                    for id in &session_ids {
+                        let _ = client
+                            .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, id)
+                            .await;
+                    }
                     return Err(AppError::jellyfin_transcode_required(
                         "The local Jellyfin transcode proxy could not start. Open the item in Jellyfin instead.",
                         plan.source_page,
@@ -781,7 +784,9 @@ pub async fn media_transcode_stop(
             )?
             .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, session_id)
             .await;
-            state.proxy.clear_jellyfin_transcode(&row.id);
+            state
+                .proxy
+                .clear_jellyfin_transcode_session(&row.id, session_id);
             outcome
         }
         "plex" => {
@@ -858,9 +863,10 @@ pub async fn media_progress_set(
     let token = read_token(&row.kind, &row.id).await?;
     // The proxy holds the live Jellyfin HLS session. Direct play reports keep
     // the direct-play method, and the WebView cannot set this flag.
-    let transcode = input.play_session_id.as_deref().is_some_and(|session| {
-        state.proxy.jellyfin_transcode_session(&row.id).as_deref() == Some(session)
-    });
+    let transcode = input
+        .play_session_id
+        .as_deref()
+        .is_some_and(|session| state.proxy.jellyfin_transcode_has_session(&row.id, session));
     let report = PlaybackReport {
         item_id: &item_id,
         media_source_id: input.media_source_id.as_deref(),

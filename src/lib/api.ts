@@ -447,6 +447,18 @@ export interface PlaybackVariant {
   bitrate?: number;
 }
 
+/** The PlaySessionId pinned in a quality variant's token-free proxy URL. */
+export function playbackVariantSessionId(
+  variant: PlaybackVariant | null | undefined,
+): string | null {
+  if (!variant) return null;
+  try {
+    return new URL(variant.url).searchParams.get("PlaySessionId") || null;
+  } catch {
+    return null;
+  }
+}
+
 export interface PlaybackHeader {
   name: string;
   value: string;
@@ -3520,13 +3532,31 @@ function demoJellyfinPlaybackPlan(
       kind: "hls",
       variants: [
         {
-          id: "transcode",
-          label: "Transcode",
+          id: "preview-h1080",
+          label: "1080p 8 Mbps",
           url: DEMO_JELLYFIN_HLS_SAMPLE,
           kind: "hls",
+          height: 1080,
+          bitrate: 8_000_000,
+        },
+        {
+          id: "preview-h720",
+          label: "720p 4 Mbps",
+          url: DEMO_JELLYFIN_HLS_SAMPLE,
+          kind: "hls",
+          height: 720,
+          bitrate: 4_000_000,
+        },
+        {
+          id: "preview-h480",
+          label: "480p 1.5 Mbps",
+          url: DEMO_JELLYFIN_HLS_SAMPLE,
+          kind: "hls",
+          height: 480,
+          bitrate: 1_500_000,
         },
       ],
-      defaultVariantId: "transcode",
+      defaultVariantId: "preview-h1080",
       durationSec: 20,
       poster: item?.posterUrl ?? "",
       sourcePage: webUrl,

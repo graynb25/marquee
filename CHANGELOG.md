@@ -11,6 +11,34 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
+## Unreleased
+
+### Added
+
+- Jellyfin HLS transcodes now offer three real qualities. The plan emits 1080p
+  at 8 Mbps, 720p at 4 Mbps and 480p at 1.5 Mbps from the server's own
+  `TranscodingUrl`, with `MaxHeight` and `VideoBitrate` set per variant. Each
+  quality gets its own loopback URL and PlaySessionId derived from the base
+  session with a stable suffix. The default is the highest quality that fits
+  the source height from PlaybackInfo, or 1080p when the height is unknown. The
+  token still stays in `X-Emby-Token` and every token query name is stripped.
+  The Q badge shows the selected height instead of HLS.
+- Switching a Jellyfin transcode quality probes the new playlist first, then
+  swaps the variant, seeks on loadedmetadata and restores play state. The old
+  transcode is stopped only after the new playlist answers, and a refused
+  switch keeps the current stream with the existing failed-switch chip and typed
+  announcement. Back, unmount and end still stop the active session. Plex,
+  direct play, pstream and the honest fallback panel are unchanged.
+
+### Tests
+
+- Rust checks the three variant parameters, distinct session ids, labels,
+  heights, bitrates and the source-height default rule. The proxy accepts the
+  same item path with different quality queries, keeps both sessions scoped to
+  one item, stops only the old session on a switch, and still rejects a foreign
+  host, another session, a token query and a path escape. Every variant URL is
+  token free.
+
 ## 0.135.0 - 2026-12-06
 
 The 135th commit. It contains the Quick Connect and transcode start fixes from

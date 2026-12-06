@@ -28,6 +28,31 @@ const TICKS_PER_SECOND: i64 = 10_000_000;
 const DIRECT_CONTAINERS: &[&str] = &["mp4", "m4v", "webm"];
 const DIRECT_VIDEO_CODECS: &[&str] = &["h264", "vp9"];
 const DIRECT_AUDIO_CODECS: &[&str] = &["aac", "opus"];
+/// The three transcode qualities Marquee offers. Each row is height, video
+/// bitrate and the stable suffix that makes one PlaySessionId per quality.
+const TRANSCODE_VARIANTS: &[(i64, i64, &str)] = &[
+    (1080, 8_000_000, "h1080"),
+    (720, 4_000_000, "h720"),
+    (480, 1_500_000, "h480"),
+];
+
+/// One Jellyfin PlaySessionId per quality. The base id comes from PlaybackInfo;
+/// the suffix keeps each transcode separate so stopping one quality cannot end
+/// another. The room check keeps every id inside the proxy and command limit.
+pub fn jellyfin_transcode_session_ids(base: &str) -> Vec<String> {
+    TRANSCODE_VARIANTS
+        .iter()
+        .map(|(_, _, suffix)| {
+            let room = 128usize.saturating_sub(suffix.len() + 1);
+            let trimmed = if base.len() > room {
+                &base[..room]
+            } else {
+                base
+            };
+            format!("{trimmed}-{suffix}")
+        })
+        .collect()
+}
 const IMAGE_SUBTITLE_CODECS: &[&str] = &[
     "pgssub",
     "dvdsub",
@@ -697,21 +722,60 @@ impl JellyfinService {
         let Some(returned_url) = returned_url else {
             return Err(fallback());
         };
-        let play_session_id = reply
+        let base_session_id = reply
             .play_session_id
             .filter(|value| value.len() <= 128 && safe_session_id(value))
             .unwrap_or_else(|| random_hex(16));
-        let url = proxy_transcode_url(
-            base,
-            proxy_base,
-            &returned_url,
-            &item.item_id,
-            &source_id,
-            &play_session_id,
-            start_time_ticks,
-            &reasons,
-        )
-        .map_err(|_| fallback())?;
+        let session_ids = jellyfin_transcode_session_ids(&base_session_id);
+        // Start on the best quality the source can actually fill. An unknown
+        // height starts at 1080p; a source below 480p still gets the lowest
+        // quality rather than promising detail the file does not have.
+        let default_index = source
+            .and_then(source_height)
+            .map(|height| {
+                TRANSCODE_VARIANTS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (candidate, _, _))| *candidate <= height)
+                    .map(|(index, _)| index)
+                    .next()
+                    .unwrap_or(TRANSCODE_VARIANTS.len() - 1)
+            })
+            .unwrap_or(0);
+        let variant_base = if source_id.is_empty() {
+            "transcode".to_string()
+        } else {
+            source_id.clone()
+        };
+        let mut variants = Vec::with_capacity(TRANSCODE_VARIANTS.len());
+        for ((height, bitrate, suffix), session_id) in
+            TRANSCODE_VARIANTS.iter().zip(session_ids.iter())
+        {
+            let url = proxy_transcode_url(
+                base,
+                proxy_base,
+                &returned_url,
+                &item.item_id,
+                &source_id,
+                session_id,
+                start_time_ticks,
+                &reasons,
+                *height,
+                *bitrate,
+            )
+            .map_err(|_| fallback())?;
+            variants.push(PlaybackVariant {
+                id: format!("{variant_base}-{suffix}"),
+                label: variant_label(Some(*height), Some(*bitrate)),
+                url,
+                kind: PlaybackKind::Hls,
+                height: Some(*height),
+                bitrate: Some(*bitrate),
+            });
+        }
+        let default_variant = &variants[default_index];
+        let url = default_variant.url.clone();
+        let default_variant_id = default_variant.id.clone();
         let poster = item
             .poster_url
             .as_deref()
@@ -722,19 +786,6 @@ impl JellyfinService {
                 subtitle_tracks(proxy_base, &item.item_id, &source_id, &source.media_streams)
             })
             .unwrap_or_default();
-        let variant_id = if source_id.is_empty() {
-            "transcode".to_string()
-        } else {
-            source_id.clone()
-        };
-        let variant = PlaybackVariant {
-            id: variant_id.clone(),
-            label: "Transcode".to_string(),
-            url: url.clone(),
-            kind: PlaybackKind::Hls,
-            height: None,
-            bitrate: None,
-        };
         let episode_label = if item.kind == "episode" {
             match (item.season, item.episode) {
                 (Some(season), Some(episode)) => Some(format!(
@@ -752,8 +803,8 @@ impl JellyfinService {
             year: item.year.unwrap_or(0),
             url,
             kind: PlaybackKind::Hls,
-            variants: vec![variant],
-            default_variant_id: variant_id,
+            variants,
+            default_variant_id,
             duration_sec,
             poster,
             subtitles,
@@ -763,7 +814,7 @@ impl JellyfinService {
             license_url: String::new(),
             source_page: web_url.to_string(),
             source_name: "Jellyfin".to_string(),
-            play_session_id: Some(play_session_id),
+            play_session_id: Some(base_session_id),
             item_id: Some(item.item_id.clone()),
             server_id: Some(server.id.clone()),
             resume_position_sec,
@@ -854,6 +905,8 @@ fn proxy_transcode_url(
     play_session_id: &str,
     start_time_ticks: i64,
     reasons: &str,
+    max_height: i64,
+    video_bitrate: i64,
 ) -> AppResult<String> {
     let absolute = Url::parse(returned)
         .or_else(|_| base.join(returned))
@@ -901,6 +954,8 @@ fn proxy_transcode_url(
     upsert_query(&mut pairs, "Container", "ts");
     upsert_query(&mut pairs, "VideoCodec", "h264");
     upsert_query(&mut pairs, "AudioCodec", "aac");
+    upsert_query(&mut pairs, "MaxHeight", &max_height.to_string());
+    upsert_query(&mut pairs, "VideoBitrate", &video_bitrate.to_string());
     upsert_query(
         &mut pairs,
         "StartTimeTicks",
@@ -1475,49 +1530,100 @@ mod tests {
             .expect("transcode plan");
 
         assert_eq!(plan.kind, PlaybackKind::Hls);
-        assert_eq!(plan.variants.len(), 1);
-        assert_eq!(plan.variants[0].label, "Transcode");
-        assert_eq!(plan.variants[0].kind, PlaybackKind::Hls);
-        assert_eq!(plan.variants[0].url, plan.url);
-        assert_eq!(plan.default_variant_id, "source-1");
+        assert_eq!(plan.variants.len(), 3);
         assert_eq!(plan.resume_position_sec, Some(120));
         assert_eq!(plan.duration_sec, 7200);
         assert_eq!(plan.item_id.as_deref(), Some("movie-1"));
         assert_eq!(plan.source_name, "Jellyfin");
         assert!(plan.source_page.contains("/web/#/details?id=movie-1"));
-        assert!(plan
-            .url
-            .starts_with(&format!("{proxy_base}/Videos/movie-1/master.m3u8?")));
-        assert!(!plan.url.contains("tok-secret"));
-        assert!(!plan.url.contains("server-token-xyz"));
-        assert!(!plan.url.to_ascii_lowercase().contains("api_key"));
-        assert!(!plan.url.to_ascii_lowercase().contains("apikey"));
+        // A source with no reported height starts at the highest quality.
+        assert_eq!(plan.default_variant_id, "source-1-h1080");
+        assert_eq!(plan.url, plan.variants[0].url);
         assert_eq!(plan.play_session_id.as_deref(), Some("play-session-1"));
-        for (name, value) in [
-            ("MediaSourceId", "source-1"),
-            ("DeviceId", DEVICE_ID),
+        let expected = [
             (
-                "PlaySessionId",
-                plan.play_session_id.as_deref().unwrap_or_default(),
+                "source-1-h1080",
+                "1080p 8 Mbps",
+                1080,
+                8_000_000,
+                "play-session-1-h1080",
+                "1080",
+                "8000000",
             ),
-            ("Container", "ts"),
-            ("VideoCodec", "h264"),
-            ("AudioCodec", "aac"),
             (
-                "TranscodeReasons",
-                "ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported",
+                "source-1-h720",
+                "720p 4 Mbps",
+                720,
+                4_000_000,
+                "play-session-1-h720",
+                "720",
+                "4000000",
             ),
-            ("StartTimeTicks", "1200000000"),
-            ("SegmentContainer", "ts"),
-            ("VideoBitrate", "8000000"),
-            ("AudioBitrate", "128000"),
-        ] {
-            let query = plan.url.split_once('?').expect("query").1;
-            assert!(
-                url::form_urlencoded::parse(query.as_bytes())
-                    .any(|(key, found)| key == name && found == value),
-                "missing {name}={value}"
-            );
+            (
+                "source-1-h480",
+                "480p 1.5 Mbps",
+                480,
+                1_500_000,
+                "play-session-1-h480",
+                "480",
+                "1500000",
+            ),
+        ];
+        let mut sessions = HashSet::new();
+        for (index, (id, label, height, bitrate, session, max_height, video_bitrate)) in
+            expected.iter().enumerate()
+        {
+            let variant = &plan.variants[index];
+            assert_eq!(variant.id, *id);
+            assert_eq!(variant.label, *label);
+            assert_eq!(variant.kind, PlaybackKind::Hls);
+            assert_eq!(variant.height, Some(*height));
+            assert_eq!(variant.bitrate, Some(*bitrate));
+            assert!(variant
+                .url
+                .starts_with(&format!("{proxy_base}/Videos/movie-1/master.m3u8?")));
+            assert!(sessions.insert(*session), "session must be unique");
+            let query = variant.url.split_once('?').expect("query").1;
+            let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                .collect();
+            let find = |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            for (name, value) in [
+                ("MediaSourceId", "source-1"),
+                ("DeviceId", DEVICE_ID),
+                ("PlaySessionId", session),
+                ("Container", "ts"),
+                ("VideoCodec", "h264"),
+                ("AudioCodec", "aac"),
+                (
+                    "TranscodeReasons",
+                    "ContainerNotSupported,VideoCodecNotSupported,AudioCodecNotSupported",
+                ),
+                ("StartTimeTicks", "1200000000"),
+                ("SegmentContainer", "ts"),
+                ("MaxHeight", max_height),
+                ("VideoBitrate", video_bitrate),
+                ("AudioBitrate", "128000"),
+            ] {
+                assert_eq!(find(name), value, "variant {id}: {name}");
+            }
+            for (name, _) in &pairs {
+                let lower = name.to_ascii_lowercase();
+                assert!(
+                    !["api_key", "apikey", "token", "access_token", "x-emby-token"]
+                        .contains(&lower.as_str()),
+                    "variant {id} leaked a token query: {name}"
+                );
+            }
+            assert!(!variant.url.contains("tok-secret"));
+            assert!(!variant.url.contains("server-token-xyz"));
         }
 
         let requests = mock.requests();
@@ -1537,6 +1643,58 @@ mod tests {
         assert!(!requests
             .iter()
             .any(|request| request.path.starts_with("/Videos/movie-1/master.m3u8?")));
+    }
+
+    #[tokio::test]
+    async fn transcode_default_follows_the_source_height() {
+        for (height, expected) in [
+            (2160i64, "source-1-h1080"),
+            (720, "source-1-h720"),
+            (400, "source-1-h480"),
+        ] {
+            let mock = MockJellyfin::start(move |request| {
+                if request.path.starts_with("/Users/user-1/Items/movie-1") {
+                    Reply::json(
+                        200,
+                        r#"{"Id":"movie-1","Name":"A Film","Type":"Movie","RunTimeTicks":72000000000}"#,
+                    )
+                } else if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
+                    Reply::json(
+                        200,
+                        format!(
+                            r#"{{"PlaySessionId":"session-{height}","MediaSources":[{{"Id":"source-1","Container":"mkv","RunTimeTicks":72000000000,"SupportsTranscoding":true,"MediaStreams":[{{"Type":"Video","Codec":"hevc","Index":0,"Height":{height}}}],"TranscodingUrl":"/videos/movie-1/master.m3u8?MediaSourceId=source-1&DeviceId=marquee-desktop&VideoCodec=h264&AudioCodec=aac&PlaySessionId=session-{height}&ApiKey=server-token-xyz"}}]}}"#
+                        ),
+                    )
+                } else {
+                    Reply::status(404)
+                }
+            });
+            let service = JellyfinService::new();
+            let row = server(mock.base_url().as_str().trim_end_matches('/'));
+            let plan = service
+                .playback_plan(
+                    &row,
+                    "tok",
+                    "movie-1",
+                    "http://127.0.0.1:4567/proxytoken",
+                    None,
+                    "480p",
+                    "0.1.0",
+                )
+                .await
+                .expect("transcode plan");
+            assert_eq!(plan.variants.len(), 3);
+            assert_eq!(
+                plan.default_variant_id, expected,
+                "source height {height} must pick {expected}"
+            );
+            let selected = plan
+                .variants
+                .iter()
+                .find(|variant| variant.id == expected)
+                .expect("selected");
+            assert_eq!(plan.url, selected.url);
+        }
     }
 
     #[tokio::test]
@@ -1566,13 +1724,13 @@ mod tests {
                 Reply::bytes(
                     200,
                     "application/vnd.apple.mpegurl",
-                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1\n".to_vec(),
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1-h1080\n".to_vec(),
                 )
             } else if request.path.starts_with("/Videos/movie-1/hls/00000.m3u8?") {
                 Reply::bytes(
                     200,
                     "application/vnd.apple.mpegurl",
-                    b"#EXTM3U\n#EXTINF:6,\n/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1\n".to_vec(),
+                    b"#EXTM3U\n#EXTINF:6,\n/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1-h1080\n".to_vec(),
                 )
             } else if request.path.starts_with("/Videos/movie-1/hls/00000.ts?")
                 && request.headers.get("range").map(String::as_str) == Some("bytes=0-3")
@@ -1617,9 +1775,9 @@ mod tests {
         assert_eq!(plan.kind, PlaybackKind::Hls);
         assert!(!plan.url.contains("server-token-xyz"));
         manager
-            .register_jellyfin_transcode(
+            .register_jellyfin_transcodes(
                 &row.id,
-                plan.play_session_id.as_deref().expect("session"),
+                &jellyfin_transcode_session_ids(plan.play_session_id.as_deref().expect("session")),
                 plan.item_id.as_deref().expect("item"),
             )
             .expect("register");
@@ -1632,12 +1790,12 @@ mod tests {
         assert_eq!(master.status(), 200);
         let master_body = master.text().await.expect("master body");
         assert!(master_body.contains(&format!(
-            "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1"
+            "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1-h1080"
         )));
 
         let child = http
             .get(format!(
-                "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1"
+                "{proxy_base}/Videos/movie-1/hls/00000.m3u8?PlaySessionId=play-session-1-h1080"
             ))
             .send()
             .await
@@ -1645,12 +1803,12 @@ mod tests {
         assert_eq!(child.status(), 200);
         let child_body = child.text().await.expect("child body");
         assert!(child_body.contains(&format!(
-            "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1"
+            "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1-h1080"
         )));
 
         let segment = http
             .get(format!(
-                "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1"
+                "{proxy_base}/Videos/movie-1/hls/00000.ts?PlaySessionId=play-session-1-h1080"
             ))
             .header("range", "bytes=0-3")
             .send()

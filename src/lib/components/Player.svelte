@@ -48,6 +48,7 @@
     mediaTranscodeStop,
     peekPendingPstreamSelection,
     peekPendingStremioSelection,
+    playbackVariantSessionId,
     playerSource,
     progressSet,
     stremioAddonPlan,
@@ -58,6 +59,7 @@
     type MediaPlaybackPlanOptions,
     type PlaybackPlan,
     type PlaybackSubtitle,
+    type PlaybackVariant,
     type PstreamPendingSelection,
     type PstreamVerifyState,
     verifyRowState,
@@ -106,6 +108,7 @@
   const SWITCH_PLAN_TIMEOUT = Symbol("switch-plan-timeout");
   const SWITCH_FIRST_FRAME_TIMEOUT = Symbol("switch-first-frame-timeout");
   const SWITCH_MEDIA_ERROR = Symbol("switch-media-error");
+  const SWITCH_TRANSCODE_PROBE = Symbol("switch-transcode-probe");
 
   let status = $state<"loading" | "ready" | "error">("loading");
   let plan = $state<PlaybackPlan | null>(null);
@@ -249,6 +252,16 @@
       null,
   );
   const activeVariantUrl = $derived(activeVariant?.url ?? plan?.url ?? "");
+  // A Jellyfin transcode gives each quality its own PlaySessionId in the
+  // variant URL. Progress and stop must name the session that is playing.
+  const activeSessionId = $derived.by(() => {
+    if (!plan) return null;
+    if (plan.kind === "hls" && isJellyfinPlan(plan)) {
+      const fromVariant = playbackVariantSessionId(activeVariant);
+      if (fromVariant) return fromVariant;
+    }
+    return plan.playSessionId ?? null;
+  });
   const pstreamPlanIndex = $derived.by(() => {
     if (!plan?.itemId) return -1;
     const parsed = parsePstreamItemId(plan.itemId);
@@ -469,19 +482,30 @@
     }
   }
 
+  function planSessionId(activePlan: PlaybackPlan | null): string | null {
+    if (!activePlan) return null;
+    if (activePlan.kind === "hls" && isJellyfinPlan(activePlan)) {
+      const variant =
+        activePlan.variants.find((entry) => entry.id === activeVariantId) ??
+        activePlan.variants.find(
+          (entry) => entry.id === activePlan.defaultVariantId,
+        );
+      const fromVariant = playbackVariantSessionId(variant);
+      if (fromVariant) return fromVariant;
+    }
+    return activePlan.playSessionId ?? null;
+  }
+
   async function stopTranscodeFor(
     activePlan: PlaybackPlan | null,
+    sessionId?: string | null,
   ): Promise<void> {
-    if (
-      !activePlan ||
-      activePlan.kind !== "hls" ||
-      !activePlan.serverId ||
-      !activePlan.playSessionId
-    ) {
+    const id = sessionId ?? planSessionId(activePlan);
+    if (!activePlan || activePlan.kind !== "hls" || !activePlan.serverId || !id) {
       return;
     }
     try {
-      await mediaTranscodeStop(activePlan.serverId, activePlan.playSessionId);
+      await mediaTranscodeStop(activePlan.serverId, id);
     } catch {
       // An abandoned transcode ends on its own; the player still stops.
     }
@@ -489,12 +513,13 @@
 
   async function stopTranscode(
     activePlan: PlaybackPlan | null = plan,
+    sessionId?: string | null,
   ): Promise<void> {
     if (!activePlan || activePlan.kind !== "hls" || transcodeStopSent) {
       return;
     }
     transcodeStopSent = true;
-    await stopTranscodeFor(activePlan);
+    await stopTranscodeFor(activePlan, sessionId);
   }
 
   function showTranscodeFallback(
@@ -1007,6 +1032,60 @@
     }
   }
 
+  /**
+   * A Jellyfin transcode is one live server session per quality. Probe the new
+   * playlist first so a refused switch never stops the stream still playing.
+   * Only a playlist that answers gets to replace the active session.
+   */
+  async function switchJellyfinTranscodeVariant(
+    id: string,
+    target: PlaybackVariant,
+    sessionId: string,
+  ): Promise<void> {
+    if (switchChain || switchBusy) {
+      showChip("Hold on. The new option is still opening.");
+      wake();
+      return;
+    }
+    const previous = plan;
+    if (!previous || !videoEl) return;
+    const previousSession = planSessionId(previous);
+    const position = videoEl.currentTime;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    if (position > 0) void persist(false);
+    const token = ++switchToken;
+    switchBusy = true;
+    try {
+      if (!(await probeHls(target.url))) {
+        if (cancelled || token !== switchToken) return;
+        showSwitchFailure(SWITCH_TRANSCODE_PROBE);
+        return;
+      }
+      if (cancelled || token !== switchToken) return;
+      activeVariantId = id;
+      duration = previous.durationSec;
+      pendingResumeSec = position > 0.5 ? position : null;
+      resumePlayPending = wasPlaying;
+      autoPlayPending = false;
+      ended = false;
+      mediaError = "";
+      buffering = true;
+      destroyHls();
+      // The active variant drives the HLS effect, which seeks on loadedmetadata
+      // and restores play state before the old session is released.
+      showChip(`Switched to ${target.label}`);
+      if (previousSession && previousSession !== sessionId) {
+        void stopTranscodeFor(previous, previousSession);
+      }
+      wake();
+    } catch (caught) {
+      if (cancelled || token !== switchToken) return;
+      showSwitchFailure(caught);
+    } finally {
+      if (token === switchToken) switchBusy = false;
+    }
+  }
+
   async function selectVariant(id: string): Promise<void> {
     const wasMenuOpen = qualityMenuOpen;
     qualityMenuOpen = false;
@@ -1023,6 +1102,13 @@
     if (!target) {
       wake();
       return;
+    }
+    if (plan.kind === "hls" && isJellyfinPlan(plan)) {
+      const session = playbackVariantSessionId(target);
+      if (session) {
+        await switchJellyfinTranscodeVariant(id, target, session);
+        return;
+      }
     }
 
     const position = videoEl.currentTime;
@@ -1149,6 +1235,9 @@
       apiErrorCode(reason) === "EXT_TIMEOUT"
     ) {
       return "That option timed out. Still playing current option.";
+    }
+    if (reason === SWITCH_TRANSCODE_PROBE) {
+      return "That quality did not start. Still playing current option.";
     }
     if (isOfflineError(reason)) {
       return "You are offline. Still playing current option.";
@@ -1460,7 +1549,7 @@
         await mediaProgressSet({
           serverId: plan.serverId,
           itemId: plan.itemId,
-          playSessionId: plan.playSessionId,
+          playSessionId: activeSessionId,
           event,
           positionSec: Math.round(position),
           durationSec: Math.round(total),
@@ -1569,7 +1658,7 @@
         await mediaProgressSet({
           serverId: plan.serverId,
           itemId: plan.itemId,
-          playSessionId: plan.playSessionId,
+          playSessionId: activeSessionId,
           event: "playing",
           positionSec: Math.round(videoEl?.currentTime ?? 0),
           durationSec: Math.round(total),
