@@ -259,7 +259,7 @@
                     <div class="episode">
                       <span class="still">
                         <Artwork
-                          src={episode.backdropUrl ?? bannerUrl}
+                          src={episode.posterUrl ?? episode.backdropUrl ?? bannerUrl}
                           alt=""
                           title={episode.title}
                           accent="#1d4f5c"
