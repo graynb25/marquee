@@ -11,6 +11,57 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
+## 0.135.0 - 2026-12-06
+
+The 135th commit. It contains the Quick Connect and transcode start fixes from
+the live Jellyfin 10.11.11 pass, and this release commit.
+
+### Fixed
+
+- Quick Connect approval now reads the shape Jellyfin actually returns. In
+  10.11.11 `GET /QuickConnect/Connect` answers with a `QuickConnectResult`: a
+  200 with `Authenticated: false` while waiting, a 200 with
+  `Authenticated: true` after the user approves, a 404 for an unknown or expired
+  secret, and a 401 when Quick Connect is disabled. The poll body has no token
+  and no user. The old parser expected them there and reported "The Jellyfin
+  server returned an incomplete Quick Connect response." after a successful
+  approval. On approval Rust now posts the secret to
+  `POST /Users/AuthenticateWithQuickConnect`, which returns an
+  `AuthenticationResult` with `AccessToken`, `User.Id`, `User.Name` and
+  `ServerId`. The same keyring and server row path stores it. Pending polls stay
+  waiting and never call the token endpoint. The 404 is a typed not found, and
+  an incomplete token result is still a typed media server error.
+- Jellyfin HLS transcode start now uses the server's own URL. The old code
+  hand-built `POST /Videos/{itemId}/master.m3u8`, but Jellyfin 10.11.11 only
+  routes that path for GET and HEAD, and real clients first POST
+  `/Items/{itemId}/PlaybackInfo` with a device profile and a media source id.
+  Rust now posts a Marquee profile whose direct-play entries mirror the
+  MP4/H.264/AAC or Opus and WebM/VP9/AAC or Opus matrix and whose one transcode
+  entry is HLS in TS with H.264 and AAC. It reads the returned `TranscodingUrl`
+  and `PlaySessionId`, removes every token query name including Jellyfin's
+  `ApiKey`, keeps the server's settings, adds `StartTimeTicks` from the saved
+  position plus the ids and codecs the proxy checks, and registers the result
+  with the loopback proxy as before. Direct play still wins before this call.
+  A missing URL, including a user policy that disallows transcoding, maps to
+  the existing `JELLYFIN_TRANSCODE_REQUIRED` fallback with the "could not start
+  a transcode" copy. The token stays in `X-Emby-Token`, progress and stop are
+  unchanged, and the Plex path is untouched.
+
+### Tests
+
+- Mock Quick Connect uses the real `QuickConnectResult` on initiate and both
+  poll states, the real `AuthenticationResult` on the token exchange, 200 for
+  waiting and approved, 401 for disabled and 404 for an unknown or expired
+  secret. New cases check that a pending poll does not exchange a token, that
+  a correct approval yields the token and user without an incomplete error,
+  and that an empty token in the exchange is still typed.
+- Mock PlaybackInfo returns a server-built `TranscodingUrl`. Tests check the
+  posted profile, the media source id, resume ticks, the header token, token
+  stripping and the proxy chain: rewritten master and child playlists, a
+  segment with Range and 206, another session and a foreign host refused, and
+  direct play preferred before any PlaybackInfo post. A policy refusal with no
+  URL maps to the failed-start fallback.
+
 ## 0.132.0 - 2026-12-05
 
 The 132nd commit. It contains Quick Connect, Jellyfin HLS transcoding, the
