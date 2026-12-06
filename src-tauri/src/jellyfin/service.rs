@@ -878,10 +878,11 @@ fn proxy_transcode_url(
             .unwrap_or(path)
             .to_string()
     };
-    // Jellyfin writes `/videos/...` with a lower case v. The proxy uses the
-    // canonical route path, and ASP.NET routing is case insensitive.
+    // Jellyfin item ids come back without dashes, while the transcode URL
+    // spells the same GUID with them. Compare the canonical forms.
+    let canonical = |value: &str| value.replace('-', "").to_ascii_lowercase();
     let expected = format!("Videos/{item_id}/master.m3u8");
-    if !relative.eq_ignore_ascii_case(&expected) {
+    if canonical(&relative) != canonical(&expected) {
         return Err(AppError::media_playback_failed(
             "Jellyfin returned a transcode URL for another item.",
         ));
