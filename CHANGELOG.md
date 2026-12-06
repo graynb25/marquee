@@ -11,6 +11,30 @@ JSON metadata fix, 0.81.0 Plex HLS transcoding, 0.76.0 Plex direct playback,
 0.72.0 the My List fix, 0.70.0 Plex browsing, 0.66.0 the image cache, 0.62.0
 the sideload flow, and 0.55.0 the 54 commits before the first release.
 
+## Unreleased
+
+### Added
+
+- Jellyfin Quick Connect sign-in. Settings keeps password sign-in as the default
+  and offers "Sign in with Quick Connect" as a toggle. Start reuses the server
+  URL rules, the private-network grant and `System/Info/Public`, then initiates
+  Quick Connect. Rust keeps the secret in one pending record per server URL,
+  keyed by a random hex handle and expiring after 180 seconds. The page sees
+  only the handle and the six character code and polls every 2 seconds. An
+  approval stores the token through the same keyring and server row path as
+  `AuthenticateByName`; password sign-in and Quick Connect share that storage
+  code. Cancel and expiry drop the record before a token can be written. States
+  for waiting, expired, canceled, disabled and error use fixed copy, with no
+  raw server body over IPC. The browser preview is labelled preview only and
+  calls no command.
+
+### Tests
+
+- Mock Jellyfin covers initiate and code, two waiting polls then approval with
+  the token written to the keyring store, redacted debug output, 180 second
+  expiry with a typed outcome, cancel before a late approval, unknown and
+  replayed handles, the disabled message and the private-network rule.
+
 ## 0.126.0 - 2026-11-24
 
 The 126th commit. It contains the source verification and player work below, the

@@ -552,8 +552,13 @@ Reference screenshots live in `docs/screenshots/`:
 ### Jellyfin
 
 - Settings has a Jellyfin panel with server URL, username, password, Connect,
-  Test and Remove. A connected card shows the server name, version, user, base
-  address, last seen and a readable error. The token is never rendered.
+  Test and Remove. Password sign-in is the default. A "Sign in with Quick
+  Connect" toggle exposes the second mode with a Start control, the six
+  character code, the waiting instruction and the server URL. Expired,
+  canceled, disabled and error states use the fixed copy and stop polling.
+  A connected card shows the server name, version, user, base address, last
+  seen and a readable error. The token is never rendered. The browser preview
+  labels the Quick Connect block as preview only and calls no command.
 - `normalize_server_url` accepts http or https, strips trailing slashes, keeps a
   reverse-proxy path, and rejects userinfo, query strings, fragments, spaces,
   control characters and a hostless value. A private or LAN address returns
@@ -563,6 +568,21 @@ Reference screenshots live in `docs/screenshots/`:
   `Users/AuthenticateByName` with the MediaBrowser authorization header. It
   stores the token in Windows Credential Manager under `jellyfin:<serverId>`
   and writes only connection metadata to `media_servers`.
+- `jellyfin_quick_connect_start`, `jellyfin_quick_connect_poll` and
+  `jellyfin_quick_connect_cancel` implement the second sign-in path. Start
+  reuses `normalize_server_url`, the private-network grant and
+  `System/Info/Public`, then calls `QuickConnect/Initiate`. Rust keeps the
+  secret in one pending record per server URL, keyed by 32 hex characters and
+  expiring after 180 seconds. The page gets only the handle and code and polls
+  every 2 seconds. Poll calls `QuickConnect/Connect`, returns a typed waiting,
+  approved or expired outcome, and writes the approved token through the same
+  completion function as password sign-in. Cancel calls `QuickConnect/Cancel`
+  best effort and drops the record locally. Unknown, reused and canceled
+  handles return `NOT_FOUND`; an initiate rejection returns the fixed disabled
+  message. No secret or token appears in an IPC value, debug output, log or
+  error string. Mock Jellyfin tests cover initiate, waiting, approval and
+  keyring write, 180 second expiry, cancel before a late approval, unknown and
+  replayed handles, disabled mapping and the private-network rule.
 - `media_server_test` calls `System/Info/Public` and `Users/Me`, updates the
   version and last seen only on success, and maps failures to
   `MEDIA_SERVER_UNREACHABLE`, `MEDIA_SERVER_AUTH`, `MEDIA_SERVER_INVALID` or

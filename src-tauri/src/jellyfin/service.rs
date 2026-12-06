@@ -1,16 +1,23 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use url::Url;
 
 use crate::db::media::{MediaPlaybackRecord, MediaServerRecord};
 use crate::db::now_secs;
-use crate::domain::{MediaItemDto, MediaItemPage, MediaServerBrowseInput};
+use crate::domain::{
+    media_server_display_name, media_server_summary, new_media_server_id, JellyfinQuickConnectPoll,
+    JellyfinQuickConnectStart, MediaItemDto, MediaItemPage, MediaServerBrowseInput,
+    MediaServerSummary,
+};
 use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::{
-    JellyfinClient, PlaybackInfo, PlaybackMediaSource, PlaybackReport, PlaybackReportEvent,
+    AuthSession, JellyfinClient, PlaybackInfo, PlaybackMediaSource, PlaybackReport,
+    PlaybackReportEvent, PublicInfo, QuickConnectInitiate, QuickConnectStatus,
 };
+use crate::media_server_url::NormalizedServerUrl;
 use crate::player::{
     pick_default_variant, PlaybackKind, PlaybackPlan, PlaybackSubtitle, PlaybackVariant,
 };
@@ -30,6 +37,106 @@ const IMAGE_SUBTITLE_CODECS: &[&str] = &[
     "xsub",
 ];
 
+pub(crate) const QUICK_CONNECT_TTL: Duration = Duration::from_secs(180);
+
+struct PendingQuickConnect {
+    base_url: String,
+    url: Url,
+    secret: String,
+    server_name: String,
+    version: String,
+    expires_at: Instant,
+}
+
+impl Clone for PendingQuickConnect {
+    fn clone(&self) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            url: self.url.clone(),
+            secret: self.secret.clone(),
+            server_name: self.server_name.clone(),
+            version: self.version.clone(),
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+impl fmt::Debug for PendingQuickConnect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingQuickConnect")
+            .field("base_url", &self.base_url)
+            .field("server_name", &self.server_name)
+            .field("version", &self.version)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+fn quick_connect_handle_error() -> AppError {
+    AppError::not_found("That Quick Connect request is no longer available. Start again.")
+}
+
+fn valid_quick_connect_handle(handle: &str) -> bool {
+    handle.len() == 32 && handle.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The one place an authenticated Jellyfin session becomes stored state. Both
+/// password sign-in and Quick Connect approval call it, so the token path, the
+/// duplicate rule and the rollback cannot drift apart.
+pub trait JellyfinSessionStore: Send + Sync + 'static {
+    fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<String>>;
+    fn write_token(&self, server_id: &str, token: &str) -> AppResult<()>;
+    fn delete_token(&self, server_id: &str) -> AppResult<()>;
+    fn insert_server(&self, record: &MediaServerRecord) -> AppResult<()>;
+}
+
+pub struct JellyfinSignInContext<'a> {
+    pub base_url: &'a str,
+    pub server_name: &'a str,
+    pub version: &'a str,
+    pub requested_name: Option<&'a str>,
+}
+
+pub fn complete_jellyfin_sign_in(
+    store: &dyn JellyfinSessionStore,
+    session: AuthSession,
+    context: JellyfinSignInContext<'_>,
+) -> AppResult<MediaServerSummary> {
+    let token = session.token().to_string();
+    let user_id = session.user_id;
+    let user_name = session.user_name;
+    let duplicate = store.find_server(context.base_url, &user_id)?;
+    if let Some(existing) = duplicate {
+        return Err(AppError::media_server_invalid(format!(
+            "That Jellyfin account is already connected as {existing}."
+        )));
+    }
+
+    let server_id = new_media_server_id("jellyfin", context.base_url, &user_id);
+    let now = now_secs();
+    let record = MediaServerRecord {
+        id: server_id.clone(),
+        kind: "jellyfin".to_string(),
+        name: media_server_display_name(context.requested_name, context.server_name, "Jellyfin"),
+        base_url: context.base_url.to_string(),
+        user_id,
+        user_name: Some(user_name),
+        server_version: Some(context.version.to_string()).filter(|value| !value.is_empty()),
+        movie_libraries: None,
+        show_libraries: None,
+        created_at: now,
+        last_seen_at: Some(now),
+    };
+
+    store.write_token(&server_id, &token)?;
+    if let Err(error) = store.insert_server(&record) {
+        let _ = store.delete_token(&server_id);
+        return Err(error);
+    }
+    Ok(media_server_summary(&record, true))
+}
+
 #[derive(Debug, Clone)]
 pub struct HealthSnapshot {
     pub server_name: String,
@@ -45,6 +152,7 @@ struct CacheEntry {
 
 pub struct JellyfinService {
     cache: Mutex<HashMap<String, CacheEntry>>,
+    pending_quick_connect: Mutex<HashMap<String, PendingQuickConnect>>,
 }
 
 impl Default for JellyfinService {
@@ -57,6 +165,7 @@ impl JellyfinService {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            pending_quick_connect: Mutex::new(HashMap::new()),
         }
     }
 
@@ -64,6 +173,162 @@ impl JellyfinService {
         if let Ok(mut cache) = self.cache.lock() {
             cache.retain(|key, _| !key.starts_with(&format!("{server_id}|")));
         }
+    }
+
+    /// Keep one pending request per server URL. A new start replaces the old
+    /// record, and expired records are dropped before a new one is inserted.
+    pub fn start_quick_connect(
+        &self,
+        normalized: &NormalizedServerUrl,
+        public: &PublicInfo,
+        initiate: QuickConnectInitiate,
+    ) -> AppResult<JellyfinQuickConnectStart> {
+        let code = initiate.code().trim();
+        if code.is_empty()
+            || code.len() > 16
+            || !code
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())
+        {
+            return Err(AppError::media_server_invalid(
+                "Jellyfin returned an invalid Quick Connect code.",
+            ));
+        }
+        let mut pending = self
+            .pending_quick_connect
+            .lock()
+            .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
+        let now = Instant::now();
+        pending.retain(|_, entry| now < entry.expires_at && entry.base_url != normalized.display);
+        let handle = loop {
+            let candidate = random_hex(16);
+            if !pending.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        pending.insert(
+            handle.clone(),
+            PendingQuickConnect {
+                base_url: normalized.display.clone(),
+                url: normalized.url.clone(),
+                secret: initiate.secret().to_string(),
+                server_name: public.server_name.clone(),
+                version: public.version.clone(),
+                expires_at: now + QUICK_CONNECT_TTL,
+            },
+        );
+        Ok(JellyfinQuickConnectStart {
+            handle,
+            code: code.to_string(),
+            server_name: public.server_name.clone(),
+            version: public.version.clone(),
+        })
+    }
+
+    /// One fast poll. The record stays while the server answers waiting, and is
+    /// removed on approval, expiry or cancel before any token is written.
+    pub async fn poll_quick_connect(
+        &self,
+        handle: &str,
+        version: &str,
+        store: Arc<dyn JellyfinSessionStore>,
+    ) -> AppResult<JellyfinQuickConnectPoll> {
+        if !valid_quick_connect_handle(handle) {
+            return Err(quick_connect_handle_error());
+        }
+        let pending = {
+            let mut pending = self
+                .pending_quick_connect
+                .lock()
+                .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
+            let Some(entry) = pending.get(handle) else {
+                return Err(quick_connect_handle_error());
+            };
+            if Instant::now() >= entry.expires_at {
+                pending.remove(handle);
+                return Ok(JellyfinQuickConnectPoll::Expired);
+            }
+            entry.clone()
+        };
+
+        let client = JellyfinClient::new(pending.url.clone(), version)?;
+        let status = client.quick_connect_connect(&pending.secret).await?;
+        match status {
+            QuickConnectStatus::Waiting => Ok(JellyfinQuickConnectPoll::Waiting),
+            QuickConnectStatus::Approved(session) => {
+                // The record must still be ours after the network call. Cancel,
+                // expiry and a replacement start all remove it first.
+                {
+                    let mut current = self.pending_quick_connect.lock().map_err(|_| {
+                        AppError::internal("The Quick Connect store is unavailable.")
+                    })?;
+                    let still_current = current
+                        .get(handle)
+                        .is_some_and(|entry| entry.expires_at == pending.expires_at);
+                    if !still_current {
+                        return Err(quick_connect_handle_error());
+                    }
+                    current.remove(handle);
+                }
+                let base_url = pending.base_url.clone();
+                let server_name = pending.server_name.clone();
+                let stored_version = pending.version.clone();
+                let summary = tokio::task::spawn_blocking(move || {
+                    complete_jellyfin_sign_in(
+                        store.as_ref(),
+                        session,
+                        JellyfinSignInContext {
+                            base_url: &base_url,
+                            server_name: &server_name,
+                            version: &stored_version,
+                            requested_name: None,
+                        },
+                    )
+                })
+                .await
+                .map_err(|_| {
+                    AppError::internal("The Jellyfin sign-in worker stopped unexpectedly.")
+                })??;
+                Ok(JellyfinQuickConnectPoll::Approved {
+                    server: Box::new(summary),
+                })
+            }
+        }
+    }
+
+    pub async fn cancel_quick_connect(&self, handle: &str, version: &str) -> AppResult<()> {
+        if !valid_quick_connect_handle(handle) {
+            return Err(quick_connect_handle_error());
+        }
+        let pending = {
+            let mut pending = self
+                .pending_quick_connect
+                .lock()
+                .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
+            pending
+                .remove(handle)
+                .ok_or_else(quick_connect_handle_error)?
+        };
+        let client = JellyfinClient::new(pending.url, version)?;
+        let _ = client.quick_connect_cancel(&pending.secret).await;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_quick_connect(&self, handle: &str) {
+        if let Ok(mut pending) = self.pending_quick_connect.lock() {
+            if let Some(entry) = pending.get_mut(handle) {
+                entry.expires_at = Instant::now() - Duration::from_secs(1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_quick_connect_count(&self) -> usize {
+        self.pending_quick_connect
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0)
     }
 
     pub async fn test_connection(

@@ -609,6 +609,27 @@ export interface PlexPinStart {
   expiresAt: string | null;
 }
 
+export interface JellyfinQuickConnectStartInput {
+  baseUrl: string;
+  allowPrivateNetwork: boolean;
+}
+
+/** The handle is a Rust-side key. The Quick Connect secret never crosses IPC. */
+export interface JellyfinQuickConnectStart {
+  handle: string;
+  code: string;
+  serverName: string;
+  version: string;
+}
+
+export type JellyfinQuickConnectPoll =
+  | { status: "waiting" }
+  | { status: "approved"; server: MediaServerSummary }
+  | { status: "expired" };
+
+export const JELLYFIN_QUICK_CONNECT_DISABLED =
+  "This server does not offer Quick Connect. Use the password form.";
+
 export interface MediaServerBrowseInput {
   serverId: string;
   parentId?: string | null;
@@ -1878,6 +1899,34 @@ export async function mediaServerAdd(
 ): Promise<MediaServerSummary> {
   if (!isTauri()) return demoMediaServerAdd(input);
   return call<MediaServerSummary>("media_server_add", { input });
+}
+
+function quickConnectPreviewError(): ApiCallError {
+  return new ApiCallError({
+    code: "MEDIA_SERVER_INVALID",
+    message:
+      "Quick Connect signs in through the desktop app. The browser preview uses sample data.",
+    diagnosticsId: "browser-preview",
+  });
+}
+
+export async function jellyfinQuickConnectStart(
+  input: JellyfinQuickConnectStartInput,
+): Promise<JellyfinQuickConnectStart> {
+  if (!isTauri()) throw quickConnectPreviewError();
+  return call<JellyfinQuickConnectStart>("jellyfin_quick_connect_start", { input });
+}
+
+export async function jellyfinQuickConnectPoll(
+  handle: string,
+): Promise<JellyfinQuickConnectPoll> {
+  if (!isTauri()) throw quickConnectPreviewError();
+  return call<JellyfinQuickConnectPoll>("jellyfin_quick_connect_poll", { handle });
+}
+
+export async function jellyfinQuickConnectCancel(handle: string): Promise<void> {
+  if (!isTauri()) throw quickConnectPreviewError();
+  await call<void>("jellyfin_quick_connect_cancel", { handle });
 }
 
 export async function plexPinStart(): Promise<PlexPinStart> {

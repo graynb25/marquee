@@ -12,6 +12,8 @@ use crate::domain::{media_item_boundary_id, MediaItemDto};
 use crate::error::{AppError, AppResult};
 
 pub const TOKEN_HEADER: &str = "X-Emby-Token";
+pub const QUICK_CONNECT_DISABLED_MESSAGE: &str =
+    "This server does not offer Quick Connect. Use the password form.";
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,39 @@ impl fmt::Debug for AuthSession {
             .field("token", &"[redacted]")
             .finish()
     }
+}
+
+/// The Quick Connect secret stays inside Rust. It is only ever used in the
+/// server-side poll and cancel requests, never in a log or an IPC response.
+#[derive(Clone)]
+pub struct QuickConnectInitiate {
+    code: String,
+    secret: String,
+}
+
+impl QuickConnectInitiate {
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+
+impl fmt::Debug for QuickConnectInitiate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QuickConnectInitiate")
+            .field("code", &self.code)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+pub enum QuickConnectStatus {
+    Waiting,
+    Approved(AuthSession),
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +240,87 @@ impl JellyfinClient {
         })
     }
 
+    /// Start Quick Connect. A server with Quick Connect turned off rejects this
+    /// endpoint; that rejection becomes the one fixed, typed message. Network
+    /// failures keep their own typed code so the copy stays honest.
+    pub async fn quick_connect_initiate(&self) -> AppResult<QuickConnectInitiate> {
+        let url = self.endpoint("QuickConnect/Initiate")?;
+        let response = self
+            .http
+            .request(Method::POST, url)
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, self.authorization_header())
+            .send()
+            .await
+            .map_err(network_error)?;
+        // Any answer that is not a Quick Connect initiation, including a 500
+        // from a server with the feature switched off, becomes one fixed
+        // typed message. Network failures keep their own typed code.
+        if !response.status().is_success() {
+            return Err(AppError::media_server_invalid(
+                QUICK_CONNECT_DISABLED_MESSAGE,
+            ));
+        }
+        let value = response
+            .json::<QuickConnectInitiateRaw>()
+            .await
+            .map_err(|_| AppError::media_server_invalid(QUICK_CONNECT_DISABLED_MESSAGE))?;
+        if value.authenticated || value.code.trim().is_empty() || value.secret.trim().is_empty() {
+            return Err(AppError::media_server_invalid(
+                "Jellyfin returned an unexpected Quick Connect response.",
+            ));
+        }
+        Ok(QuickConnectInitiate {
+            code: value.code,
+            secret: value.secret,
+        })
+    }
+
+    /// Poll once. `Authenticated: false` is a normal waiting answer. An approved
+    /// answer carries the same user and token shape as `AuthenticateByName`.
+    pub async fn quick_connect_connect(&self, secret: &str) -> AppResult<QuickConnectStatus> {
+        let mut url = self.endpoint("QuickConnect/Connect")?;
+        url.query_pairs_mut().append_pair("secret", secret);
+        let value = self
+            .send_json::<QuickConnectConnectRaw>(Method::GET, url, None, None, false)
+            .await
+            .map_err(|_| {
+                AppError::media_server_invalid(
+                    "Jellyfin did not complete Quick Connect. Start again.",
+                )
+            })?;
+        if !value.authenticated {
+            return Ok(QuickConnectStatus::Waiting);
+        }
+        let token = value.access_token.unwrap_or_default();
+        let user = value.user.ok_or_else(|| {
+            AppError::media_server_invalid(
+                "The Jellyfin server returned an incomplete Quick Connect response.",
+            )
+        })?;
+        if token.trim().is_empty() || user.id.trim().is_empty() {
+            return Err(AppError::media_server_invalid(
+                "The Jellyfin server returned an incomplete Quick Connect response.",
+            ));
+        }
+        Ok(QuickConnectStatus::Approved(AuthSession {
+            user_id: user.id,
+            user_name: user.name.unwrap_or_default(),
+            server_id: value.server_id,
+            token,
+        }))
+    }
+
+    /// Tell the server to forget a pending request. The local record is dropped
+    /// by the service whether or not this best-effort call succeeds.
+    pub async fn quick_connect_cancel(&self, secret: &str) -> AppResult<()> {
+        let url = self.endpoint("QuickConnect/Cancel")?;
+        let body = json!({ "Secret": secret });
+        self.send_empty(Method::POST, url, None, Some(body), true)
+            .await
+            .map_err(|_| AppError::media_server_invalid("Jellyfin did not cancel Quick Connect."))
+    }
+
     pub async fn me(&self, token: &str) -> AppResult<MeInfo> {
         let url = self.endpoint("Users/Me")?;
         let value = self
@@ -342,7 +458,7 @@ impl JellyfinClient {
             "PlayMethod": "DirectPlay",
             "RepeatMode": "RepeatNone",
         });
-        self.send_empty(Method::POST, url, Some(token), Some(body))
+        self.send_empty(Method::POST, url, Some(token), Some(body), false)
             .await
     }
 
@@ -486,8 +602,12 @@ impl JellyfinClient {
         url: Url,
         token: Option<&str>,
         body: Option<Value>,
+        authenticate: bool,
     ) -> AppResult<()> {
         let mut request = self.http.request(method, url);
+        if authenticate {
+            request = request.header(AUTHORIZATION, self.authorization_header());
+        }
         if let Some(token) = token {
             request = request.header(TOKEN_HEADER, token);
         }
@@ -693,6 +813,25 @@ struct AuthResponseRaw {
 struct AuthUserRaw {
     id: String,
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuickConnectInitiateRaw {
+    secret: String,
+    code: String,
+    #[serde(default)]
+    authenticated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuickConnectConnectRaw {
+    #[serde(default)]
+    authenticated: bool,
+    access_token: Option<String>,
+    user: Option<AuthUserRaw>,
+    server_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1009,5 +1148,353 @@ mod tests {
         let _ = json!({});
         let error = AppError::media_server_invalid("Jellyfin returned an unexpected response.");
         assert_eq!(error.code, crate::error::ErrorCode::MediaServerInvalid);
+    }
+
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::db::media::MediaServerRecord;
+    use crate::domain::JellyfinQuickConnectPoll;
+    use crate::error::ErrorCode;
+    use crate::jellyfin::service::{JellyfinService, JellyfinSessionStore, QUICK_CONNECT_TTL};
+    use crate::jellyfin::url::normalize_server_url;
+    use crate::media_server_url::NormalizedServerUrl;
+
+    #[derive(Clone, Default)]
+    struct RecordingStore {
+        servers: Arc<Mutex<Vec<MediaServerRecord>>>,
+        tokens: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl JellyfinSessionStore for RecordingStore {
+        fn find_server(&self, base_url: &str, user_id: &str) -> AppResult<Option<String>> {
+            let servers = self.servers.lock().expect("server log");
+            Ok(servers
+                .iter()
+                .find(|row| row.base_url == base_url && row.user_id == user_id)
+                .map(|row| row.name.clone()))
+        }
+
+        fn write_token(&self, server_id: &str, token: &str) -> AppResult<()> {
+            self.tokens
+                .lock()
+                .expect("token log")
+                .insert(server_id.to_string(), token.to_string());
+            Ok(())
+        }
+
+        fn delete_token(&self, server_id: &str) -> AppResult<()> {
+            self.tokens.lock().expect("token log").remove(server_id);
+            Ok(())
+        }
+
+        fn insert_server(&self, record: &MediaServerRecord) -> AppResult<()> {
+            self.servers
+                .lock()
+                .expect("server log")
+                .push(record.clone());
+            Ok(())
+        }
+    }
+
+    fn quick_connect_url(server: &MockJellyfin) -> NormalizedServerUrl {
+        let url = server.base_url().clone();
+        NormalizedServerUrl {
+            display: url.as_str().trim_end_matches('/').to_string(),
+            url,
+            is_private: true,
+            insecure_http: true,
+        }
+    }
+
+    fn quick_connect_public() -> PublicInfo {
+        PublicInfo {
+            server_name: "Living Room".to_string(),
+            version: "10.10.7".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_connect_initiate_waiting_and_approved_store_a_redacted_session() {
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&connect_calls);
+        let server = MockJellyfin::start(move |request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(
+                    200,
+                    r#"{"Secret":"secret-qc-123","Code":"ABC123","Authenticated":false}"#,
+                )
+            } else if request.path.starts_with("/QuickConnect/Connect") {
+                let call = handler_calls.fetch_add(1, Ordering::Relaxed);
+                if call < 2 {
+                    Reply::json(
+                        200,
+                        r#"{"Secret":"secret-qc-123","Code":"ABC123","Authenticated":false}"#,
+                    )
+                } else {
+                    Reply::json(
+                        200,
+                        r#"{"Authenticated":true,"AccessToken":"tok-qc-456","ServerId":"srv-1","User":{"Id":"user-1","Name":"alex"}}"#,
+                    )
+                }
+            } else if request.path.starts_with("/QuickConnect/Cancel") {
+                Reply::status(204)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        assert!(!format!("{initiate:?}").contains("secret-qc-123"));
+        let started = service
+            .start_quick_connect(
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+        assert_eq!(started.code, "ABC123");
+        assert_eq!(started.handle.len(), 32);
+        assert_eq!(started.server_name, "Living Room");
+        assert_eq!(started.version, "10.10.7");
+        let started_debug = format!("{started:?}");
+        assert!(started_debug.contains("[redacted]"));
+        assert!(!started_debug.contains(&started.handle));
+        assert!(!started_debug.contains("secret-qc-123"));
+
+        for _ in 0..2 {
+            let outcome = service
+                .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+                .await
+                .expect("waiting poll");
+            assert!(matches!(outcome, JellyfinQuickConnectPoll::Waiting));
+        }
+        let outcome = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect("approved poll");
+        let JellyfinQuickConnectPoll::Approved { server: summary } = outcome else {
+            panic!("expected an approved outcome");
+        };
+        assert_eq!(summary.name, "Living Room");
+        assert_eq!(summary.user_name.as_deref(), Some("alex"));
+        assert_eq!(summary.version.as_deref(), Some("10.10.7"));
+        assert!(summary.token_present);
+        assert_eq!(connect_calls.load(Ordering::Relaxed), 3);
+
+        let tokens = store.tokens.lock().expect("tokens");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            tokens.get(&summary.id).map(String::as_str),
+            Some("tok-qc-456")
+        );
+        assert!(tokens.values().all(|token| token != "secret-qc-123"));
+        let outcome_debug = format!("{summary:?}");
+        assert!(!outcome_debug.contains("tok-qc-456"));
+        assert!(!outcome_debug.contains("secret-qc-123"));
+
+        let requests = server.requests();
+        let connect = requests
+            .iter()
+            .find(|request| request.path.starts_with("/QuickConnect/Connect"))
+            .expect("connect request");
+        assert!(connect.path.contains("secret=secret-qc-123"));
+        assert!(!connect.path.contains("tok-qc-456"));
+        assert!(!connect.headers.contains_key("x-emby-token"));
+        assert_eq!(service.pending_quick_connect_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn quick_connect_expiry_returns_a_typed_outcome_and_drops_the_record() {
+        assert_eq!(QUICK_CONNECT_TTL, Duration::from_secs(180));
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(
+                    200,
+                    r#"{"Secret":"secret-expire","Code":"ABC999","Authenticated":false}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        let started = service
+            .start_quick_connect(
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+        assert_eq!(service.pending_quick_connect_count(), 1);
+
+        service.expire_quick_connect(&started.handle);
+        let outcome = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect("expired poll");
+        assert!(matches!(outcome, JellyfinQuickConnectPoll::Expired));
+        assert_eq!(service.pending_quick_connect_count(), 0);
+        assert!(store.tokens.lock().expect("tokens").is_empty());
+
+        let error = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect_err("replayed handle");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(!error.message.contains("secret-expire"));
+    }
+
+    #[tokio::test]
+    async fn quick_connect_cancel_drops_the_record_before_a_late_approval() {
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&connect_calls);
+        let server = MockJellyfin::start(move |request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(
+                    200,
+                    r#"{"Secret":"secret-cancel","Code":"ABC111","Authenticated":false}"#,
+                )
+            } else if request.path.starts_with("/QuickConnect/Cancel") {
+                Reply::status(204)
+            } else if request.path.starts_with("/QuickConnect/Connect") {
+                handler_calls.fetch_add(1, Ordering::Relaxed);
+                Reply::json(
+                    200,
+                    r#"{"Authenticated":true,"AccessToken":"tok-cancel","User":{"Id":"user-1","Name":"alex"}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        let started = service
+            .start_quick_connect(
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+
+        service
+            .cancel_quick_connect(&started.handle, "0.1.0")
+            .await
+            .expect("cancel");
+        let error = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect_err("late approval");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(connect_calls.load(Ordering::Relaxed), 0);
+        assert!(store.tokens.lock().expect("tokens").is_empty());
+        assert!(store.servers.lock().expect("servers").is_empty());
+        assert_eq!(service.pending_quick_connect_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn quick_connect_unknown_and_reused_handles_are_typed_errors() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/QuickConnect/Initiate" {
+                Reply::json(
+                    200,
+                    r#"{"Secret":"secret-reuse","Code":"ABC222","Authenticated":false}"#,
+                )
+            } else if request.path.starts_with("/QuickConnect/Connect") {
+                Reply::json(
+                    200,
+                    r#"{"Authenticated":true,"AccessToken":"tok-reuse","User":{"Id":"user-1","Name":"alex"}}"#,
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+        let unknown = service
+            .poll_quick_connect("not-a-hex-handle", "0.1.0", store.clone())
+            .await
+            .expect_err("unknown handle");
+        assert_eq!(unknown.code, ErrorCode::NotFound);
+
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        let started = service
+            .start_quick_connect(
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+        let approved = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect("approved");
+        assert!(matches!(
+            approved,
+            JellyfinQuickConnectPoll::Approved { .. }
+        ));
+        let reused = service
+            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .await
+            .expect_err("reused handle");
+        assert_eq!(reused.code, ErrorCode::NotFound);
+        assert_eq!(store.tokens.lock().expect("tokens").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quick_connect_disabled_maps_to_the_fixed_typed_message() {
+        let server = MockJellyfin::start(|_| {
+            Reply::json(500, r#"{"detail":"secret secret-qc-123 tok-raw-body"}"#)
+        });
+        let error = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect_err("disabled");
+        assert_eq!(error.code, ErrorCode::MediaServerInvalid);
+        assert_eq!(error.message, QUICK_CONNECT_DISABLED_MESSAGE);
+        assert!(!error.message.contains("secret-qc-123"));
+        assert!(!error.message.contains("tok-raw-body"));
+        assert!(!error.message.contains("detail"));
+    }
+
+    #[tokio::test]
+    async fn private_network_rule_applies_before_quick_connect_initiate() {
+        let server = MockJellyfin::start(|_| {
+            Reply::json(
+                200,
+                r#"{"Secret":"secret-private","Code":"ABC333","Authenticated":false}"#,
+            )
+        });
+        let raw_url = server.base_url().as_str();
+        let denied = normalize_server_url(raw_url, false).expect_err("private denied");
+        assert_eq!(denied.code, ErrorCode::MediaServerDenied);
+        assert!(server.requests().is_empty());
+
+        let allowed = normalize_server_url(raw_url, true).expect("granted");
+        assert_eq!(allowed.display, raw_url.trim_end_matches('/'));
+        let initiate = JellyfinClient::new(allowed.url, "0.1.0")
+            .expect("client")
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        assert_eq!(initiate.code(), "ABC333");
+        assert_eq!(server.requests().len(), 1);
     }
 }

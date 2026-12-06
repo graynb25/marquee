@@ -19,7 +19,13 @@ patched.
 - TMDB keys live in Windows Credential Manager, service
   `app.marquee.desktop`, user `tmdb`.
 - Jellyfin access tokens live in Windows Credential Manager under
-  `jellyfin:<serverId>`.
+  `jellyfin:<serverId>`. Password sign-in and Quick Connect approval use the
+  same storage path.
+- Quick Connect keeps its secret in Rust pending records. The page receives a
+  random single-use handle and the six character code only. The secret is never
+  sent over IPC, written to a log, echoed in an error or stored in SQLite.
+  Records expire after 180 seconds, are replaced when the same server URL is
+  started again, and are dropped on approval, cancel or expiry.
 - Extension storage is encrypted with Windows DPAPI in the current-user scope
   where the build supports it. Keys and timestamps remain plaintext.
 - No token belongs in SQLite, the repository, a URL, a log line, a diagnostics
@@ -52,7 +58,10 @@ Mitigations:
 - `offer_open` validates HTTPS, userinfo, port, private hosts and an allowlist
   before the system browser is called.
 - Tokens are redacted in logs and errors. Diagnostics are local and do not
-  include row contents, URLs, cookies or tokens.
+  include row contents, URLs, cookies or tokens. The Quick Connect initiate,
+  poll and cancel endpoints are bounded by the address rules, a 2 second page
+  poll interval and the pending record expiry. A server that rejects initiate
+  answers with one fixed typed message, never a raw body.
 - Dependency versions are pinned in `Cargo.lock` and `pnpm-lock.yaml`. Run the
   audit commands before a public release.
 - Updates are signed. The updater checks the Minisign signature against the

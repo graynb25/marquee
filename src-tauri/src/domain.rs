@@ -1,6 +1,12 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::db::media::MediaServerRecord;
+use crate::security::keyring::media_server_token_present;
+
 pub const MOVIE_COMPLETION: i64 = 90;
 pub const EPISODE_COMPLETION: i64 = 80;
 
@@ -550,6 +556,65 @@ pub struct MediaServerSummary {
     pub token_present: bool,
 }
 
+/// Build the page-facing summary from a stored row. `token_present` is passed in
+/// so a caller that just wrote the token can report it without another keyring
+/// lookup, and a test store can exercise the same path offline.
+pub fn media_server_summary(row: &MediaServerRecord, token_present: bool) -> MediaServerSummary {
+    MediaServerSummary {
+        id: row.id.clone(),
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        base_url: row.base_url.clone(),
+        user_id: row.user_id.clone(),
+        user_name: row.user_name.clone(),
+        version: row.server_version.clone(),
+        movie_libraries: row.movie_libraries,
+        show_libraries: row.show_libraries,
+        created_at: row.created_at,
+        last_seen_at: row.last_seen_at,
+        token_present,
+    }
+}
+
+pub fn summary_from_row(row: MediaServerRecord) -> MediaServerSummary {
+    let token_present = media_server_token_present(&row.kind, &row.id);
+    media_server_summary(&row, token_present)
+}
+
+static SERVER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn new_media_server_id(kind: &str, base_url: &str, user_id: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let seq = SERVER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{kind}|{base_url}|{user_id}|{nanos}|{seq}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let prefix = if kind == "plex" { "px" } else { "jf" };
+    format!("{prefix}_{hash:016x}")
+}
+
+pub fn media_server_display_name(
+    requested: Option<&str>,
+    server_name: &str,
+    fallback: &str,
+) -> String {
+    let name = requested
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| server_name.trim().to_string());
+    if name.is_empty() {
+        fallback.to_string()
+    } else {
+        name
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaServerAddInput {
@@ -581,6 +646,48 @@ impl fmt::Debug for MediaServerAddInput {
             .field("allow_private_network", &self.allow_private_network)
             .finish()
     }
+}
+
+/// The page sends a user typed address and its private-network grant. The
+/// Quick Connect secret, code and token are all Rust-side until approval.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JellyfinQuickConnectStartInput {
+    pub base_url: String,
+    #[serde(default)]
+    pub allow_private_network: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JellyfinQuickConnectStart {
+    pub handle: String,
+    pub code: String,
+    pub server_name: String,
+    pub version: String,
+}
+
+impl fmt::Debug for JellyfinQuickConnectStart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JellyfinQuickConnectStart")
+            .field("handle", &"[redacted]")
+            .field("code", &self.code)
+            .field("server_name", &self.server_name)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+/// A fast poll returns one typed outcome. `Expired` is a normal outcome so the
+/// page can show the expiry copy; an unknown, canceled or reused handle is a
+/// typed `NOT_FOUND` error instead.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum JellyfinQuickConnectPoll {
+    Waiting,
+    Approved { server: Box<MediaServerSummary> },
+    Expired,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

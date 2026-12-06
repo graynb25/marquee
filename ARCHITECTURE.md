@@ -47,7 +47,7 @@ Rust core (Tauri)
   |-- SQLite WAL: catalogue, library, progress, history, cache
   |-- TMDB client: metadata, discover, search, offers
   |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
-  |-- Jellyfin client: auth, views, items, playback info, progress
+  |-- Jellyfin client: auth, Quick Connect, views, items, playback info, progress
   |-- Plex client: token auth, sections, movies, shows, seasons, episodes,
   |                 direct playback plans, HLS transcode plans and stop,
   |                 timeline and scrobble
@@ -193,17 +193,27 @@ completion rule marks the film watched at 90 percent.
 
 ### Jellyfin
 
-1. The user adds a server in Settings and grants LAN access.
-2. Rust authenticates, stores the token in Windows Credential Manager and
-   persists the server and library items.
-3. `media_playback_plan` loads direct-play media sources and returns variants.
+1. The user adds a server in Settings and grants LAN access. Password sign-in is
+   the default. The Quick Connect toggle offers a second path for passwordless,
+   LDAP and SSO-only accounts.
+2. `jellyfin_quick_connect_start` applies the same URL rules and
+   `System/Info/Public` check as password sign-in, then initiates Quick Connect.
+   Rust keeps the secret in a pending record keyed by a random hex handle with a
+   180 second expiry, one record per server URL. The page receives the handle
+   and the six character code only. It polls every 2 seconds; a terminal answer
+   stops the interval.
+3. An approved poll stores the returned token with the same keyring and server
+   row writes as `AuthenticateByName`. Password sign-in and Quick Connect share
+   one completion function, so the duplicate rule and rollback cannot drift.
+   Cancel and expiry drop the record before a token can be written.
+4. `media_playback_plan` loads direct-play media sources and returns variants.
    Tokens stay in Rust.
-4. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
+5. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
    only to the stored server. It strips inbound auth, adds `X-Emby-Token`,
    supports Range and rejects cross-origin redirects.
-5. The player receives a proxy URL, not a Jellyfin token URL. Progress is sent
+6. The player receives a proxy URL, not a Jellyfin token URL. Progress is sent
    to Jellyfin every 10 seconds, on pause and on stop.
-6. MKV, HEVC, VP8, AC3 and other unsupported sources return
+7. MKV, HEVC, VP8, AC3 and other unsupported sources return
    `JELLYFIN_TRANSCODE_REQUIRED` with a token-free Jellyfin web link.
 
 ### Plex
