@@ -62,6 +62,18 @@ the live Jellyfin 10.11.11 pass, and this release commit.
   direct play preferred before any PlaybackInfo post. A policy refusal with no
   URL maps to the failed-start fallback.
 
+### Verified
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  (396 passed, 1 ignored live TMDB smoke test), `pnpm check` (0 errors, 0
+  warnings), `pnpm build` and `pack_check` on the release commit.
+- Signed NSIS build at 0.135.0 with its `.sig` carrying `version:0.135.0`, a
+  `latest.json` without a BOM that matches the signature, and the portable zip.
+- Published to `graynb25/marquee-releases` as `v0.135.0` with the installer,
+  signature, portable zip, manifest and `SHA256SUMS.txt`. Anonymous checks: the
+  feed returns 200 with version 0.135.0, and the installer downloads and
+  matches its SHA-256.
+
 ## 0.132.0 - 2026-12-05
 
 The 132nd commit. It contains Quick Connect, Jellyfin HLS transcoding, the
