@@ -28,12 +28,39 @@ the sideload flow, and 0.55.0 the 54 commits before the first release.
   raw server body over IPC. The browser preview is labelled preview only and
   calls no command.
 
+- Jellyfin files outside the direct-play matrix now start an HLS transcode in
+  the app. `media_playback_plan` keeps direct play first, then POSTs
+  `/Videos/{itemId}/master.m3u8` with `MediaSourceId`, `DeviceId`,
+  `PlaySessionId`, `Container=ts`, `VideoCodec=h264`, `AudioCodec=aac`,
+  `TranscodeReasons` and `StartTimeTicks` from the saved position. The token
+  stays in `X-Emby-Token` and never enters a URL, plan, log or error. The plan
+  carries one `Transcode` variant over the loopback proxy, the session ids,
+  duration and resume. The proxy registers one Jellyfin transcode scope per
+  server and item, rewrites master and child playlists to proxy URLs, strips
+  query token names, forwards Range and 206, injects the token header upstream,
+  and refuses another session, a foreign host and a path escape. hls.js
+  attaches through the same path as Plex, honours resume, reports `playing`,
+  `progress` and `stopped` with the transcode session id and `PlayMethod:
+  Transcode`, and stops on back, unmount, end and a failed start.
+  `media_transcode_stop` calls `DELETE /Videos/ActiveEncodings` with the device
+  and play session ids, treats 404 as stopped and clears the proxy scope. A
+  failed start or a playlist that yields no segment in 30 seconds keeps the
+  honest "This file needs transcoding" panel with Open in Jellyfin, with copy
+  that never claims Plex.
+
 ### Tests
 
 - Mock Jellyfin covers initiate and code, two waiting polls then approval with
   the token written to the keyring store, redacted debug output, 180 second
   expiry with a typed outcome, cancel before a late approval, unknown and
   replayed handles, the disabled message and the private-network rule.
+- Mock Jellyfin playback tests cover direct play preferred over transcode, the
+  HLS start query and token placement, `StartTimeTicks` from the 120 second
+  resume, a typed failed start, the `Transcode` report method, a stop with both
+  ids where 404 counts as stopped, master and child playlist rewriting through
+  the proxy, `api_key` removal, segment Range and 206 with the token only in
+  the header, another session, a foreign host, a path escape, scope clearing
+  and a start with no playlist.
 
 ## 0.126.0 - 2026-11-24
 

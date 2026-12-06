@@ -13,7 +13,10 @@ or Resume, watch a browser-compatible direct-play stream in the existing
 full-window player, and see progress on the server. Jellyfin images, streams and
 subtitles use an in-process loopback proxy. The access token stays in Windows
 Credential Manager and never enters a URL, SQLite, the page store or a log. A
-file that needs transcoding shows a clear panel and an Open in Jellyfin button.
+file outside the direct-play matrix starts a Jellyfin HLS transcode through the
+same proxy and plays in the same player with hls.js. Only a failed start or a
+playlist that never yields a segment shows the honest panel and Open in
+Jellyfin button.
 Every direct-play source is a labelled quality variant, the player switches
 between them without losing position or play state, and Settings stores a
 default quality that bootstrap restores. A user can also add a Plex server with
@@ -66,8 +69,8 @@ The demo catalogue remains the fallback in the browser preview and whenever no
 TMDB key is stored. Paid offers open a validated browser link; no paid service
 is played or embedded in Marquee. The first in-app player streams Night of the
 Living Dead (1968) from the Internet Archive under its public-domain mark. HTML5
-video handles direct-play MP4 and WebM; hls.js handles Plex HLS transcodes.
-libmpv remains the next advanced-format step.
+video handles direct-play MP4 and WebM; hls.js handles Jellyfin and Plex HLS
+transcodes. libmpv remains the next advanced-format step.
 
 ## Verified
 
@@ -128,6 +131,19 @@ libmpv remains the next advanced-format step.
   "This file needs transcoding" and Open in Plex with no console errors. After
   restoring the file and rescanning, the item played. A 30 second HLS startup
   timeout now catches a playlist that never produces a playable segment
+- Jellyfin HLS transcode: direct play is still preferred, and only a source
+  outside the matrix builds a plan. A mock Jellyfin server verifies the POST
+  start query (`MediaSourceId`, `DeviceId`, `PlaySessionId`, `Container=ts`,
+  `VideoCodec=h264`, `AudioCodec=aac`, `TranscodeReasons`, `StartTimeTicks`
+  from the 120 second resume), the token only in `X-Emby-Token`, a typed
+  fallback when the playlist is missing, and a `Transcode` PlayMethod report
+  with the session id. A failed start keeps `JELLYFIN_TRANSCODE_REQUIRED`
+  with a token-free web link. The proxy rewrites master and child playlists,
+  strips `api_key`, forwards Range with 206, injects the token header upstream,
+  and rejects another session, a foreign host, a path escape and a token
+  query. Stop calls `Videos/ActiveEncodings` with both ids, treats 404 as
+  stopped and clears the scope. No real Jellyfin server has played the
+  transcode yet
 - Plex PIN sign-in: PIN start, pending poll, auth token parsing, owned resource
   filtering, connection preference, private HTTP grant and token redaction pass
   offline. The Settings panel showed a real 4 character code and waited for the
@@ -514,12 +530,15 @@ Reference screenshots live in `docs/screenshots/`:
   source has one quality." Selecting a variant keeps the position and play
   state, updates the time bar and duration, and shows a three second
   confirmation. A variant load failure uses the media error panel and Retry.
-- A Plex HLS plan attaches hls.js when the plan kind is `hls`. The player probes
-  the start playlist before attaching, keeps the same controls, keyboard map,
-  time bar, resume chip and progress reports, and lists one `Transcoded` quality
-  option. The Hls instance is destroyed on source change, back and unmount. End,
-  back, unmount, a failed probe and a fatal HLS error stop the Plex transcode. A
-  failed probe or unsupported HLS shows the transcode panel with Open in Plex.
+- A Jellyfin or Plex HLS plan attaches hls.js when the plan kind is `hls`. The
+  player probes the start playlist before attaching, keeps the same controls,
+  keyboard map, time bar, resume chip and progress reports, and lists one
+  `Transcoded` quality option. The Hls instance is destroyed on source change,
+  back and unmount. End, back, unmount, a failed probe and a fatal HLS error
+  stop the active transcode. A failed probe, a fatal error or a playlist that
+  yields no segment in 30 seconds shows the matching source panel: Open in
+  Jellyfin for Jellyfin, Open in Plex for Plex. The copy stays source neutral
+  and never claims Plex on a Jellyfin failure.
 - Keyboard: Space or K toggles play, J and L seek 10 seconds, Left and Right
   seek 10 seconds, Shift plus either arrow seeks 60 seconds, M mutes, Q cycles
   variants when there is more than one, F toggles fullscreen and Escape closes
@@ -612,14 +631,26 @@ Reference screenshots live in `docs/screenshots/`:
   the largest source, and 1080p, 720p or 480p take the best source at or below
   that height before falling back to the smallest source above it. Higher
   bitrate breaks a tie. Transcode sources never become variants.
-- A source outside that matrix returns `JELLYFIN_TRANSCODE_REQUIRED` with a
+- A source outside that matrix starts a Jellyfin HLS transcode. Rust POSTs
+  `/Videos/{itemId}/master.m3u8` with the ids, `ts`/`h264`/`aac`, the reason
+  it is transcoding and `StartTimeTicks` from the resume position. The token
+  stays in `X-Emby-Token`. The plan carries one `Transcode` variant over the
+  loopback proxy, the session ids, duration, proxied poster, text subtitles and
+  resume position. A failure keeps `JELLYFIN_TRANSCODE_REQUIRED` with a
   readable message and a token-free Jellyfin web item link. The full-window
-  player shows "This file needs transcoding" and an Open in Jellyfin button.
+  player shows "This file needs transcoding" and an Open in Jellyfin button
+  only on that fallback.
 - The player branch uses the same Ember controls, keyboard map, buffering,
   error, resume and ended states as the built-in player. It reports playing,
   progress every 10 seconds, pause and stop to `Sessions/Playing`,
   `Sessions/Playing/Progress` and `Sessions/Playing/Stopped`, and saves the same
-  position to `media_playback` before the network call.
+  position to `media_playback` before the network call. An active HLS session
+  reports `PlayMethod: Transcode` with its `PlaySessionId`; direct play reports
+  `DirectPlay`.
+- HLS progress uses `media_transcode_stop`, which calls
+  `DELETE /Videos/ActiveEncodings` with the device and play session ids, treats
+  404 as stopped and clears the proxy scope. The player stops on end, back,
+  unmount and a failed HLS start.
 - The loopback proxy binds `127.0.0.1` on a random port with a random path
   token, forwards only GET and HEAD to the stored server origin, injects
   `X-Emby-Token`, preserves Range and 206 headers, caps concurrent requests and
@@ -631,8 +662,9 @@ Reference screenshots live in `docs/screenshots/`:
 - The browser preview keeps a sample Jellyfin server and library, plus Setup
   needed and Empty library states from the Settings panel. A Jellyfin Play in
   the preview opens a clearly labelled `Jellyfin preview sample` clip, and the
-  Interstellar sample shows the transcode panel. Every Jellyfin screen carries
-  a Preview data notice.
+  Interstellar sample opens a labelled `Jellyfin transcode preview sample` HLS
+  test pattern, not a real server transcode. Every Jellyfin screen carries a
+  Preview data notice.
 
 ### Plex
 

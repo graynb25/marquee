@@ -7,7 +7,8 @@ direct-play playback, Plex HLS transcoding, Plex text subtitles and Plex search
 verified against a real Plex Media Server 1.43.5, Plex short-code sign-in,
 timeline and scrobble, playback quality selection, the TMDB disk image cache,
 and the QuickJS extension foundation with `.mqx` sideload are on `master`.
-Jellyfin transcoding is not. A local
+Jellyfin HLS transcoding is implemented with offline tests but has not been
+played against a real server. A local
 Plex test server (`Marquee Test Server`) and the dev app are running for
 verification; the test clips live in `D:\Data\Dev\PlexTest\Movies`.
 
@@ -74,10 +75,10 @@ verification; the test clips live in `D:\Data\Dev\PlexTest\Movies`.
   above it. A transcode source is never a variant. The top-level `url` remains
   the selected default for older clients. No variant carries the Jellyfin token
   or `api_key`.
-- A file outside the direct-play matrix returns `JELLYFIN_TRANSCODE_REQUIRED`
-  with a token-free Jellyfin web link. The player shows "This file needs
-  transcoding" and an Open in Jellyfin button. No transcoded stream or fake
-  Play exists.
+- A file outside the direct-play matrix starts a Jellyfin HLS transcode through
+  the loopback proxy and plays with hls.js. The player shows "This file needs
+  transcoding" and an Open in Jellyfin button only when the start fails or no
+  segment appears. The web link never carries a token.
 - The loopback proxy binds `127.0.0.1` on a random port with a random path
   token, forwards GET and HEAD to the stored origin only, injects
   `X-Emby-Token`, preserves Range and 206, caps concurrency and body size,
@@ -335,8 +336,13 @@ otherwise.
    linked completion. Verify an XML-only server next. A real failed start now
    shows the fallback. Plex HLS returns one variant, so an hls.js level picker
    has nothing to select.
-2. Verify Jellyfin connect, browse, Play, Resume, progress, proxied images and
-   the transcode panel against a real Jellyfin server. The first live attempt
+2. Verify Jellyfin connect, browse, Play, Resume, progress and proxied images
+   against a real Jellyfin server. Jellyfin HLS transcoding is now implemented
+   after that verification: an out-of-matrix file starts through the proxy and
+   plays with hls.js, with the honest panel kept as the failure fallback. The
+   next live pass should connect to `jellyfin.bros.ninja`, play a real MKV or
+   HEVC episode in app and confirm the start query, proxied playlist, progress
+   and stop. The first live attempt
    against `jellyfin.bros.ninja` found the account has no local password, and
    Jellyfin rejects `AuthenticateByName` whenever a password is sent for a
    passwordless account, while Marquee's form requires one. Quick Connect
@@ -368,10 +374,12 @@ otherwise.
   after the first fetch; the designed fallback covers the wait.
 - Jellyfin images and Plex images use the loopback proxy and are fetched again
   on each view. Only TMDB artwork is written to the disk cache.
-- No Jellyfin transcoding, hls.js level selection or libmpv. A Jellyfin file
-  outside the direct-play matrix opens in Jellyfin. Plex HLS transcodes play one
-  `Transcoded` option; Plex returns one variant for the current query, so there
-  is no level picker. Plex text subtitle tracks work on direct play and HLS;
+- No hls.js level selection or libmpv. Jellyfin HLS transcoding is implemented
+  and covered offline: an out-of-matrix file starts through the loopback proxy
+  and plays with hls.js, with Open in Jellyfin kept for a failed start. It has
+  not been played against a real Jellyfin server yet. Plex HLS transcodes play
+  one `Transcoded` option; Plex returns one variant for the current query, so
+  there is no level picker. Plex text subtitle tracks work on direct play and HLS;
   Plex image subtitles such as PGS and VOBSUB burn in on both. Plex short-code
   sign-in is implemented; one real completion is
   still unconfirmed. The current player is HTML5 MP4 and WebM plus hls.js for

@@ -632,7 +632,7 @@ pub async fn media_playback_plan(
         .default_quality;
     match row.kind.as_str() {
         "jellyfin" => {
-            state
+            let plan = state
                 .jellyfin
                 .playback_plan(
                     &row,
@@ -643,7 +643,42 @@ pub async fn media_playback_plan(
                     &default_quality,
                     state.version,
                 )
-                .await
+                .await?;
+            if plan.kind == crate::player::PlaybackKind::Hls {
+                let session_id = plan.play_session_id.as_deref().ok_or_else(|| {
+                    AppError::jellyfin_transcode_required(
+                        "The Jellyfin transcode plan has no session id. Open the item in Jellyfin instead.",
+                        plan.source_page.clone(),
+                    )
+                })?;
+                let proxied_item_id = plan.item_id.as_deref().unwrap_or(&item_id);
+                if let Err(error) =
+                    state
+                        .proxy
+                        .register_jellyfin_transcode(&row.id, session_id, proxied_item_id)
+                {
+                    tracing::warn!(
+                        code = error.code.as_str(),
+                        "Jellyfin transcode proxy session was not registered"
+                    );
+                    let client = JellyfinClient::new(
+                        url::Url::parse(&row.base_url).map_err(|_| {
+                            AppError::media_server_invalid(
+                                "The stored Jellyfin address is invalid.",
+                            )
+                        })?,
+                        state.version,
+                    )?;
+                    let _ = client
+                        .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, session_id)
+                        .await;
+                    return Err(AppError::jellyfin_transcode_required(
+                        "The local Jellyfin transcode proxy could not start. Open the item in Jellyfin instead.",
+                        plan.source_page,
+                    ));
+                }
+            }
+            Ok(plan)
         }
         "plex" => {
             let plan = state
@@ -724,23 +759,50 @@ pub async fn media_transcode_stop(
     state: State<'_, AppState>,
 ) -> AppResult<()> {
     let row = connected_server(&state, &server_id).await?;
-    if row.kind != "plex" {
-        return Err(AppError::media_playback_rejected(
-            "Only a Plex transcode can be stopped.",
-        ));
-    }
     let session_id = session_id.trim();
-    if !crate::plex::client::safe_transcode_session(session_id) {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
         return Err(AppError::media_playback_rejected(
-            "The Plex transcode session id is not valid.",
+            "The transcode session id is not valid.",
         ));
     }
     let token = read_token(&row.kind, &row.id).await?;
-    let result = state
-        .plex
-        .stop_transcode(&row, &token, session_id, state.version)
-        .await;
-    state.proxy.clear_plex_transcode(&row.id);
+    let result = match row.kind.as_str() {
+        "jellyfin" => {
+            let outcome = JellyfinClient::new(
+                url::Url::parse(&row.base_url).map_err(|_| {
+                    AppError::media_server_invalid("The stored Jellyfin address is invalid.")
+                })?,
+                state.version,
+            )?
+            .stop_transcode(&token, crate::jellyfin::client::DEVICE_ID, session_id)
+            .await;
+            state.proxy.clear_jellyfin_transcode(&row.id);
+            outcome
+        }
+        "plex" => {
+            if !crate::plex::client::safe_transcode_session(session_id) {
+                return Err(AppError::media_playback_rejected(
+                    "The Plex transcode session id is not valid.",
+                ));
+            }
+            let outcome = state
+                .plex
+                .stop_transcode(&row, &token, session_id, state.version)
+                .await;
+            state.proxy.clear_plex_transcode(&row.id);
+            outcome
+        }
+        _ => {
+            return Err(AppError::media_playback_rejected(
+                "Only a Jellyfin or Plex transcode can be stopped.",
+            ))
+        }
+    };
     result
 }
 
@@ -794,18 +856,24 @@ pub async fn media_progress_set(
         .await?;
 
     let token = read_token(&row.kind, &row.id).await?;
+    // The proxy holds the live Jellyfin HLS session. Direct play reports keep
+    // the direct-play method, and the WebView cannot set this flag.
+    let transcode = input.play_session_id.as_deref().is_some_and(|session| {
+        state.proxy.jellyfin_transcode_session(&row.id).as_deref() == Some(session)
+    });
     let report = PlaybackReport {
         item_id: &item_id,
         media_source_id: input.media_source_id.as_deref(),
         play_session_id: input.play_session_id.as_deref(),
         position_sec,
         paused: input.paused && event != PlaybackReportEvent::Stopped,
+        transcode,
     };
     let result = match row.kind.as_str() {
         "jellyfin" => {
             state
                 .jellyfin
-                .report_progress(&row, &token, event, &report, state.version)
+                .report_progress(&row, &token, event, &report, transcode, state.version)
                 .await
         }
         "plex" => {

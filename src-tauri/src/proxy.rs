@@ -18,7 +18,7 @@ use reqwest::Url;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{AppError, AppResult};
-use crate::jellyfin::client::TOKEN_HEADER as JELLYFIN_TOKEN_HEADER;
+use crate::jellyfin::client::{DEVICE_ID, TOKEN_HEADER as JELLYFIN_TOKEN_HEADER};
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
 use crate::plex::client::{
     plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed,
@@ -58,6 +58,65 @@ enum PlexTranscodeKind {
     Start,
     Child,
     Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JellyfinTranscodeKind {
+    Master,
+    Child,
+}
+
+/// One shared shape for the two server transcode paths. Plex calls its start
+/// `Start`; Jellyfin calls it `Master`, and only Plex has a proxy stop path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscodeKind {
+    Start,
+    Child,
+    Stop,
+}
+
+impl From<PlexTranscodeKind> for TranscodeKind {
+    fn from(kind: PlexTranscodeKind) -> Self {
+        match kind {
+            PlexTranscodeKind::Start => Self::Start,
+            PlexTranscodeKind::Child => Self::Child,
+            PlexTranscodeKind::Stop => Self::Stop,
+        }
+    }
+}
+
+impl From<JellyfinTranscodeKind> for TranscodeKind {
+    fn from(kind: JellyfinTranscodeKind) -> Self {
+        match kind {
+            JellyfinTranscodeKind::Master => Self::Start,
+            JellyfinTranscodeKind::Child => Self::Child,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JellyfinTranscode {
+    session: String,
+    item_id: String,
+}
+
+#[derive(Clone, Copy)]
+enum PlaylistScope<'a> {
+    Plex(&'a str),
+    Jellyfin { session: &'a str, item_id: &'a str },
+}
+
+impl PlaylistScope<'_> {
+    fn target_allowed(self, path: &str, query: Option<&str>) -> bool {
+        match self {
+            Self::Plex(session) => {
+                plex_transcode_kind(path, query, Some(session)) == Some(PlexTranscodeKind::Child)
+            }
+            Self::Jellyfin { session, item_id } => {
+                jellyfin_transcode_kind(path, query, session, item_id).is_some()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +164,7 @@ struct ProxyState {
     client: reqwest::Client,
     permits: Arc<Semaphore>,
     transcode: Mutex<Option<String>>,
+    jellyfin_transcode: Mutex<Option<JellyfinTranscode>>,
 }
 
 impl ProxyState {
@@ -119,6 +179,19 @@ impl ProxyState {
     fn set_transcode_session(&self, session: Option<String>) {
         if let Ok(mut value) = self.transcode.lock() {
             *value = session;
+        }
+    }
+
+    fn jellyfin_transcode(&self) -> Option<JellyfinTranscode> {
+        self.jellyfin_transcode
+            .lock()
+            .ok()
+            .and_then(|value| value.clone())
+    }
+
+    fn set_jellyfin_transcode(&self, scope: Option<JellyfinTranscode>) {
+        if let Ok(mut value) = self.jellyfin_transcode.lock() {
+            *value = scope;
         }
     }
 }
@@ -180,6 +253,7 @@ impl ProxySession {
             client,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             transcode: Mutex::new(None),
+            jellyfin_transcode: Mutex::new(None),
         });
         let app = Router::new()
             .fallback(any(handle_proxy))
@@ -211,6 +285,10 @@ impl ProxySession {
 
     fn set_transcode(&self, session: Option<String>) {
         self.state.set_transcode_session(session);
+    }
+
+    fn set_jellyfin_transcode(&self, scope: Option<JellyfinTranscode>) {
+        self.state.set_jellyfin_transcode(scope);
     }
 
     fn shutdown(&mut self) {
@@ -333,6 +411,59 @@ impl ProxyManager {
         }
     }
 
+    /// Scope Jellyfin HLS paths to one server, item and session. Registering a
+    /// new transcode replaces the old scope, so a stale session cannot serve a
+    /// later playlist or segment.
+    pub fn register_jellyfin_transcode(
+        &self,
+        server_id: &str,
+        session_id: &str,
+        item_id: &str,
+    ) -> AppResult<()> {
+        if !safe_jellyfin_segment(session_id) || !safe_jellyfin_segment(item_id) {
+            return Err(AppError::media_playback_proxy(
+                "The Jellyfin transcode session id is not valid.",
+            ));
+        }
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
+        let session = sessions.get(server_id).ok_or_else(|| {
+            AppError::media_playback_proxy("The Jellyfin transcode proxy is not ready.")
+        })?;
+        if session.auth != ProxyAuth::Jellyfin {
+            return Err(AppError::media_playback_proxy(
+                "Only a Jellyfin server has a transcode proxy.",
+            ));
+        }
+        session.set_jellyfin_transcode(Some(JellyfinTranscode {
+            session: session_id.to_string(),
+            item_id: item_id.to_string(),
+        }));
+        Ok(())
+    }
+
+    pub fn clear_jellyfin_transcode(&self, server_id: &str) {
+        if let Ok(sessions) = self.sessions.lock() {
+            if let Some(session) = sessions.get(server_id) {
+                session.set_jellyfin_transcode(None);
+            }
+        }
+    }
+
+    /// Used by progress reporting so a Jellyfin session reports `Transcode`
+    /// only while its HLS plan is active. The WebView cannot set this flag.
+    pub fn jellyfin_transcode_session(&self, server_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .ok()?
+            .get(server_id)?
+            .state
+            .jellyfin_transcode()
+            .map(|scope| scope.session)
+    }
+
     pub fn shutdown(&self, server_id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             if let Some(mut session) = sessions.remove(server_id) {
@@ -376,10 +507,53 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
     } else {
         None
     };
-    let transcode_kind = if state.auth == ProxyAuth::Plex {
-        plex_transcode_kind(rest, query, active.as_deref())
+    let jellyfin = if state.auth == ProxyAuth::Jellyfin {
+        state.jellyfin_transcode()
     } else {
         None
+    };
+    if state.auth == ProxyAuth::Jellyfin {
+        if let Some(scope) = jellyfin.as_ref() {
+            let prefix = format!("Videos/{}/", scope.item_id);
+            if rest.starts_with("Videos/") && !rest.starts_with(&prefix) {
+                return plain(StatusCode::BAD_REQUEST, "That Jellyfin item is not active.");
+            }
+        }
+        if let Some(session) = query_param(query, "PlaySessionId") {
+            if jellyfin
+                .as_ref()
+                .is_none_or(|scope| scope.session != session)
+            {
+                return plain(
+                    StatusCode::BAD_REQUEST,
+                    "That Jellyfin transcode session is not active.",
+                );
+            }
+        }
+        if let Some(device) = query_param(query, "DeviceId") {
+            if device != DEVICE_ID {
+                return plain(
+                    StatusCode::BAD_REQUEST,
+                    "That Jellyfin device is not active.",
+                );
+            }
+        }
+    }
+    let scope = match state.auth {
+        ProxyAuth::Plex => active.as_deref().map(PlaylistScope::Plex),
+        ProxyAuth::Jellyfin => jellyfin.as_ref().map(|scope| PlaylistScope::Jellyfin {
+            session: &scope.session,
+            item_id: &scope.item_id,
+        }),
+    };
+    let transcode_kind = match scope {
+        Some(PlaylistScope::Plex(session)) => {
+            plex_transcode_kind(rest, query, Some(session)).map(TranscodeKind::from)
+        }
+        Some(PlaylistScope::Jellyfin { session, item_id }) => {
+            jellyfin_transcode_kind(rest, query, session, item_id).map(TranscodeKind::from)
+        }
+        None => None,
     };
     if !state.auth.path_allowed(rest) && transcode_kind.is_none() {
         return plain(StatusCode::BAD_REQUEST, "That path is not a media path.");
@@ -424,7 +598,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
                 );
             };
             if !same_origin(&state.base, &next)
-                || !relative_path_allowed(&state.base, &next, state.auth, active.as_deref())
+                || !relative_path_allowed(&state.base, &next, &state)
             {
                 return plain(
                     StatusCode::BAD_GATEWAY,
@@ -435,7 +609,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             continue;
         }
 
-        if transcode_kind == Some(PlexTranscodeKind::Stop) && response.status().is_success() {
+        if transcode_kind == Some(TranscodeKind::Stop) && response.status().is_success() {
             state.set_transcode_session(None);
         }
 
@@ -448,14 +622,10 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
 
         let playlist = transcode_kind.is_some() && response_is_playlist(&response, rest);
         if playlist && response.status().is_success() {
-            return forward_playlist(
-                response,
-                head,
-                permit,
-                &state,
-                active.as_deref().unwrap_or_default(),
-            )
-            .await;
+            let Some(scope) = scope else {
+                return plain(StatusCode::BAD_GATEWAY, "The transcode session is gone.");
+            };
+            return forward_playlist(response, head, permit, &state, scope).await;
         }
         return forward_response(response, head, permit).await;
     }
@@ -545,12 +715,81 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+/// Token query names refused on every proxy request. The only way to send a
+/// media-server token upstream is the registered header in `send_upstream`.
+const TOKEN_QUERY_NAMES: &[&str] = &[
+    "x-plex-token",
+    "x-emby-token",
+    "api_key",
+    "token",
+    "access_token",
+];
+
 fn query_has_token(query: Option<&str>) -> bool {
     let Some(query) = query else {
         return false;
     };
     url::form_urlencoded::parse(query.as_bytes())
-        .any(|(name, _)| name.eq_ignore_ascii_case("X-Plex-Token"))
+        .any(|(name, _)| TOKEN_QUERY_NAMES.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+fn safe_jellyfin_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Jellyfin HLS paths live under `Videos/{itemId}/`. The master playlist needs
+/// the full start query; child playlists and segments only need a safe tail and
+/// a matching session when one is named.
+fn jellyfin_transcode_kind(
+    path: &str,
+    query: Option<&str>,
+    session: &str,
+    item_id: &str,
+) -> Option<JellyfinTranscodeKind> {
+    let rest = path.trim_start_matches('/');
+    let prefix = format!("Videos/{item_id}/");
+    let tail = rest.strip_prefix(&prefix)?;
+    // handle_proxy refuses a token query before this point. A playlist can
+    // still carry one upstream; clean_transcode_query strips it after this
+    // scope check, so it never reaches the server or the player.
+    if let Some(found) = query_param(query, "PlaySessionId") {
+        if found != session {
+            return None;
+        }
+    }
+    if let Some(found) = query_param(query, "DeviceId") {
+        if found != DEVICE_ID {
+            return None;
+        }
+    }
+    if tail == "master.m3u8" {
+        for (name, expected) in [
+            ("MediaSourceId", ""),
+            ("DeviceId", DEVICE_ID),
+            ("PlaySessionId", session),
+            ("Container", "ts"),
+            ("VideoCodec", "h264"),
+            ("AudioCodec", "aac"),
+        ] {
+            let value = query_param(query, name)?;
+            if name == "MediaSourceId" {
+                if !safe_jellyfin_segment(&value) {
+                    return None;
+                }
+            } else if value != expected {
+                return None;
+            }
+        }
+        return Some(JellyfinTranscodeKind::Master);
+    }
+    if !safe_transcode_tail(tail) {
+        return None;
+    }
+    Some(JellyfinTranscodeKind::Child)
 }
 
 fn transcode_start_query_allowed(query: Option<&str>) -> bool {
@@ -729,12 +968,21 @@ fn relative_path<'a>(base: &Url, url: &'a Url) -> Option<&'a str> {
     }
 }
 
-fn relative_path_allowed(base: &Url, url: &Url, auth: ProxyAuth, active: Option<&str>) -> bool {
+fn relative_path_allowed(base: &Url, url: &Url, state: &ProxyState) -> bool {
     let Some(relative) = relative_path(base, url) else {
         return false;
     };
-    auth.path_allowed(relative)
-        || (auth == ProxyAuth::Plex && plex_transcode_kind(relative, url.query(), active).is_some())
+    if state.auth.path_allowed(relative) {
+        return true;
+    }
+    match state.auth {
+        ProxyAuth::Plex => state.transcode_session().is_some_and(|session| {
+            plex_transcode_kind(relative, url.query(), Some(&session)).is_some()
+        }),
+        ProxyAuth::Jellyfin => state.jellyfin_transcode().is_some_and(|scope| {
+            jellyfin_transcode_kind(relative, url.query(), &scope.session, &scope.item_id).is_some()
+        }),
+    }
 }
 
 async fn send_upstream(
@@ -742,7 +990,7 @@ async fn send_upstream(
     url: &Url,
     headers: &HeaderMap,
     head: bool,
-    transcode: Option<PlexTranscodeKind>,
+    transcode: Option<TranscodeKind>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let method = if head { Method::HEAD } else { Method::GET };
     let mut request = state
@@ -766,8 +1014,8 @@ async fn send_upstream(
     }
     // A transcode playlist is small text. A Range header on it would make Plex
     // return a fragment that cannot be rewritten safely. Segments keep Range.
-    let playlist = matches!(transcode, Some(PlexTranscodeKind::Start))
-        || (matches!(transcode, Some(PlexTranscodeKind::Child))
+    let playlist = matches!(transcode, Some(TranscodeKind::Start))
+        || (matches!(transcode, Some(TranscodeKind::Child))
             && url.path().to_ascii_lowercase().ends_with(".m3u8"));
     if !playlist {
         if let Some(value) = headers.get(RANGE) {
@@ -813,9 +1061,24 @@ async fn forward_playlist(
     head: bool,
     permit: OwnedSemaphorePermit,
     state: &ProxyState,
-    active: &str,
+    scope: PlaylistScope<'_>,
 ) -> Response {
     let _permit = permit;
+    let too_large = if matches!(scope, PlaylistScope::Plex(_)) {
+        "The Plex transcode playlist is too large."
+    } else {
+        "The Jellyfin transcode playlist is too large."
+    };
+    let not_text = if matches!(scope, PlaylistScope::Plex(_)) {
+        "The Plex transcode playlist is not text."
+    } else {
+        "The Jellyfin transcode playlist is not text."
+    };
+    let outside = if matches!(scope, PlaylistScope::Plex(_)) {
+        "The Plex playlist pointed outside the transcode session."
+    } else {
+        "The Jellyfin playlist pointed outside the transcode session."
+    };
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = forwarded_headers(&response);
@@ -823,10 +1086,7 @@ async fn forward_playlist(
         .content_length()
         .is_some_and(|length| length > MAX_PLAYLIST_BYTES)
     {
-        return plain(
-            StatusCode::BAD_GATEWAY,
-            "The Plex transcode playlist is too large.",
-        );
+        return plain(StatusCode::BAD_GATEWAY, too_large);
     }
     if head {
         return build_response(status, headers, Body::empty());
@@ -836,28 +1096,15 @@ async fn forward_playlist(
         Err(_) => return plain(StatusCode::BAD_GATEWAY, "The stream request failed."),
     };
     if bytes.len() as u64 > MAX_PLAYLIST_BYTES {
-        return plain(
-            StatusCode::BAD_GATEWAY,
-            "The Plex transcode playlist is too large.",
-        );
+        return plain(StatusCode::BAD_GATEWAY, too_large);
     }
     let text = match String::from_utf8(bytes.to_vec()) {
         Ok(text) => text,
-        Err(_) => {
-            return plain(
-                StatusCode::BAD_GATEWAY,
-                "The Plex transcode playlist is not text.",
-            )
-        }
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, not_text),
     };
-    let rewritten = match rewrite_playlist(&text, &state.public_base(), &state.base, active) {
+    let rewritten = match rewrite_playlist(&text, &state.public_base(), &state.base, scope) {
         Ok(rewritten) => rewritten,
-        Err(()) => {
-            return plain(
-                StatusCode::BAD_GATEWAY,
-                "The Plex playlist pointed outside the transcode session.",
-            )
-        }
+        Err(()) => return plain(StatusCode::BAD_GATEWAY, outside),
     };
     if let Ok(length) = HeaderValue::from_str(&rewritten.len().to_string()) {
         headers.insert(CONTENT_LENGTH, length);
@@ -875,7 +1122,7 @@ fn rewrite_playlist(
     body: &str,
     proxy_base: &str,
     server_base: &Url,
-    active: &str,
+    scope: PlaylistScope<'_>,
 ) -> Result<String, ()> {
     let mut output = String::with_capacity(body.len() + 128);
     let mut wrote = false;
@@ -887,7 +1134,7 @@ fn rewrite_playlist(
             line,
             proxy_base,
             server_base,
-            active,
+            scope,
         )?);
         wrote = true;
     }
@@ -901,7 +1148,7 @@ fn rewrite_playlist_line(
     line: &str,
     proxy_base: &str,
     server_base: &Url,
-    active: &str,
+    scope: PlaylistScope<'_>,
 ) -> Result<String, ()> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -921,21 +1168,21 @@ fn rewrite_playlist_line(
             let end = start + end_relative;
             output.push_str(&line[cursor..start]);
             let rewritten =
-                rewrite_playlist_url(&line[start..end], proxy_base, server_base, active)?;
+                rewrite_playlist_url(&line[start..end], proxy_base, server_base, scope)?;
             output.push_str(&rewritten);
             cursor = end;
         }
         output.push_str(&line[cursor..]);
         return Ok(output);
     }
-    rewrite_playlist_url(trimmed, proxy_base, server_base, active)
+    rewrite_playlist_url(trimmed, proxy_base, server_base, scope)
 }
 
 fn rewrite_playlist_url(
     raw: &str,
     proxy_base: &str,
     server_base: &Url,
-    active: &str,
+    scope: PlaylistScope<'_>,
 ) -> Result<String, ()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -952,9 +1199,7 @@ fn rewrite_playlist_url(
             return Err(());
         }
         let relative = relative_path(server_base, &url).ok_or(())?;
-        if plex_transcode_kind(relative, url.query(), Some(active))
-            != Some(PlexTranscodeKind::Child)
-        {
+        if !scope.target_allowed(relative, url.query()) {
             return Err(());
         }
         let mut output = format!("{proxy_base}/{relative}");
@@ -1006,7 +1251,7 @@ fn rewrite_playlist_url(
 fn clean_transcode_query(query: &str) -> String {
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if name.eq_ignore_ascii_case("X-Plex-Token") {
+        if TOKEN_QUERY_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
             continue;
         }
         serializer.append_pair(&name, &value);
@@ -2009,8 +2254,13 @@ mod tests {
         let body = format!(
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhttp://192.168.1.20:32400/plex/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8?X-Plex-Token=secret&session={PLEX_SESSION}\n#EXT-X-MAP:URI=\"/plex/video/:/transcode/universal/session/{PLEX_SESSION}/base/init.mp4\"\n00000.ts?X-Plex-Token=secret&session={PLEX_SESSION}\n"
         );
-        let rewritten = rewrite_playlist(&body, "http://127.0.0.1:9/abc", &base, PLEX_SESSION)
-            .expect("rewrite");
+        let rewritten = rewrite_playlist(
+            &body,
+            "http://127.0.0.1:9/abc",
+            &base,
+            PlaylistScope::Plex(PLEX_SESSION),
+        )
+        .expect("rewrite");
         assert!(rewritten.contains(&format!(
             "http://127.0.0.1:9/abc/video/:/transcode/universal/session/{PLEX_SESSION}/base/index.m3u8?session={PLEX_SESSION}"
         )));
@@ -2025,10 +2275,22 @@ mod tests {
         let foreign = format!(
             "#EXTM3U\nhttps://evil.example/video/:/transcode/universal/session/{PLEX_SESSION}/base/00000.ts\n"
         );
-        assert!(rewrite_playlist(&foreign, "http://127.0.0.1:9/abc", &base, PLEX_SESSION).is_err());
+        assert!(rewrite_playlist(
+            &foreign,
+            "http://127.0.0.1:9/abc",
+            &base,
+            PlaylistScope::Plex(PLEX_SESSION),
+        )
+        .is_err());
 
         let other = "#EXTM3U\n/video/:/transcode/universal/session/ffffffffffffffffffffffffffffffff/base/00000.ts\n";
-        assert!(rewrite_playlist(other, "http://127.0.0.1:9/abc", &base, PLEX_SESSION).is_err());
+        assert!(rewrite_playlist(
+            other,
+            "http://127.0.0.1:9/abc",
+            &base,
+            PlaylistScope::Plex(PLEX_SESSION),
+        )
+        .is_err());
     }
 
     #[test]
@@ -2043,6 +2305,273 @@ mod tests {
         assert_eq!(upstream.path(), "/video/:/transcode/universal/start.m3u8");
         assert_eq!(upstream.query(), Some(transcode_start_query().as_str()));
         assert!(build_upstream(&base, "../secret", None).is_none());
+    }
+
+    const JELLYFIN_SESSION: &str = "abcdef0123456789abcdef0123456789";
+
+    async fn jellyfin_transcode_session(base: &Url) -> ProxySession {
+        let proxy = session(base).await;
+        proxy.set_jellyfin_transcode(Some(JellyfinTranscode {
+            session: JELLYFIN_SESSION.to_string(),
+            item_id: "movie-1".to_string(),
+        }));
+        proxy
+    }
+
+    fn jellyfin_start_query() -> String {
+        format!(
+            "MediaSourceId=source-1&DeviceId={DEVICE_ID}&PlaySessionId={JELLYFIN_SESSION}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=1200000000"
+        )
+    }
+
+    #[tokio::test]
+    async fn jellyfin_transcode_playlists_are_rewritten_through_the_proxy() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/Videos/movie-1/source-1/master.m3u8?PlaySessionId={JELLYFIN_SESSION}\n"
+                    )
+                    .into_bytes(),
+                )
+            } else if request
+                .path
+                .starts_with("/Videos/movie-1/source-1/master.m3u8?")
+            {
+                let host = request.headers.get("host").expect("host");
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhttp://{host}/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}&api_key=tok-secret-123\n"
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let proxy = jellyfin_transcode_session(server.base_url()).await;
+        let http = client();
+
+        let master = http
+            .get(format!(
+                "{}/Videos/movie-1/master.m3u8?{}",
+                proxy.public_base(),
+                jellyfin_start_query()
+            ))
+            .send()
+            .await
+            .expect("master playlist");
+        assert_eq!(master.status(), 200);
+        let master_body = master.text().await.expect("master body");
+        assert!(master_body.contains(&format!(
+            "{}/Videos/movie-1/source-1/master.m3u8?PlaySessionId={JELLYFIN_SESSION}",
+            proxy.public_base()
+        )));
+        assert!(!master_body.contains(server.base_url().as_str().trim_end_matches('/')));
+
+        let child = http
+            .get(format!(
+                "{}/Videos/movie-1/source-1/master.m3u8?PlaySessionId={JELLYFIN_SESSION}",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("child playlist");
+        assert_eq!(child.status(), 200);
+        let child_body = child.text().await.expect("child body");
+        assert!(child_body.contains(&format!(
+            "{}/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}",
+            proxy.public_base()
+        )));
+        assert!(!child_body.contains("api_key"));
+        assert!(!child_body.contains("tok-secret-123"));
+
+        for request in server.requests() {
+            assert_eq!(
+                request.headers.get("x-emby-token").map(String::as_str),
+                Some("tok-secret-123")
+            );
+            assert!(!request.path.contains("tok-secret-123"));
+            assert!(!request.path.to_ascii_lowercase().contains("api_key"));
+        }
+    }
+
+    #[tokio::test]
+    async fn jellyfin_transcode_segments_forward_range_and_the_token_header() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Videos/movie-1/hls/00000.ts?")
+                && request.headers.get("range").map(String::as_str) == Some("bytes=0-3")
+            {
+                Reply::bytes_with_headers(
+                    206,
+                    "video/mp2t",
+                    b"TS!!".to_vec(),
+                    vec![
+                        ("Content-Range".to_string(), "bytes 0-3/16".to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                )
+            } else {
+                Reply::status(416)
+            }
+        });
+        let proxy = jellyfin_transcode_session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}",
+                proxy.public_base()
+            ))
+            .header(RANGE, "bytes=0-3")
+            .send()
+            .await
+            .expect("segment");
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+        assert_eq!(
+            response.bytes().await.expect("segment body").as_ref(),
+            b"TS!!"
+        );
+        let request = server.requests().pop().expect("segment request");
+        assert_eq!(
+            request.headers.get("range").map(String::as_str),
+            Some("bytes=0-3")
+        );
+        assert_eq!(
+            request.headers.get("x-emby-token").map(String::as_str),
+            Some("tok-secret-123")
+        );
+        assert!(!request.path.contains("tok-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn jellyfin_transcode_paths_reject_other_sessions_and_escapes() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = jellyfin_transcode_session(server.base_url()).await;
+        let http = client();
+        let other = "ffffffffffffffffffffffffffffffff";
+        let bad_paths = [
+            format!(
+                "Videos/movie-1/master.m3u8?{}",
+                jellyfin_start_query().replace(JELLYFIN_SESSION, other)
+            ),
+            format!("Videos/movie-1/hls/00000.ts?PlaySessionId={other}"),
+            format!("Videos/movie-1/%2e%2e/secret.ts?PlaySessionId={JELLYFIN_SESSION}"),
+            format!("Videos/other-item/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}"),
+            format!("Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}&api_key=tok"),
+        ];
+        for path in bad_paths {
+            let response = http
+                .get(format!("{}/{path}", proxy.public_base()))
+                .send()
+                .await
+                .expect("bad transcode path");
+            assert_eq!(response.status(), 400, "{path}");
+        }
+        let post = http
+            .post(format!(
+                "{}/Videos/movie-1/master.m3u8?{}",
+                proxy.public_base(),
+                jellyfin_start_query()
+            ))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(post.status(), 405);
+        let host = http
+            .get(format!(
+                "{}/Videos/movie-1/master.m3u8?{}",
+                proxy.public_base(),
+                jellyfin_start_query()
+            ))
+            .header(HOST, "evil.example")
+            .send()
+            .await
+            .expect("foreign host");
+        assert_eq!(host.status(), 403);
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_jellyfin_proxy_without_a_session_rejects_transcode_paths() {
+        let server = MockJellyfin::start(|_| Reply::status(200));
+        let proxy = session(server.base_url()).await;
+        let response = client()
+            .get(format!(
+                "{}/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}",
+                proxy.public_base()
+            ))
+            .send()
+            .await
+            .expect("unscoped transcode");
+        assert_eq!(response.status(), 400);
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn jellyfin_transcode_registration_is_scoped_and_cleared() {
+        let manager = ProxyManager::new();
+        manager
+            .ensure(
+                "jf-test",
+                "http://127.0.0.1:8096",
+                "tok-secret-123",
+                "jellyfin",
+            )
+            .await
+            .expect("jellyfin proxy");
+        manager
+            .register_jellyfin_transcode("jf-test", JELLYFIN_SESSION, "movie-1")
+            .expect("register");
+        assert_eq!(
+            manager.jellyfin_transcode_session("jf-test").as_deref(),
+            Some(JELLYFIN_SESSION)
+        );
+        assert!(manager
+            .register_jellyfin_transcode("jf-test", "../escape", "movie-1")
+            .is_err());
+        manager.clear_jellyfin_transcode("jf-test");
+        assert!(manager.jellyfin_transcode_session("jf-test").is_none());
+    }
+
+    #[test]
+    fn jellyfin_playlist_rewrite_keeps_only_the_active_item_and_session() {
+        let base = Url::parse("http://192.168.1.20:8096/jellyfin").expect("base");
+        let scope = PlaylistScope::Jellyfin {
+            session: JELLYFIN_SESSION,
+            item_id: "movie-1",
+        };
+        let body = format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhttp://192.168.1.20:8096/jellyfin/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}&api_key=tok-secret-123\n#EXT-X-MAP:URI=\"/jellyfin/Videos/movie-1/hls/init.mp4\"\n00001.ts?PlaySessionId={JELLYFIN_SESSION}\n"
+        );
+        let rewritten = rewrite_playlist(&body, "http://127.0.0.1:9/abc", &base, scope)
+            .expect("jellyfin rewrite");
+        assert!(rewritten.contains(&format!(
+            "http://127.0.0.1:9/abc/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}"
+        )));
+        assert!(rewritten
+            .contains("#EXT-X-MAP:URI=\"http://127.0.0.1:9/abc/Videos/movie-1/hls/init.mp4\""));
+        assert!(rewritten.contains(&format!("\n00001.ts?PlaySessionId={JELLYFIN_SESSION}\n")));
+        assert!(!rewritten.contains("api_key"));
+        assert!(!rewritten.contains("tok-secret-123"));
+
+        let foreign = format!(
+            "#EXTM3U\nhttps://evil.example/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}\n"
+        );
+        assert!(rewrite_playlist(&foreign, "http://127.0.0.1:9/abc", &base, scope).is_err());
+        let other =
+            "#EXTM3U\n/Videos/movie-1/hls/00000.ts?PlaySessionId=ffffffffffffffffffffffffffffffff\n"
+                .to_string();
+        assert!(rewrite_playlist(&other, "http://127.0.0.1:9/abc", &base, scope).is_err());
     }
 
     #[test]

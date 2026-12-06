@@ -12,8 +12,8 @@ library they own. It is a tracker and a legal playback client, not a pirate
 streaming client.
 
 - Paid services: official search or watch page, opened in the default browser.
-- Playable: Jellyfin direct streams, Plex direct streams and Plex HLS
-  transcodes, the built-in public-domain film, the bundled CC samples used
+- Playable: Jellyfin direct streams and HLS transcodes, Plex direct streams
+  and HLS transcodes, the built-in public-domain film, the bundled CC samples used
   for player checks, and streams resolved by a user-installed `pstream`
   package (Stremio addon, P-Stream or Aether source).
 - Not supported: DRM, paid-service embeds, torrents, IPTV, Kodi/APK addons and
@@ -32,10 +32,10 @@ streaming client.
 | Extensions | QuickJS through rquickjs |
 | Frontend | Svelte 5 with runes, TypeScript, Vite |
 | Styling | Tailwind CSS 4 with the Ember token set |
-| Player | HTML5 video for MP4 and WebM, hls.js for Plex HLS transcodes and for proxied P-Stream and Aether streams |
+| Player | HTML5 video for MP4 and WebM, hls.js for Jellyfin and Plex HLS transcodes and for proxied P-Stream and Aether streams |
 | Images | Rust disk cache, WebP, Tauri asset protocol |
 | Metadata | TMDB |
-| Media server | Jellyfin and Plex, library browsing, direct playback and Plex HLS transcodes |
+| Media server | Jellyfin and Plex, library browsing, direct playback and HLS transcodes |
 
 ## System map
 
@@ -47,13 +47,14 @@ Rust core (Tauri)
   |-- SQLite WAL: catalogue, library, progress, history, cache
   |-- TMDB client: metadata, discover, search, offers
   |-- Image cache: TMDB artwork on disk, WebP, 512 MB cap, asset protocol
-  |-- Jellyfin client: auth, Quick Connect, views, items, playback info, progress
+  |-- Jellyfin client: auth, Quick Connect, views, items, playback info,
+  |                 direct plans, HLS transcode start and stop, progress
   |-- Plex client: token auth, sections, movies, shows, seasons, episodes,
   |                 direct playback plans, HLS transcode plans and stop,
   |                 timeline and scrobble
-  |-- Loopback proxy (axum): authenticated server images, Jellyfin streams,
-  |                 Plex media parts and Plex HLS transcode playlists and
-  |                 segments
+  |-- Loopback proxy (axum): authenticated server images, Jellyfin streams
+  |                 and HLS playlists and segments, Plex media parts and
+  |                 Plex HLS transcode playlists and segments
   |-- QuickJS host (rquickjs): built-in, community and future provider packages
   |-- Windows Credential Manager: TMDB key, Jellyfin and Plex tokens
   |-- DPAPI: extension storage values
@@ -207,14 +208,29 @@ completion rule marks the film watched at 90 percent.
    one completion function, so the duplicate rule and rollback cannot drift.
    Cancel and expiry drop the record before a token can be written.
 4. `media_playback_plan` loads direct-play media sources and returns variants.
-   Tokens stay in Rust.
+   A source outside the direct-play matrix starts an HLS transcode instead.
+   Rust POSTs `/Videos/{itemId}/master.m3u8` with `MediaSourceId`, `DeviceId`,
+   `PlaySessionId`, `Container=ts`, `VideoCodec=h264`, `AudioCodec=aac`,
+   `TranscodeReasons` and `StartTimeTicks` from the resume position. The token
+   is only in the `X-Emby-Token` header. The plan has one `Transcode` variant
+   over the loopback proxy, with the same session, duration and resume.
 5. The loopback proxy binds to 127.0.0.1 with a random path token and forwards
    only to the stored server. It strips inbound auth, adds `X-Emby-Token`,
-   supports Range and rejects cross-origin redirects.
-6. The player receives a proxy URL, not a Jellyfin token URL. Progress is sent
-   to Jellyfin every 10 seconds, on pause and on stop.
-7. MKV, HEVC, VP8, AC3 and other unsupported sources return
-   `JELLYFIN_TRANSCODE_REQUIRED` with a token-free Jellyfin web link.
+   supports Range and rejects cross-origin redirects. A Jellyfin transcode
+   session is scoped to one server, item and random session id. Master and
+   child playlists are buffered and rewritten to proxy URLs, query token names
+   are stripped, segments keep Range and 206, and another session, a foreign
+   host or a path escape is refused.
+6. The player receives a proxy URL, not a Jellyfin token URL. It attaches
+   hls.js to HLS plans, honours resume with a post-metadata seek, and reports
+   `playing`, `progress` and `stopped` to Jellyfin with the transcode session's
+   `PlaySessionId` and `PlayMethod: Transcode` while it is active.
+7. A transcode that fails to start, returns no playlist or yields no segment
+   within 30 seconds falls back to `JELLYFIN_TRANSCODE_REQUIRED` with a
+   token-free Jellyfin web link and the honest Open in Jellyfin panel.
+   `media_transcode_stop` calls `DELETE /Videos/ActiveEncodings` with the
+   device and play session ids, treats 404 as stopped and clears the proxy
+   session.
 
 ### Plex
 
@@ -341,7 +357,9 @@ and `extensions/embed-aether-pack.json` (link then stream).
   extension storage. No plaintext fallback.
 - Proxy: loopback only, per-server, random path token, exact origin, GET and
   HEAD, Range, no cross-origin redirects, no token logging. The upstream header
-  is `X-Emby-Token` for Jellyfin and `X-Plex-Token` for Plex. A Plex session
+  is `X-Emby-Token` for Jellyfin and `X-Plex-Token` for Plex. A Jellyfin
+  transcode session accepts only its item's master playlist, child playlists
+  and segments for its one registered session. A Plex session
   accepts only `/library/metadata/<key>/thumb` or `/art` images and
   `/library/parts/<id>/[timestamp/]<file>.mp4`, `.m4v` or `.webm` media parts.
   A Plex transcode session adds only the start playlist, child playlists,
@@ -387,8 +405,11 @@ runbook and key custody are in `docs/RELEASING.md`.
 
 - Rust unit and integration tests cover migrations, settings, TMDB parsing and
   caching, provider normalization, library rules, continue queries, calendar
-  windows, URL allowlists, the Jellyfin client and mock server, proxy auth and
-  Range forwarding, playback plans, quality selection, the Plex client and
+  windows, URL allowlists, the Jellyfin client and mock server, Jellyfin
+  direct-play selection, HLS start query and stop, transcode reports, proxy
+  auth and Range forwarding, Jellyfin HLS session scoping, playlist rewriting,
+  segment forwarding and token query rejection, playback plans, quality
+  selection, the Plex client and
   section mapping, Plex PIN sign-in parsing and connection selection, JSON and
   XML Plex parsing including `Metadata` item arrays,
   Plex image, media part and text subtitle paths, Plex direct-play selection,
@@ -405,9 +426,11 @@ runbook and key custody are in `docs/RELEASING.md`.
 
 ## Current limits
 
-- Jellyfin direct play and Plex direct play or HLS transcode, with Plex text
-  subtitle tracks and Plex image subtitle burn-in on both. Jellyfin transcoding,
-  hls.js level selection and libmpv are next.
+- Jellyfin direct play and HLS transcode, and Plex direct play or HLS
+  transcode, with Plex text subtitle tracks and Plex image subtitle burn-in on
+  both. Jellyfin HLS transcoding is implemented with offline tests but has not
+  been played against a real server yet. hls.js level selection and libmpv
+  are next.
 - Plex HLS resume uses the server offset and a post-load seek. If Plex ignores
   both, the transcode starts at zero; local progress and direct-play resume are
   unchanged.

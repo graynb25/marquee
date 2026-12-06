@@ -3489,6 +3489,9 @@ function demoDefaultVariant(
     )[0] ?? variants[0];
 }
 
+/** A generated test pattern, not a Jellyfin server transcode. */
+const DEMO_JELLYFIN_HLS_SAMPLE = "/preview/hls/plex-transcode.m3u8";
+
 function demoJellyfinPlaybackPlan(
   serverId: string,
   itemId: string,
@@ -3498,14 +3501,7 @@ function demoJellyfinPlaybackPlan(
   const webUrl = jellyfinWebItemUrl(baseUrl, itemId);
   const item = findDemoJellyfinItem(serverId, itemId);
   const title = item?.title ?? "Jellyfin preview sample";
-  if (itemId.toLowerCase().includes("interstellar")) {
-    throw new ApiCallError({
-      code: "JELLYFIN_TRANSCODE_REQUIRED",
-      message: `${title} needs transcoding before the built-in player can play it. Open it in Jellyfin instead.`,
-      diagnosticsId: "browser-preview",
-      externalUrl: webUrl,
-    });
-  }
+  const percent = item?.playedPercent ?? 0;
   const sample = builtinPlaybackPlan("builtin:sintel-trailer");
   if (!sample) {
     throw new ApiCallError({
@@ -3513,6 +3509,36 @@ function demoJellyfinPlaybackPlan(
       message: "The browser preview sample is unavailable.",
       diagnosticsId: "browser-preview",
     });
+  }
+  if (itemId.toLowerCase().includes("interstellar")) {
+    return {
+      ...sample,
+      titleId: item?.id ?? `jellyfin:${serverId}:${itemId}`,
+      title,
+      year: item?.year ?? 0,
+      url: DEMO_JELLYFIN_HLS_SAMPLE,
+      kind: "hls",
+      variants: [
+        {
+          id: "transcode",
+          label: "Transcode",
+          url: DEMO_JELLYFIN_HLS_SAMPLE,
+          kind: "hls",
+        },
+      ],
+      defaultVariantId: "transcode",
+      durationSec: 20,
+      poster: item?.posterUrl ?? "",
+      sourcePage: webUrl,
+      sourceName: "Jellyfin transcode preview sample",
+      licenseLabel: "Preview sample · generated test pattern, not your server",
+      licenseUrl: "",
+      playSessionId: "preview-jellyfin-transcode",
+      itemId,
+      serverId,
+      resumePositionSec: percent > 4 && percent < 95 ? 6 : 0,
+      preview: true,
+    };
   }
   const variants: PlaybackVariant[] = [
     {

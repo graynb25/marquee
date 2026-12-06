@@ -172,6 +172,7 @@
   let hlsModule: typeof import("hls.js").default | null = null;
   let hlsToken = 0;
   let hlsStartTimer: number | null = null;
+  let hlsStartFailed = $state(false);
   let transcodeStopSent = false;
   let planToken = 0;
   let pstreamRowsGeneration = 0;
@@ -209,6 +210,9 @@
       ? "Plex"
       : "Jellyfin",
   );
+  function isJellyfinPlan(activePlan: PlaybackPlan | null): boolean {
+    return Boolean(activePlan?.sourceName?.startsWith("Jellyfin"));
+  }
   // One explicit branch decides which error panel opens. A P-Stream failure
   // never reaches the Plex transcode panel, even when it came through the
   // shared HLS path that records a transcode failure code.
@@ -479,7 +483,7 @@
     try {
       await mediaTranscodeStop(activePlan.serverId, activePlan.playSessionId);
     } catch {
-      // An abandoned Plex transcode ends on its own; the player still stops.
+      // An abandoned transcode ends on its own; the player still stops.
     }
   }
 
@@ -502,9 +506,12 @@
     if (pstreamPlanSource(activePlan)) {
       pstreamFailureActive = true;
       planErrorCode = "PSTREAM_SOURCE_FAILED";
+    } else if (isJellyfinPlan(activePlan)) {
+      planErrorCode = "JELLYFIN_TRANSCODE_REQUIRED";
     } else {
       planErrorCode = "PLEX_TRANSCODE_FAILED";
     }
+    hlsStartFailed = true;
     planExternalUrl = activePlan?.sourcePage ?? "";
     mediaError = "";
     buffering = false;
@@ -554,9 +561,10 @@
       backBufferLength: 90,
     });
     hlsInstance = instance;
-    // The HLS path is shared with Plex. Keep the Plex wording in the Plex
-    // panel and give a source failure its own honest copy.
+    // The HLS path is shared with Plex and Jellyfin. Keep each server's wording
+    // in its own panel and give a source failure its own honest copy.
     const pstream = pstreamPlanSource(activePlan) !== null;
+    const jellyfin = isJellyfinPlan(activePlan);
     let networkRecovered = false;
     let mediaRecovered = false;
     instance.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -578,13 +586,15 @@
         activePlan,
         pstream
           ? "This source stopped before playback could start. Try another source or go back to the item."
-          : "The Plex transcode stopped before playback could start. Open the item in Plex instead.",
+          : jellyfin
+            ? "The Jellyfin transcode stopped before playback could start. Open the item in Jellyfin instead."
+            : "The Plex transcode stopped before playback could start. Open the item in Plex instead.",
       );
     });
     instance.loadSource(url);
     instance.attachMedia(video);
-    // The same 30 second no-segment fallback Plex uses covers pstream HLS.
-    // A playlist that attaches but never yields a frame lands in the source
+    // The same 30 second no-segment window covers Plex, Jellyfin and pstream
+    // HLS. A playlist that attaches but never yields a frame lands in the source
     // failure panel instead of spinning at 0:00 forever.
     hlsStartTimer = window.setTimeout(() => {
       hlsStartTimer = null;
@@ -593,7 +603,9 @@
         activePlan,
         pstream
           ? "This source did not start in time. Try another source or go back to the item."
-          : "The Plex transcode did not start. Open the item in Plex instead.",
+          : jellyfin
+            ? "The Jellyfin transcode did not start. Open the item in Jellyfin instead."
+            : "The Plex transcode did not start. Open the item in Plex instead.",
       );
     }, 30000);
   }
@@ -614,6 +626,7 @@
     planErrorCode = "";
     planExternalUrl = "";
     pstreamFailureActive = false;
+    hlsStartFailed = false;
     mediaError = "";
     mediaErrorTitle = "Playback stopped";
     serverStopped = false;
@@ -2385,7 +2398,7 @@
         <h1>This file needs transcoding</h1>
         <p class="error-copy">{planError}</p>
         <p class="error-hint">
-          {#if planErrorCode === "PLEX_TRANSCODE_FAILED"}
+          {#if planErrorCode === "PLEX_TRANSCODE_FAILED" || hlsStartFailed}
             The stream could not start or keep its HLS playlist. Try another
             source or open the item in its own player.
           {:else}

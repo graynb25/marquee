@@ -12,6 +12,8 @@ use crate::domain::{media_item_boundary_id, MediaItemDto};
 use crate::error::{AppError, AppResult};
 
 pub const TOKEN_HEADER: &str = "X-Emby-Token";
+/// The device id Jellyfin sees on playback and on the active encoding record.
+pub const DEVICE_ID: &str = "marquee-desktop";
 pub const QUICK_CONNECT_DISABLED_MESSAGE: &str =
     "This server does not offer Quick Connect. Use the password form.";
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -152,6 +154,9 @@ pub struct PlaybackReport<'a> {
     pub play_session_id: Option<&'a str>,
     pub position_sec: i64,
     pub paused: bool,
+    /// An HLS transcode must report `Transcode`, not `DirectPlay`, or the
+    /// server dashboard shows the wrong play method for the session.
+    pub transcode: bool,
 }
 
 pub struct JellyfinClient {
@@ -455,11 +460,68 @@ impl JellyfinClient {
             "CanSeek": true,
             "IsPaused": report.paused,
             "IsMuted": false,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": if report.transcode { "Transcode" } else { "DirectPlay" },
             "RepeatMode": "RepeatNone",
         });
         self.send_empty(Method::POST, url, Some(token), Some(body), false)
             .await
+    }
+
+    /// Start a Jellyfin HLS transcode. The access token travels only in the
+    /// request header; the query carries ids and transcode settings, never a
+    /// secret. The server returns the master playlist, which the service checks
+    /// before it hands a proxy URL to the player.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_hls_transcode(
+        &self,
+        token: &str,
+        item_id: &str,
+        media_source_id: &str,
+        device_id: &str,
+        play_session_id: &str,
+        start_time_ticks: i64,
+        transcode_reasons: &str,
+    ) -> AppResult<String> {
+        let mut url = self.endpoint(&format!("Videos/{}/master.m3u8", safe_item_id(item_id)?))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if !media_source_id.is_empty() {
+                query.append_pair("MediaSourceId", safe_item_id(media_source_id)?);
+            }
+            query.append_pair("DeviceId", device_id);
+            query.append_pair("PlaySessionId", play_session_id);
+            query.append_pair("Container", "ts");
+            query.append_pair("VideoCodec", "h264");
+            query.append_pair("AudioCodec", "aac");
+            query.append_pair("TranscodeReasons", transcode_reasons);
+            query.append_pair("StartTimeTicks", &start_time_ticks.max(0).to_string());
+        }
+        let body = self
+            .send_text(Method::POST, url, Some(token), false)
+            .await?;
+        if !body.trim_start().starts_with("#EXTM3U") {
+            return Err(AppError::media_playback_failed(
+                "Jellyfin did not return a transcode playlist.",
+            ));
+        }
+        Ok(body)
+    }
+
+    /// End a Jellyfin transcode. An already-ended encoding answers 404 and is
+    /// treated as stopped, just like the Plex stop path.
+    pub async fn stop_transcode(
+        &self,
+        token: &str,
+        device_id: &str,
+        play_session_id: &str,
+    ) -> AppResult<()> {
+        let mut url = self.endpoint("Videos/ActiveEncodings")?;
+        url.query_pairs_mut()
+            .append_pair("DeviceId", device_id)
+            .append_pair("PlaySessionId", play_session_id);
+        self.send_response(Method::DELETE, url, Some(token), None, false, None, true)
+            .await?;
+        Ok(())
     }
 
     pub async fn children(
@@ -544,10 +606,75 @@ impl JellyfinClient {
         body: Option<Value>,
         authenticate: bool,
     ) -> AppResult<T> {
-        let mut request = self
-            .http
-            .request(method, url)
-            .header(ACCEPT, "application/json");
+        let response = self
+            .send_response(
+                method,
+                url,
+                token,
+                body,
+                authenticate,
+                Some("application/json"),
+                false,
+            )
+            .await?;
+        response.json::<T>().await.map_err(|_| {
+            AppError::media_server_invalid("Jellyfin returned an unexpected response.")
+        })
+    }
+
+    async fn send_text(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<&str>,
+        authenticate: bool,
+    ) -> AppResult<String> {
+        let response = self
+            .send_response(
+                method,
+                url,
+                token,
+                None,
+                authenticate,
+                Some("application/vnd.apple.mpegurl, */*"),
+                false,
+            )
+            .await?;
+        response.text().await.map_err(|_| {
+            AppError::media_playback_failed("Jellyfin returned an unreadable transcode playlist.")
+        })
+    }
+
+    async fn send_empty(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<&str>,
+        body: Option<Value>,
+        authenticate: bool,
+    ) -> AppResult<()> {
+        self.send_response(method, url, token, body, authenticate, None, false)
+            .await?;
+        Ok(())
+    }
+
+    /// `allow_not_found` is for stop calls: an already-ended encoding returns
+    /// 404 and counts as stopped. No response body or token is ever returned.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_response(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<&str>,
+        body: Option<Value>,
+        authenticate: bool,
+        accept: Option<&'static str>,
+        allow_not_found: bool,
+    ) -> AppResult<reqwest::Response> {
+        let mut request = self.http.request(method, url);
+        if let Some(accept) = accept {
+            request = request.header(ACCEPT, accept);
+        }
         if authenticate {
             request = request.header(AUTHORIZATION, self.authorization_header());
         }
@@ -561,11 +688,17 @@ impl JellyfinClient {
         let response = request.send().await.map_err(network_error)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(AppError::media_server_auth(
-                "Jellyfin rejected the sign-in. Check the username and password.",
-            ));
+            let message = if authenticate {
+                "Jellyfin rejected the sign-in. Check the username and password."
+            } else {
+                "Jellyfin rejected the stored token. Connect the server again."
+            };
+            return Err(AppError::media_server_auth(message));
         }
         if status == StatusCode::NOT_FOUND {
+            if allow_not_found {
+                return Ok(response);
+            }
             return Err(AppError::media_server_invalid(
                 "The Jellyfin server has no record for that item.",
             ));
@@ -590,58 +723,7 @@ impl JellyfinClient {
                 "The Jellyfin server rejected the request.",
             ));
         }
-
-        response.json::<T>().await.map_err(|_| {
-            AppError::media_server_invalid("Jellyfin returned an unexpected response.")
-        })
-    }
-
-    async fn send_empty(
-        &self,
-        method: Method,
-        url: Url,
-        token: Option<&str>,
-        body: Option<Value>,
-        authenticate: bool,
-    ) -> AppResult<()> {
-        let mut request = self.http.request(method, url);
-        if authenticate {
-            request = request.header(AUTHORIZATION, self.authorization_header());
-        }
-        if let Some(token) = token {
-            request = request.header(TOKEN_HEADER, token);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.map_err(network_error)?;
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(AppError::media_server_auth(
-                "Jellyfin rejected the stored token. Connect the server again.",
-            ));
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(AppError::media_server_unreachable(
-                "Jellyfin is busy. Try again shortly.",
-            ));
-        }
-        if status.is_server_error() {
-            return Err(AppError::media_server_unreachable(
-                "The Jellyfin server could not complete the request.",
-            ));
-        }
-        if status.is_redirection() {
-            return Err(AppError::media_server_invalid(
-                "The Jellyfin server redirected the request. Use the final server address.",
-            ));
-        }
-        if !status.is_success() {
-            return Err(AppError::media_server_invalid(
-                "The Jellyfin server rejected the request.",
-            ));
-        }
-        Ok(())
+        Ok(response)
     }
 
     fn map_items(&self, raw: Vec<ItemRaw>, fallback_kind: &str) -> Vec<MediaItemDto> {
@@ -921,6 +1003,12 @@ mod tests {
             .for_server("jf_test")
     }
 
+    fn query_param(query: &str, name: &str) -> Option<String> {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
     #[tokio::test]
     async fn authenticates_with_the_header_and_returns_a_redacted_session() {
         let server = MockJellyfin::start(|request| {
@@ -1061,6 +1149,7 @@ mod tests {
             play_session_id: Some("play-session-1"),
             position_sec: 125,
             paused: true,
+            transcode: false,
         };
 
         client
@@ -1089,7 +1178,141 @@ mod tests {
                 .contains("\"PlaySessionId\":\"play-session-1\""));
             assert!(request.body.contains("\"PositionTicks\":1250000000"));
             assert!(request.body.contains("\"IsPaused\":true"));
+            assert!(request.body.contains("\"PlayMethod\":\"DirectPlay\""));
         }
+    }
+
+    #[tokio::test]
+    async fn transcode_reports_use_the_transcode_play_method() {
+        let server = MockJellyfin::start(|_| Reply::status(204));
+        let report = PlaybackReport {
+            item_id: "movie-1",
+            media_source_id: Some("source-1"),
+            play_session_id: Some("play-session-1"),
+            position_sec: 125,
+            paused: false,
+            transcode: true,
+        };
+        client(&server)
+            .report_playback("tok-secret-123", PlaybackReportEvent::Playing, &report)
+            .await
+            .expect("playing");
+        let request = server.requests().pop().expect("playing request");
+        assert_eq!(request.path, "/Sessions/Playing");
+        assert!(request.body.contains("\"PlayMethod\":\"Transcode\""));
+        assert!(request
+            .body
+            .contains("\"PlaySessionId\":\"play-session-1\""));
+        assert_eq!(
+            request.headers.get("x-emby-token").map(String::as_str),
+            Some("tok-secret-123")
+        );
+        assert!(!request.path.contains("tok-secret-123"));
+    }
+
+    #[tokio::test]
+    async fn hls_start_posts_expected_params_with_the_token_only_in_the_header() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Videos/movie-1/master.m3u8?") {
+                Reply::bytes(
+                    200,
+                    "application/vnd.apple.mpegurl",
+                    b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
+                )
+            } else {
+                Reply::status(404)
+            }
+        });
+        let body = client(&server)
+            .start_hls_transcode(
+                "tok-secret-123",
+                "movie-1",
+                "source-1",
+                DEVICE_ID,
+                "abcdef0123456789abcdef0123456789",
+                120 * TICKS_PER_SECOND,
+                "ContainerNotSupported",
+            )
+            .await
+            .expect("start");
+        assert!(body.starts_with("#EXTM3U"));
+
+        let request = server.requests().pop().expect("start request");
+        assert_eq!(request.method, "POST");
+        assert!(request.path.starts_with("/Videos/movie-1/master.m3u8?"));
+        for (name, value) in [
+            ("MediaSourceId", "source-1"),
+            ("DeviceId", DEVICE_ID),
+            ("PlaySessionId", "abcdef0123456789abcdef0123456789"),
+            ("Container", "ts"),
+            ("VideoCodec", "h264"),
+            ("AudioCodec", "aac"),
+            ("TranscodeReasons", "ContainerNotSupported"),
+            ("StartTimeTicks", "1200000000"),
+        ] {
+            assert!(
+                query_param(request.path.split_once('?').expect("query").1, name)
+                    .is_some_and(|found| found == value),
+                "missing {name}={value}"
+            );
+        }
+        assert_eq!(
+            request.headers.get("x-emby-token").map(String::as_str),
+            Some("tok-secret-123")
+        );
+        assert!(!request.path.contains("tok-secret-123"));
+        assert!(!request.path.to_ascii_lowercase().contains("api_key"));
+    }
+
+    #[tokio::test]
+    async fn hls_start_without_a_playlist_is_typed() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "text/plain", b"nope".to_vec()));
+        let error = client(&server)
+            .start_hls_transcode(
+                "tok",
+                "movie-1",
+                "source-1",
+                DEVICE_ID,
+                "abcdef0123456789abcdef0123456789",
+                0,
+                "ContainerNotSupported",
+            )
+            .await
+            .expect_err("no playlist");
+        assert_eq!(error.code, crate::error::ErrorCode::MediaPlaybackFailed);
+        assert!(!error.message.contains("tok"));
+    }
+
+    #[tokio::test]
+    async fn stop_transcode_sends_both_ids_and_treats_404_as_stopped() {
+        let server = MockJellyfin::start(|request| {
+            if request.path.starts_with("/Videos/ActiveEncodings?") {
+                Reply::status(404)
+            } else {
+                Reply::status(500)
+            }
+        });
+        client(&server)
+            .stop_transcode(
+                "tok-secret-123",
+                DEVICE_ID,
+                "abcdef0123456789abcdef0123456789",
+            )
+            .await
+            .expect("404 is stopped");
+        let request = server.requests().pop().expect("stop request");
+        assert_eq!(request.method, "DELETE");
+        let query = request.path.split_once('?').expect("query").1;
+        assert_eq!(query_param(query, "DeviceId").as_deref(), Some(DEVICE_ID));
+        assert_eq!(
+            query_param(query, "PlaySessionId").as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(
+            request.headers.get("x-emby-token").map(String::as_str),
+            Some("tok-secret-123")
+        );
+        assert!(!request.path.contains("tok-secret-123"));
     }
 
     #[tokio::test]
